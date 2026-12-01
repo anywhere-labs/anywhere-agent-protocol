@@ -1,0 +1,23 @@
+.DS_Store
+
+# Node.js / TypeScript
+node_modules/
+dist/
+build/
+.turbo/
+yarn.lock
+package-lock.json
+pnpm-lock.yaml
+
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+uv.lock
+
+# Environment & logs
+.env
+.env.*
+*.log
