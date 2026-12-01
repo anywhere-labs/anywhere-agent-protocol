@@ -1,4 +1,4 @@
-import { AapError, type Selection } from "@anywhere-labs/aap";
+import { AapError, type Selection, type SelectionValue } from "@anywhere-labs/aap";
 
 import type {
   AcpContentBlock,
@@ -51,7 +51,7 @@ export class AcpV2Driver implements AcpVersionDriver {
     this.capabilities = {
       supportsList: true,
       supportsDelete: isPresentCapability(sessionCaps.delete),
-      supportsRename: isPresentCapability(sessionCaps.setTitle),
+      supportsRename: isPresentCapability(sessionCaps.title) || isPresentCapability(sessionCaps.setTitle),
       supportsFork: isPresentCapability(sessionCaps.fork),
       supportsSteer: isPresentCapability(sessionCaps.steering) || metaSteering,
       supportsImage: isPresentCapability(promptCaps.image),
@@ -85,13 +85,27 @@ export class AcpV2Driver implements AcpVersionDriver {
     await this.rpc.request("authenticate", { methodId }, signal);
   }
 
-  async listSessions(cwd?: string, signal?: AbortSignal): Promise<AcpSessionListEntry[]> {
-    const res = await this.rpc.request<{ sessions?: AcpSessionListEntry[] } | AcpSessionListEntry[]>(
+  async listSessions(
+    options?: { cwd?: string; cursor?: string },
+    signal?: AbortSignal,
+  ): Promise<{ sessions: AcpSessionListEntry[]; nextCursor?: string }> {
+    const res = await this.rpc.request<
+      { sessions?: AcpSessionListEntry[]; nextCursor?: string } | AcpSessionListEntry[]
+    >(
       "session/list",
-      cwd ? { cwd } : {},
+      {
+        ...(options?.cwd ? { cwd: options.cwd } : {}),
+        ...(options?.cursor ? { cursor: options.cursor } : {}),
+      },
       signal,
     );
-    return Array.isArray(res) ? res : (res.sessions ?? []);
+    if (Array.isArray(res)) {
+      return { sessions: res };
+    }
+    return {
+      sessions: res.sessions ?? [],
+      ...(res.nextCursor ? { nextCursor: res.nextCursor } : {}),
+    };
   }
 
   async newSession(cwd: string, signal?: AbortSignal): Promise<{ sessionId: string; setup: AcpSessionSetupResult }> {
@@ -181,14 +195,14 @@ export class AcpV2Driver implements AcpVersionDriver {
   async setSelection(
     sessionId: string,
     selection: Selection,
-    value: string,
+    value: SelectionValue,
     signal?: AbortSignal,
   ): Promise<AcpSessionSetupResult | null> {
-    const res = await this.rpc.request<AcpSessionSetupResult>(
-      "session/set_config_option",
-      { sessionId, configId: selection.id, value },
-      signal,
-    );
+    const isBoolean = selection.kind === "toggle" || typeof value === "boolean";
+    const params = isBoolean
+      ? { sessionId, configId: selection.id, type: "boolean", value: Boolean(value) }
+      : { sessionId, configId: selection.id, type: "id", value: String(value) };
+    const res = await this.rpc.request<AcpSessionSetupResult>("session/set_config_option", params, signal);
     return res ?? null;
   }
 }

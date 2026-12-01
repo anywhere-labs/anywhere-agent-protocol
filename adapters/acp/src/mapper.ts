@@ -252,9 +252,13 @@ export function mergeToolCallIntoItem(
   };
 }
 
+function resolveConfigOptionId(opt: AcpSessionConfigOption): string | undefined {
+  return opt.configId ?? opt.id;
+}
+
 function inferSelectionRole(opt: AcpSessionConfigOption): string {
   const cat = (opt.category ?? "").toLowerCase();
-  const id = opt.id.toLowerCase();
+  const id = (resolveConfigOptionId(opt) ?? "").toLowerCase();
   if (cat === "model" || id === "model") return "model";
   if (cat === "thought_level" || id.includes("effort") || id.includes("thinking")) return "effort";
   if (cat === "permission" || id.includes("permission") || id.includes("approval")) return "permission";
@@ -287,7 +291,25 @@ export function mapAcpSelections(
 
   if (configOptions && configOptions.length > 0) {
     for (const opt of configOptions) {
+      const optId = resolveConfigOptionId(opt);
+      if (!optId) continue;
       const role = inferSelectionRole(opt);
+      const rawValue = opt.currentValue !== undefined ? opt.currentValue : opt.value;
+      const isBoolean = opt.type === "boolean" || typeof rawValue === "boolean";
+
+      if (isBoolean) {
+        selections.push({
+          id: optId,
+          kind: "toggle",
+          role,
+          label: opt.name,
+          placement: role === "model" || role === "mode" || role === "permission" || role === "effort" ? "primary" : "overflow",
+          value: Boolean(rawValue),
+        });
+        continue;
+      }
+
+      const currentStr = rawValue !== undefined ? String(rawValue) : "";
       const flatOptions: SelectionOption[] = [];
       for (const item of opt.options ?? []) {
         if (isGroupOption(item)) {
@@ -311,13 +333,13 @@ export function mapAcpSelections(
       }
 
       selections.push({
-        id: opt.id,
+        id: optId,
         kind: "single",
         role,
         label: opt.name,
         placement: role === "model" || role === "mode" || role === "permission" || role === "effort" ? "primary" : "overflow",
-        ...(inferOptionTone(role, opt.currentValue) ? { tone: inferOptionTone(role, opt.currentValue) } : {}),
-        value: opt.currentValue,
+        ...(inferOptionTone(role, currentStr) ? { tone: inferOptionTone(role, currentStr) } : {}),
+        value: currentStr,
         options: flatOptions,
       });
     }
@@ -367,22 +389,27 @@ export function mapAcpCommands(commands: readonly AcpAvailableCommand[] | null |
 
 export function mapAcpAuthMethods(methods: readonly AcpAuthMethod[] | undefined): AuthMethod[] {
   if (!methods) return [];
-  return methods.map((m) => {
+  const mapped: AuthMethod[] = [];
+  for (const m of methods) {
+    const id = m.methodId ?? m.id;
+    if (!id) continue;
     if (m.type === "terminal") {
-      return {
-        id: m.id,
+      mapped.push({
+        id,
         kind: "external_cli",
         label: m.name,
         command_hint: m.args?.join(" ") || m.name,
-      };
+      });
+    } else {
+      mapped.push({
+        id,
+        kind: "oauth_url",
+        label: m.name,
+        ...(m.description ? { description: m.description } : {}),
+      });
     }
-    return {
-      id: m.id,
-      kind: "oauth_url",
-      label: m.name,
-      ...(m.description ? { description: m.description } : {}),
-    };
-  });
+  }
+  return mapped;
 }
 
 export function mapAcpPlanEntries(entries: readonly AcpPlanEntry[] | undefined): ChecklistEntry[] {
@@ -412,17 +439,47 @@ export function mapPermissionRequestToInteraction(
     };
   });
 
+  const subjectObj =
+    params.subject && typeof params.subject === "object" ? params.subject : undefined;
+  const toolCall = params.toolCall ?? subjectObj?.toolCall;
+
+  const title = params.title ?? toolCall?.title ?? subjectObj?.title ?? "Permission required";
+  const summaryParts: string[] = [];
+  if (typeof params.description === "string" && params.description.trim()) {
+    summaryParts.push(params.description.trim());
+  }
+  if (typeof params.subject === "string" && params.subject.trim()) {
+    summaryParts.push(params.subject.trim());
+  } else if (subjectObj) {
+    const subText =
+      (typeof subjectObj.description === "string" && subjectObj.description.trim()) ||
+      (typeof subjectObj.summary === "string" && subjectObj.summary.trim()) ||
+      (typeof toolCall?.title === "string" && toolCall.title.trim() !== title ? toolCall.title.trim() : "");
+    if (subText && !summaryParts.includes(subText)) {
+      summaryParts.push(subText);
+    }
+  }
+  const summary = summaryParts.length > 0 ? summaryParts.join("\n") : undefined;
+
+  const ext: Record<string, unknown> = {};
+  if (subjectObj) {
+    ext["acp/subject"] = subjectObj;
+  } else if (toolCall) {
+    ext["acp/tool_call"] = toolCall;
+  }
+
   return {
     id: interactionId,
     role: "permission",
     blocking: true,
-    title: params.title ?? params.toolCall?.title ?? "Permission required",
-    ...(params.subject ? { summary: params.subject } : {}),
+    title,
+    ...(summary ? { summary } : {}),
     ...(context.slotId ? { slot_id: context.slotId } : {}),
     ...(context.turnId ? { turn_id: context.turnId } : {}),
-    ...(params.toolCall?.toolCallId ? { item_id: params.toolCall.toolCallId } : {}),
+    ...(toolCall?.toolCallId ? { item_id: toolCall.toolCallId } : {}),
     actions,
     created_at: new Date().toISOString(),
+    ...(Object.keys(ext).length > 0 ? { ext } : {}),
   };
 }
 

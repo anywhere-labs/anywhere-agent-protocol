@@ -1,4 +1,4 @@
-import type { AuthMethod, Selection } from "@anywhere-labs/aap";
+import type { AuthMethod, Selection, SelectionValue } from "@anywhere-labs/aap";
 
 import type {
   AcpContentBlock,
@@ -24,7 +24,15 @@ export type AcpPromptSubmission =
     }
   | {
       mode: "v1_blocking";
-      completion: Promise<{ stopReason: string }>;
+      completion: Promise<{
+        stopReason: string;
+        usage?: {
+          inputTokens?: number;
+          outputTokens?: number;
+          totalTokens?: number;
+          costUsd?: number;
+        };
+      }>;
     };
 
 export interface AcpVersionDriver {
@@ -34,7 +42,10 @@ export interface AcpVersionDriver {
   readonly capabilities: AcpDriverCapabilities;
 
   authenticate(methodId: string, signal?: AbortSignal): Promise<void>;
-  listSessions(cwd?: string, signal?: AbortSignal): Promise<AcpSessionListEntry[]>;
+  listSessions(
+    options?: { cwd?: string; cursor?: string },
+    signal?: AbortSignal,
+  ): Promise<{ sessions: AcpSessionListEntry[]; nextCursor?: string }>;
   newSession(cwd: string, signal?: AbortSignal): Promise<{ sessionId: string; setup: AcpSessionSetupResult }>;
   hydrateSession(sessionId: string, cwd: string, signal?: AbortSignal): Promise<AcpSessionSetupResult>;
   deleteSession(sessionId: string, signal?: AbortSignal): Promise<void>;
@@ -50,7 +61,7 @@ export interface AcpVersionDriver {
   setSelection(
     sessionId: string,
     selection: Selection,
-    value: string,
+    value: SelectionValue,
     signal?: AbortSignal,
   ): Promise<AcpSessionSetupResult | null>;
 }

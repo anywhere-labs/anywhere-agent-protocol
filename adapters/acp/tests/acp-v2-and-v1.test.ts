@@ -541,3 +541,525 @@ test("ACP v1 Auto-Fallback Driver: non-blocking send over blocking v1 prompt, _s
 
   await adapter.close();
 });
+
+test("ACP v2 Wire Compatibility: methodId, session.title, configId/boolean toggles, structured permission subject, terminal_update, usage_update, steer echo stable_id & container replay", async () => {
+  const { adapterConn, mockAgentConn } = createDuplexJsonRpcPair();
+  const seenConfigParams: Record<string, unknown>[] = [];
+  const seenListCursors: Array<string | undefined> = [];
+  let permOutcomeReceived: unknown = null;
+  let emptySetConfigOnce = false;
+
+  mockAgentConn.onRequest(async (method, rawParams) => {
+    const params = (rawParams ?? {}) as Record<string, unknown>;
+    switch (method) {
+      case "initialize":
+        return {
+          protocolVersion: 2,
+          info: { name: "mock-codex-acp", title: "Mock Codex", version: "2.10.0" },
+          capabilities: {
+            session: {
+              prompt: { image: {}, embeddedContext: {} },
+              delete: {},
+              fork: {},
+              title: {},
+            },
+          },
+          authMethods: [
+            { methodId: "api-key", type: "agent", name: "API Key", description: "Use API key" },
+            { methodId: "oauth", type: "agent", name: "Account Login" },
+          ],
+          _meta: { steering: { supported: true } },
+        };
+
+      case "session/list":
+        seenListCursors.push(typeof params.cursor === "string" ? params.cursor : undefined);
+        return {
+          sessions: [
+            {
+              sessionId: "v2_replay_1",
+              cwd: os.tmpdir(),
+              title: "Container Replay Session",
+              updatedAt: "2026-12-01T10:00:00Z",
+            },
+          ],
+          nextCursor: params.cursor ? undefined : "cursor_page_2",
+        };
+
+      case "session/new":
+        return {
+          sessionId: "v2_wire_1",
+          configOptions: [
+            {
+              configId: "reasoning_effort",
+              name: "Reasoning effort",
+              category: "thought_level",
+              type: "select",
+              currentValue: "high",
+              options: [
+                { value: "low", name: "Low" },
+                { value: "high", name: "High" },
+              ],
+            },
+            {
+              configId: "fast-mode",
+              name: "Fast mode",
+              category: "speed",
+              type: "boolean",
+              currentValue: true,
+            },
+          ],
+          availableCommands: [{ name: "status", description: "Show status" }],
+        };
+
+      case "session/set_config_option":
+        seenConfigParams.push(params);
+        // Simulate an agent returning empty `{}` on the second call to verify local fallback
+        if (emptySetConfigOnce) {
+          return {};
+        }
+        emptySetConfigOnce = true;
+        return {
+          configOptions: [
+            {
+              configId: "reasoning_effort",
+              name: "Reasoning effort",
+              category: "thought_level",
+              type: "select",
+              currentValue: params.configId === "reasoning_effort" ? params.value : "low",
+              options: [
+                { value: "low", name: "Low" },
+                { value: "high", name: "High" },
+              ],
+            },
+            {
+              configId: "fast-mode",
+              name: "Fast mode",
+              category: "speed",
+              type: "boolean",
+              currentValue: params.configId === "fast-mode" ? params.value : true,
+            },
+          ],
+        };
+
+      case "session/set_title":
+        return { title: params.title };
+
+      case "_session/steering":
+        setImmediate(() => {
+          mockAgentConn.notify("session/update", {
+            sessionId: String(params.sessionId),
+            update: {
+              sessionUpdate: "user_message_chunk",
+              messageId: "steer_native_id_99",
+              content: { type: "text", text: "Pivot to concise summary" },
+            },
+          });
+          mockAgentConn.notify("session/update", {
+            sessionId: String(params.sessionId),
+            update: {
+              sessionUpdate: "agent_message_chunk",
+              messageId: "reply_after_steer",
+              content: { type: "text", text: "STEERED_OK" },
+            },
+          });
+          mockAgentConn.notify("session/update", {
+            sessionId: String(params.sessionId),
+            update: {
+              sessionUpdate: "state_update",
+              state: "idle",
+              stopReason: "end_turn",
+              usage: { inputTokens: 1200, outputTokens: 45 },
+            },
+          });
+        });
+        return { outcome: "injected" };
+
+      case "session/prompt": {
+        const sid = String(params.sessionId);
+        // Echo user chunk BEFORE RPC result returns (real codex-acp ordering!)
+        mockAgentConn.notify("session/update", {
+          sessionId: sid,
+          update: {
+            sessionUpdate: "state_update",
+            state: "running",
+          },
+        });
+        mockAgentConn.notify("session/update", {
+          sessionId: sid,
+          update: {
+            sessionUpdate: "user_message_chunk",
+            messageId: "acp-prompt-v1:early_echo",
+            content: { type: "text", text: "Run command" },
+          },
+        });
+
+        setImmediate(() => {
+          void (async () => {
+            mockAgentConn.notify("session/update", {
+              sessionId: sid,
+              update: {
+                sessionUpdate: "terminal_update",
+                terminalId: "exec-1",
+                command: "echo OK",
+                cwd: os.tmpdir(),
+              },
+            });
+            mockAgentConn.notify("session/update", {
+              sessionId: sid,
+              update: {
+                sessionUpdate: "tool_call_update",
+                toolCallId: "exec-1",
+                kind: "execute",
+                title: "echo OK",
+                status: "in_progress",
+                content: [{ type: "terminal", terminalId: "exec-1" }],
+              },
+            });
+            mockAgentConn.notify("session/update", {
+              sessionId: sid,
+              update: { sessionUpdate: "state_update", state: "requires_action" },
+            });
+
+            permOutcomeReceived = await mockAgentConn.request("session/request_permission", {
+              sessionId: sid,
+              title: "Run command?",
+              description: "Allow running echo OK?",
+              subject: {
+                type: "tool_call",
+                toolCall: {
+                  toolCallId: "exec-1",
+                  title: "echo OK",
+                  kind: "execute",
+                  rawInput: { command: "echo OK" },
+                },
+              },
+              options: [
+                { optionId: "allow_once", name: "Yes, proceed", kind: "allow_once" },
+                { optionId: "cancel", name: "No", kind: "reject_once" },
+              ],
+            });
+
+            mockAgentConn.notify("session/update", {
+              sessionId: sid,
+              update: {
+                sessionUpdate: "terminal_update",
+                terminalId: "exec-1",
+                output: { data: Buffer.from("TERM_STDOUT_OK\n", "utf8").toString("base64") },
+                exitStatus: { exitCode: 0, signal: null },
+              },
+            });
+            mockAgentConn.notify("session/update", {
+              sessionId: sid,
+              update: {
+                sessionUpdate: "tool_call_update",
+                toolCallId: "exec-1",
+                name: "exec_command",
+                status: "completed",
+              },
+            });
+            mockAgentConn.notify("session/update", {
+              sessionId: sid,
+              update: { sessionUpdate: "usage_update", used: 12345, size: 400000 },
+            });
+          })();
+        });
+        return { messageId: "acp-prompt-v1:early_echo" };
+      }
+
+      case "session/resume": {
+        const sid = String(params.sessionId);
+        // Real ACP v2 container notifications (`user_message` / `agent_message` + `*_chunk` + `replay_complete`)
+        mockAgentConn.notify("session/update", {
+          sessionId: sid,
+          update: { sessionUpdate: "user_message", messageId: "u_r1", content: [] },
+        });
+        mockAgentConn.notify("session/update", {
+          sessionId: sid,
+          update: { sessionUpdate: "user_message_chunk", messageId: "u_r1", content: { type: "text", text: "Turn 1 Q" } },
+        });
+        mockAgentConn.notify("session/update", {
+          sessionId: sid,
+          update: { sessionUpdate: "agent_message", messageId: "a_r1", content: [] },
+        });
+        mockAgentConn.notify("session/update", {
+          sessionId: sid,
+          update: { sessionUpdate: "agent_message_chunk", messageId: "a_r1", content: { type: "text", text: "Turn 1 A" } },
+        });
+        mockAgentConn.notify("session/update", {
+          sessionId: sid,
+          update: { sessionUpdate: "user_message", messageId: "u_r2", content: [] },
+        });
+        mockAgentConn.notify("session/update", {
+          sessionId: sid,
+          update: { sessionUpdate: "user_message_chunk", messageId: "u_r2", content: { type: "text", text: "Turn 2 Q" } },
+        });
+        mockAgentConn.notify("session/update", {
+          sessionId: sid,
+          update: { sessionUpdate: "agent_message", messageId: "a_r2", content: [] },
+        });
+        mockAgentConn.notify("session/update", {
+          sessionId: sid,
+          update: { sessionUpdate: "agent_message_chunk", messageId: "a_r2", content: { type: "text", text: "Turn 2 A" } },
+        });
+        mockAgentConn.notify("session/update", {
+          sessionId: sid,
+          update: { sessionUpdate: "replay_complete" },
+        });
+        return { configOptions: [] };
+      }
+
+      default:
+        return {};
+    }
+  });
+
+  const adapter = await AcpAgentAdapter.connect(adapterConn, { agentId: "codex-mock" });
+  assert.equal(adapter.negotiatedProtocolVersion, 2);
+
+  // 1. Auth methods parsed from `methodId` + async `auth/status_update`
+  const agents1 = await adapter.getAgents({}, {});
+  assert.deepEqual(
+    agents1.agents[0]?.auth.methods.map((m) => m.id),
+    ["api-key", "oauth"],
+  );
+  mockAgentConn.notify("auth/status_update", {
+    state: "authenticated",
+    accounts: [{ label: "Pro Plan", active: true, email: "dev@example.com" }],
+  });
+  await new Promise((r) => setTimeout(r, 15));
+  const agents2 = await adapter.getAgents({}, {});
+  assert.equal(agents2.agents[0]?.auth.account_label, "Pro Plan");
+
+  // 2. Cursor pagination in `getSessions`
+  const listPage1 = await adapter.getSessions({}, {});
+  assert.equal(listPage1.next_cursor, "cursor_page_2");
+  const listPage2 = await adapter.getSessions({ cursor: "cursor_page_2" }, {});
+  assert.equal(listPage2.next_cursor, undefined);
+  assert.deepEqual(seenListCursors, [undefined, "cursor_page_2"]);
+
+  // 3. `session/new` configId + boolean toggle + `capabilities.session.title` -> rename supported
+  const { session } = await adapter.createSession({ cwd: os.tmpdir() }, {});
+  assert.equal(session.capabilities.rename.supported, true);
+  assert.equal(session.selections.find((s) => s.id === "reasoning_effort")?.kind, "single");
+  assert.equal(session.selections.find((s) => s.id === "fast-mode")?.kind, "toggle");
+  assert.equal(session.selections.find((s) => s.id === "fast-mode")?.value, true);
+
+  // 4. `setSelections` sends discriminated `type: "id" | "boolean"` AND handles empty `{}` fallback
+  const sel1 = await adapter.setSelections({ session_id: session.id, values: { reasoning_effort: "low" } }, {});
+  assert.equal(sel1.selections.find((s) => s.id === "reasoning_effort")?.value, "low");
+  const sel2 = await adapter.setSelections({ session_id: session.id, values: { "fast-mode": false } }, {});
+  assert.equal(sel2.selections.find((s) => s.id === "fast-mode")?.value, false);
+  assert.deepEqual(seenConfigParams, [
+    { sessionId: session.id, configId: "reasoning_effort", type: "id", value: "low" },
+    { sessionId: session.id, configId: "fast-mode", type: "boolean", value: false },
+  ]);
+
+  // 5. Structured permission subject (strict string summary, linked item_id) + terminal_update decoding + mid-turn steer echo stable_id
+  let view: ClientSessionView | undefined;
+  const watchAc = new AbortController();
+  let approved = false;
+  let steered = false;
+  let steerItemId: string | undefined;
+
+  const watchTask = (async () => {
+    for await (const ev of adapter.watchSession({ session_id: session.id }, { signal: watchAc.signal })) {
+      view = applyWatchEvent(view, ev);
+      const inter = view?.interactions[0];
+      if (inter && !approved) {
+        approved = true;
+        assert.equal(typeof inter.summary, "string");
+        assert.match(inter.summary ?? "", /Allow running echo OK/);
+        assert.equal(inter.item_id, "exec-1");
+        await adapter.interact({ session_id: session.id, interaction_id: inter.id, action_id: "allow_once" }, {});
+      }
+      const tool = view?.turns[0]?.items.find((i) => i.type === "tool");
+      if (tool && tool.type === "tool" && tool.status === "completed" && !steered) {
+        steered = true;
+        const sr = await adapter.send(
+          {
+            session_id: session.id,
+            client_msg_id: "steer_cmsg_1",
+            delivery: "steer",
+            parts: [{ type: "text", text: "Pivot to concise summary" }],
+          },
+          {},
+        );
+        assert.equal(sr.outcome, "steered");
+        steerItemId = sr.item_id;
+      }
+      if (view?.turns[0]?.status === "completed") {
+        watchAc.abort();
+      }
+    }
+  })();
+
+  await new Promise((r) => setTimeout(r, 15));
+  await adapter.send(
+    {
+      session_id: session.id,
+      client_msg_id: "prompt_cmsg_1",
+      parts: [{ type: "text", text: "Run command" }],
+    },
+    {},
+  );
+  await watchTask;
+
+  assert.deepEqual(permOutcomeReceived, { outcome: { outcome: "selected", optionId: "allow_once" } });
+  const toolItem = view!.turns[0]!.items.find((i) => i.type === "tool");
+  assert.equal(toolItem?.type, "tool");
+  if (toolItem?.type === "tool") {
+    assert.deepEqual(toolItem.output, { output: "TERM_STDOUT_OK\n", exit_code: 0 });
+  }
+  const userItems = view!.turns[0]!.items.filter((i) => i.type === "user");
+  assert.equal(userItems.length, 2);
+  assert.equal(userItems[0]?.stable_id, "acp-prompt-v1:early_echo");
+  assert.equal(userItems.find((u) => u.id === steerItemId)?.stable_id, "steer_native_id_99");
+  assert.deepEqual(view!.session.usage, {
+    context_used_tokens: 12345,
+    context_limit_tokens: 400000,
+    input_tokens: 1200,
+    output_tokens: 45,
+  });
+
+  // 6. Container replay (`user_message` / `agent_message` / `replay_complete`) yields 2 completed turns
+  const replaySnap = await adapter.getSnapshot({ session_id: "v2_replay_1" }, {});
+  assert.equal(replaySnap.turns.length, 2);
+  assert.equal(replaySnap.turns[0]?.status, "completed");
+  assert.equal(replaySnap.turns[1]?.status, "completed");
+  assert.equal(replaySnap.turns[0]?.items[0]?.stable_id, "u_r1");
+  assert.equal(replaySnap.turns[1]?.items[0]?.stable_id, "u_r2");
+
+  await adapter.close();
+});
+
+test("ACP v1 Multi-Turn Cold Replay without messageId & usage_update + prompt usage", async () => {
+  const { adapterConn, mockAgentConn } = createDuplexJsonRpcPair();
+
+  mockAgentConn.onRequest(async (method, rawParams) => {
+    const params = (rawParams ?? {}) as Record<string, unknown>;
+    switch (method) {
+      case "initialize":
+        return {
+          protocolVersion: 1,
+          agentInfo: { name: "mock-v1-agent", version: "1.5.0" },
+          agentCapabilities: {
+            loadSession: true,
+            promptCapabilities: { image: true },
+            sessionCapabilities: { list: {}, load: {} },
+          },
+        };
+
+      case "session/list":
+        return {
+          sessions: [{ sessionId: "v1_hist_3turns", cwd: os.tmpdir(), title: "Three Turns" }],
+        };
+
+      case "session/load": {
+        const sid = String(params.sessionId);
+        // Replay 3 turns WITHOUT any `messageId` (real ACP v1 behavior)
+        mockAgentConn.notify("session/update", {
+          sessionId: sid,
+          update: { sessionUpdate: "user_message_chunk", content: { type: "text", text: "Q1" } },
+        });
+        mockAgentConn.notify("session/update", {
+          sessionId: sid,
+          update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "A1" } },
+        });
+        mockAgentConn.notify("session/update", {
+          sessionId: sid,
+          update: { sessionUpdate: "user_message_chunk", content: { type: "text", text: "Q2" } },
+        });
+        mockAgentConn.notify("session/update", {
+          sessionId: sid,
+          update: { sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "Thinking..." } },
+        });
+        mockAgentConn.notify("session/update", {
+          sessionId: sid,
+          update: {
+            sessionUpdate: "tool_call",
+            toolCallId: "call_1",
+            kind: "read",
+            title: "Read hello.txt",
+            status: "completed",
+          },
+        });
+        mockAgentConn.notify("session/update", {
+          sessionId: sid,
+          update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "A2" } },
+        });
+        mockAgentConn.notify("session/update", {
+          sessionId: sid,
+          update: { sessionUpdate: "user_message_chunk", content: { type: "text", text: "Q3" } },
+        });
+        mockAgentConn.notify("session/update", {
+          sessionId: sid,
+          update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "A3" } },
+        });
+        return {
+          configOptions: [
+            {
+              id: "model",
+              name: "Model",
+              category: "model",
+              type: "select",
+              currentValue: "model-a",
+              options: [{ value: "model-a", name: "Model A" }],
+            },
+          ],
+        };
+      }
+
+      case "session/prompt": {
+        const sid = String(params.sessionId);
+        mockAgentConn.notify("session/update", {
+          sessionId: sid,
+          update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Q4 reply" } },
+        });
+        mockAgentConn.notify("session/update", {
+          sessionId: sid,
+          update: { sessionUpdate: "usage_update", used: 15000, size: 1000000 },
+        });
+        return {
+          stopReason: "end_turn",
+          usage: { inputTokens: 14900, outputTokens: 100 },
+        };
+      }
+
+      default:
+        return {};
+    }
+  });
+
+  const adapter = await AcpAgentAdapter.connect(adapterConn, { agentId: "v1-mock" });
+  assert.equal(adapter.negotiatedProtocolVersion, 1);
+
+  await adapter.getSessions({}, {});
+  const snap = await adapter.getSnapshot({ session_id: "v1_hist_3turns" }, {});
+  assert.equal(snap.load.state, "ready");
+  assert.equal(snap.turns.length, 3);
+  assert.deepEqual(
+    snap.turns.map((t) => t.status),
+    ["completed", "completed", "completed"],
+  );
+  assert.deepEqual(
+    snap.turns[1]?.items.map((i) => i.type),
+    ["user", "thinking", "tool", "message"],
+  );
+
+  // Follow-up live turn populates both `usage_update` (used/size) and prompt result usage (input/output)
+  await adapter.send(
+    { session_id: "v1_hist_3turns", client_msg_id: "v1_q4", parts: [{ type: "text", text: "Q4" }] },
+    {},
+  );
+  await new Promise((r) => setTimeout(r, 25));
+  const after = await adapter.getSnapshot({ session_id: "v1_hist_3turns" }, {});
+  assert.equal(after.turns.length, 4);
+  assert.deepEqual(after.session.usage, {
+    context_used_tokens: 15000,
+    context_limit_tokens: 1000000,
+    input_tokens: 14900,
+    output_tokens: 100,
+  });
+
+  await adapter.close();
+});

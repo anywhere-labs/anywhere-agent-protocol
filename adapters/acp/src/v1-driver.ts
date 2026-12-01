@@ -1,4 +1,4 @@
-import { AapError, type Selection } from "@anywhere-labs/aap";
+import { AapError, type Selection, type SelectionValue } from "@anywhere-labs/aap";
 
 import type {
   AcpContentBlock,
@@ -80,14 +80,28 @@ export class AcpV1Driver implements AcpVersionDriver {
     await this.rpc.request("authenticate", { methodId }, signal);
   }
 
-  async listSessions(cwd?: string, signal?: AbortSignal): Promise<AcpSessionListEntry[]> {
-    if (!this.capabilities.supportsList) return [];
-    const res = await this.rpc.request<{ sessions?: AcpSessionListEntry[] } | AcpSessionListEntry[]>(
+  async listSessions(
+    options?: { cwd?: string; cursor?: string },
+    signal?: AbortSignal,
+  ): Promise<{ sessions: AcpSessionListEntry[]; nextCursor?: string }> {
+    if (!this.capabilities.supportsList) return { sessions: [] };
+    const res = await this.rpc.request<
+      { sessions?: AcpSessionListEntry[]; nextCursor?: string } | AcpSessionListEntry[]
+    >(
       "session/list",
-      cwd ? { cwd } : {},
+      {
+        ...(options?.cwd ? { cwd: options.cwd } : {}),
+        ...(options?.cursor ? { cursor: options.cursor } : {}),
+      },
       signal,
     );
-    return Array.isArray(res) ? res : (res.sessions ?? []);
+    if (Array.isArray(res)) {
+      return { sessions: res };
+    }
+    return {
+      sessions: res.sessions ?? [],
+      ...(res.nextCursor ? { nextCursor: res.nextCursor } : {}),
+    };
   }
 
   async newSession(cwd: string, signal?: AbortSignal): Promise<{ sessionId: string; setup: AcpSessionSetupResult }> {
@@ -142,7 +156,10 @@ export class AcpV1Driver implements AcpVersionDriver {
   ): Promise<AcpPromptSubmission> {
     // In ACP v1, `session/prompt` resolves only when the turn finishes (`{ stopReason }`).
     // Do NOT await it here so AAP `sessions.send` returns immediately on dispatch!
-    const completion = this.rpc.request<{ stopReason: string }>("session/prompt", {
+    const completion = this.rpc.request<{
+      stopReason: string;
+      usage?: { inputTokens?: number; outputTokens?: number; totalTokens?: number; costUsd?: number };
+    }>("session/prompt", {
       sessionId,
       prompt: blocks,
     });
@@ -166,18 +183,18 @@ export class AcpV1Driver implements AcpVersionDriver {
   async setSelection(
     sessionId: string,
     selection: Selection,
-    value: string,
+    value: SelectionValue,
     signal?: AbortSignal,
   ): Promise<AcpSessionSetupResult | null> {
     if (selection.ext?.["acp/source"] === "legacy_modes") {
-      await this.rpc.request("session/set_mode", { sessionId, modeId: value }, signal);
+      await this.rpc.request("session/set_mode", { sessionId, modeId: String(value) }, signal);
       return null;
     }
-    const res = await this.rpc.request<AcpSessionSetupResult>(
-      "session/set_config_option",
-      { sessionId, configId: selection.id, value },
-      signal,
-    );
+    const isBoolean = selection.kind === "toggle" || typeof value === "boolean";
+    const params = isBoolean
+      ? { sessionId, configId: selection.id, type: "boolean", value: Boolean(value) }
+      : { sessionId, configId: selection.id, value: String(value) };
+    const res = await this.rpc.request<AcpSessionSetupResult>("session/set_config_option", params, signal);
     return res ?? null;
   }
 }

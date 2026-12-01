@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { realpathSync } from "node:fs";
 
 import {
   AAP_PROTOCOL_VERSION,
@@ -66,13 +67,22 @@ interface ManagedTurnAccumulator {
   turnId: ID;
   slotId?: ID;
   activeUserItemId?: ID;
-  expectedEchoText?: string;
-  acceptedUserMessageId?: string;
+  pendingLiveUserEchoItemIds: ID[];
+  echoedUserAcpIds: Set<string>;
   activeMessageItemId?: ID;
   activeMessageByAcpId: Map<string, ID>;
   activeThoughtItemId?: ID;
   activeThoughtByAcpId: Map<string, ID>;
   sawUnstableIds: boolean;
+}
+
+interface ManagedTerminalState {
+  chunks: string[];
+  exitCode?: number | null;
+  signal?: string | null;
+  toolCallId?: string;
+  turnId?: ID;
+  slotId?: ID;
 }
 
 interface ManagedSessionState {
@@ -87,12 +97,43 @@ interface ManagedSessionState {
   legacyModes: AcpSessionModeState | null;
   activeTurn: ManagedTurnAccumulator | null;
   subagentTurns: Map<ID, ManagedTurnAccumulator>;
+  terminals: Map<string, ManagedTerminalState>;
 }
 
 interface PendingReverseInteraction {
   sessionId: ID;
   kind: "permission" | "elicitation";
   resolveRpc: (result: unknown) => void;
+}
+
+function tryCanonicalizeCwd(cwd: string): string {
+  try {
+    return realpathSync(cwd);
+  } catch {
+    return cwd;
+  }
+}
+
+function decodeTerminalOutput(output: { data?: string; text?: string } | string | undefined): string | undefined {
+  if (typeof output === "string") return output;
+  if (!output || typeof output !== "object") return undefined;
+  if (typeof output.text === "string") return output.text;
+  if (typeof output.data === "string") {
+    return Buffer.from(output.data, "base64").toString("utf8");
+  }
+  return undefined;
+}
+
+function formatTerminalOutput(term: ManagedTerminalState): unknown {
+  const text = term.chunks.join("");
+  if (typeof term.exitCode === "number") {
+    return {
+      output: text,
+      exit_code: term.exitCode,
+      ...(term.signal ? { signal: term.signal } : {}),
+    };
+  }
+  return text.length > 0 ? text : undefined;
 }
 
 export interface AcpAdapterOptions {
@@ -118,6 +159,7 @@ export class AcpAgentAdapter implements AapHandler {
   private agentTitle?: string;
   private readonly defaultCwd: string;
   private authenticated = true;
+  private accountLabel?: string;
   private readonly managedSessions = new Map<ID, ManagedSessionState>();
   private readonly subagentParentMap = new Map<ID, ID>(); // subagentSessionId -> parentSessionId
   private readonly pendingInteractions = new Map<ID, PendingReverseInteraction>();
@@ -128,15 +170,40 @@ export class AcpAgentAdapter implements AapHandler {
   ) {
     this.agentId = options.agentId ?? "acp";
     this.agentTitle = options.agentTitle;
-    this.defaultCwd = options.defaultCwd ?? process.cwd();
+    this.defaultCwd = tryCanonicalizeCwd(options.defaultCwd ?? process.cwd());
 
     this.rpc.onNotification((method, params) => {
       if (method === "session/update") {
         this.handleSessionUpdateNotification(params as AcpSessionUpdateNotificationParams);
+      } else if (method === "auth/status_update" || method === "_auth/status_update") {
+        this.handleAuthStatusNotification(params as Record<string, unknown>);
       }
     });
 
     this.rpc.onRequest((method, params, ctx) => this.handleReverseRequest(method, params, ctx));
+  }
+
+  private handleAuthStatusNotification(params: Record<string, unknown> | undefined): void {
+    if (!params || typeof params !== "object") return;
+    if (typeof params.state === "string") {
+      this.authenticated = params.state === "authenticated";
+    }
+    if (Array.isArray(params.accounts)) {
+      const active =
+        params.accounts.find((a) => a && typeof a === "object" && (a as Record<string, unknown>).active === true) ??
+        params.accounts[0];
+      if (active && typeof active === "object") {
+        const rec = active as Record<string, unknown>;
+        const label = typeof rec.label === "string" ? rec.label : typeof rec.email === "string" ? rec.email : undefined;
+        if (label) this.accountLabel = label;
+      }
+    } else if (params.authStatus && typeof params.authStatus === "object") {
+      const st = params.authStatus as Record<string, unknown>;
+      if (typeof st.label === "string") this.accountLabel = st.label;
+    }
+    if (this.driver) {
+      this.syncAgentDescriptor();
+    }
   }
 
   static async connect(rpc: AcpJsonRpcConnection, options: AcpAdapterOptions = {}): Promise<AcpAgentAdapter> {
@@ -205,6 +272,7 @@ export class AcpAgentAdapter implements AapHandler {
       status: this.authenticated ? "ready" : "unauthenticated",
       auth: {
         status: this.authenticated ? "authenticated" : "unauthenticated",
+        ...(this.accountLabel ? { account_label: this.accountLabel } : {}),
         methods: this.driver.authMethods,
       },
       capabilities: {
@@ -241,7 +309,7 @@ export class AcpAgentAdapter implements AapHandler {
     if (!st) {
       st = {
         sessionId,
-        cwd: meta.cwd ?? this.defaultCwd,
+        cwd: meta.cwd ? tryCanonicalizeCwd(meta.cwd) : this.defaultCwd,
         hydrated: Boolean(meta.hydrated),
         hydratingPromise: null,
         everHydratedOnce: Boolean(meta.hydrated),
@@ -251,6 +319,7 @@ export class AcpAgentAdapter implements AapHandler {
         legacyModes: null,
         activeTurn: null,
         subagentTurns: new Map(),
+        terminals: new Map(),
       };
       this.managedSessions.set(sessionId, st);
 
@@ -418,6 +487,8 @@ export class AcpAgentAdapter implements AapHandler {
         acc = {
           turnId,
           slotId,
+          pendingLiveUserEchoItemIds: [],
+          echoedUserAcpIds: new Set(),
           activeMessageByAcpId: new Map(),
           activeThoughtByAcpId: new Map(),
           sawUnstableIds: false,
@@ -439,6 +510,8 @@ export class AcpAgentAdapter implements AapHandler {
       });
       st.activeTurn = {
         turnId,
+        pendingLiveUserEchoItemIds: [],
+        echoedUserAcpIds: new Set(),
         activeMessageByAcpId: new Map(),
         activeThoughtByAcpId: new Map(),
         sawUnstableIds: false,
@@ -447,33 +520,191 @@ export class AcpAgentAdapter implements AapHandler {
     return st.activeTurn;
   }
 
+  private applyUsageToSession(
+    sessionId: ID,
+    usage:
+      | {
+          used?: number;
+          size?: number;
+          cost?: { amount?: number; currency?: string };
+          contextUsedTokens?: number;
+          contextLimitTokens?: number;
+          inputTokens?: number;
+          outputTokens?: number;
+          costUsd?: number;
+        }
+      | undefined,
+  ): void {
+    if (!usage) return;
+    const ctxUsed = usage.contextUsedTokens ?? usage.used;
+    const ctxLimit = usage.contextLimitTokens ?? usage.size;
+    const costUsd =
+      usage.costUsd ?? (usage.cost?.currency === "USD" || !usage.cost?.currency ? usage.cost?.amount : undefined);
+    if (
+      ctxUsed === undefined &&
+      ctxLimit === undefined &&
+      usage.inputTokens === undefined &&
+      usage.outputTokens === undefined &&
+      costUsd === undefined
+    ) {
+      return;
+    }
+    this.engine.updateSession(sessionId, (cur) => ({
+      ...cur,
+      usage: {
+        ...(cur.usage ?? {}),
+        ...(typeof ctxUsed === "number" && ctxUsed >= 0 ? { context_used_tokens: Math.trunc(ctxUsed) } : {}),
+        ...(typeof ctxLimit === "number" && ctxLimit > 0 ? { context_limit_tokens: Math.trunc(ctxLimit) } : {}),
+        ...(typeof usage.inputTokens === "number" && usage.inputTokens >= 0
+          ? { input_tokens: Math.trunc(usage.inputTokens) }
+          : {}),
+        ...(typeof usage.outputTokens === "number" && usage.outputTokens >= 0
+          ? { output_tokens: Math.trunc(usage.outputTokens) }
+          : {}),
+        ...(typeof costUsd === "number" && costUsd >= 0 ? { cost_usd: costUsd } : {}),
+      },
+    }));
+  }
+
   private applyUpdateToTarget(st: ManagedSessionState, update: AcpSessionUpdate, slotId?: ID): void {
     switch (update.sessionUpdate) {
+      case "user_message": {
+        if (!slotId && st.hydratingPromise && st.activeTurn) {
+          const currentTurn = this.engine.getTurn(st.sessionId, st.activeTurn.turnId);
+          const hasNonUser = currentTurn?.items.some((it) => it.type !== "user");
+          const distinctUserMsgId = Boolean(
+            update.messageId &&
+              st.activeTurn.activeUserItemId &&
+              st.activeTurn.activeUserItemId !== update.messageId,
+          );
+          if (hasNonUser || distinctUserMsgId) {
+            if (currentTurn && currentTurn.status === "running") {
+              this.engine.upsertTurn(st.sessionId, {
+                ...currentTurn,
+                status: "completed",
+                ended_at: new Date().toISOString(),
+              });
+            }
+            st.activeTurn = null;
+          }
+        }
+        if (Array.isArray(update.content)) {
+          for (const block of update.content) {
+            this.applyUpdateToTarget(
+              st,
+              {
+                sessionUpdate: "user_message_chunk",
+                ...(update.messageId ? { messageId: update.messageId } : {}),
+                content: block,
+              },
+              slotId,
+            );
+          }
+        }
+        break;
+      }
+
+      case "agent_message": {
+        if (Array.isArray(update.content)) {
+          for (const block of update.content) {
+            this.applyUpdateToTarget(
+              st,
+              {
+                sessionUpdate: "agent_message_chunk",
+                ...(update.messageId ? { messageId: update.messageId } : {}),
+                content: block,
+              },
+              slotId,
+            );
+          }
+        }
+        break;
+      }
+
+      case "agent_thought": {
+        if (Array.isArray(update.content)) {
+          for (const block of update.content) {
+            this.applyUpdateToTarget(
+              st,
+              {
+                sessionUpdate: "agent_thought_chunk",
+                ...(update.messageId ? { messageId: update.messageId } : {}),
+                content: block,
+              },
+              slotId,
+            );
+          }
+        }
+        break;
+      }
+
+      case "replay_complete": {
+        if (!slotId && st.activeTurn) {
+          const openTurn = this.engine.getTurn(st.sessionId, st.activeTurn.turnId);
+          if (openTurn && openTurn.status === "running") {
+            this.engine.upsertTurn(st.sessionId, {
+              ...openTurn,
+              status: "completed",
+              ended_at: new Date().toISOString(),
+            });
+          }
+          if (st.activeTurn.sawUnstableIds) {
+            st.sawUnstableReplayIds = true;
+          }
+          st.activeTurn = null;
+        }
+        break;
+      }
+
       case "user_message_chunk": {
         const part = acpBlockToAapPart(update.content);
         if (!part) return;
 
-        // If we are in a live turn and already echoed the user message on `send`, swallow duplicate echo
-        // (and attach late-bound `stable_id` if ACP provided `messageId`)!
-        if (!slotId && st.activeTurn?.activeUserItemId) {
-          const turn = this.engine.getTurn(st.sessionId, st.activeTurn.turnId);
-          const userItem = turn?.items.find((it) => it.id === st.activeTurn!.activeUserItemId);
-          if (userItem && userItem.type === "user") {
-            if (update.messageId && !userItem.stable_id) {
-              this.engine.upsertItem(st.sessionId, st.activeTurn.turnId, {
-                ...userItem,
-                stable_id: update.messageId,
-              });
-            }
+        // If we are in a live turn (NOT replay) and already echoed the user message on `send` or `steer`,
+        // swallow the duplicate echo and attach late-bound `stable_id` if ACP provided `messageId`.
+        if (!slotId && !st.hydratingPromise && st.activeTurn) {
+          if (update.messageId && st.activeTurn.echoedUserAcpIds.has(update.messageId)) {
             return;
+          }
+          if (st.activeTurn.pendingLiveUserEchoItemIds.length > 0) {
+            const turn = this.engine.getTurn(st.sessionId, st.activeTurn.turnId);
+            const targetEchoId = update.messageId
+              ? st.activeTurn.pendingLiveUserEchoItemIds.shift()
+              : st.activeTurn.pendingLiveUserEchoItemIds[0];
+            const userItem = targetEchoId ? turn?.items.find((it) => it.id === targetEchoId) : undefined;
+            if (userItem && userItem.type === "user") {
+              if (update.messageId) {
+                st.activeTurn.echoedUserAcpIds.add(update.messageId);
+                if (!userItem.stable_id) {
+                  this.engine.upsertItem(st.sessionId, st.activeTurn.turnId, {
+                    ...userItem,
+                    stable_id: update.messageId,
+                  });
+                }
+              }
+              return;
+            }
           }
         }
 
-        // During replay (or external user turn): start a fresh Turn if the current replay turn already has assistant/tool items
+        // During replay (or external user turn): start a fresh Turn if the current turn already has non-user items
+        // OR if a distinct user `messageId` arrives.
         if (!slotId && st.activeTurn) {
           const currentTurn = this.engine.getTurn(st.sessionId, st.activeTurn.turnId);
           const hasNonUser = currentTurn?.items.some((it) => it.type !== "user");
-          if (hasNonUser) {
+          const distinctUserMsgId = Boolean(
+            update.messageId &&
+              st.activeTurn.activeUserItemId &&
+              st.activeTurn.activeUserItemId !== update.messageId,
+          );
+          if (hasNonUser || distinctUserMsgId) {
+            if (currentTurn && currentTurn.status === "running") {
+              this.engine.upsertTurn(st.sessionId, {
+                ...currentTurn,
+                status: "completed",
+                ended_at: new Date().toISOString(),
+              });
+            }
             st.activeTurn = null;
           }
         }
@@ -627,12 +858,82 @@ export class AcpAgentAdapter implements AapHandler {
         const existing = turn.items.find((it) => it.id === update.toolCallId);
         const seq =
           existing?.seq ?? this.engine.allocateItemSeq(st.sessionId, acc.turnId, slotId);
-        const nextTool = mergeToolCallIntoItem(
+        let nextTool = mergeToolCallIntoItem(
           existing?.type === "tool" ? existing : undefined,
           update,
           seq,
         );
+
+        // Link any referenced ACP terminalId to this toolCall so `terminal_update` streams into `ToolItem.output`
+        const linkedTermIds: string[] = [];
+        if (Array.isArray(update.content)) {
+          for (const c of update.content) {
+            if (c.type === "terminal" && c.terminalId) {
+              linkedTermIds.push(c.terminalId);
+            }
+          }
+        }
+        if (linkedTermIds.length === 0 && st.terminals.has(update.toolCallId)) {
+          linkedTermIds.push(update.toolCallId);
+        }
+        for (const tid of linkedTermIds) {
+          let term = st.terminals.get(tid);
+          if (!term) {
+            term = { chunks: [] };
+            st.terminals.set(tid, term);
+          }
+          term.toolCallId = update.toolCallId;
+          term.turnId = acc.turnId;
+          term.slotId = slotId;
+          if (nextTool.output === undefined) {
+            const termOut = formatTerminalOutput(term);
+            if (termOut !== undefined) {
+              nextTool = { ...nextTool, output: termOut };
+            }
+          }
+        }
+
         this.engine.upsertItem(st.sessionId, acc.turnId, nextTool, { slotId });
+        break;
+      }
+
+      case "terminal_update": {
+        if (!update.terminalId) return;
+        let term = st.terminals.get(update.terminalId);
+        if (!term) {
+          term = { chunks: [] };
+          st.terminals.set(update.terminalId, term);
+        }
+        const chunk = decodeTerminalOutput(update.output);
+        if (chunk) {
+          term.chunks.push(chunk);
+        }
+        if (update.exitStatus) {
+          if (update.exitStatus.exitCode !== undefined) term.exitCode = update.exitStatus.exitCode;
+          if (update.exitStatus.signal !== undefined) term.signal = update.exitStatus.signal;
+        }
+        const termOut = formatTerminalOutput(term);
+        if (termOut === undefined) return;
+
+        const targetToolId = term.toolCallId ?? update.terminalId;
+        const targetSlotId = term.slotId ?? slotId;
+        const targetTurnId =
+          term.turnId ?? (targetSlotId ? st.subagentTurns.get(targetSlotId)?.turnId : st.activeTurn?.turnId);
+        if (!targetTurnId) return;
+
+        const turn = this.engine.getTurn(st.sessionId, targetTurnId, targetSlotId);
+        const existing = turn?.items.find((it) => it.id === targetToolId);
+        if (existing && existing.type === "tool") {
+          this.engine.upsertItem(
+            st.sessionId,
+            targetTurnId,
+            {
+              ...existing,
+              output: termOut,
+            },
+            { slotId: targetSlotId },
+          );
+        }
         break;
       }
 
@@ -730,16 +1031,7 @@ export class AcpAgentAdapter implements AapHandler {
       }
 
       case "usage_update": {
-        this.engine.updateSession(st.sessionId, (cur) => ({
-          ...cur,
-          usage: {
-            ...(update.contextUsedTokens !== undefined ? { context_used_tokens: update.contextUsedTokens } : {}),
-            ...(update.contextLimitTokens !== undefined ? { context_limit_tokens: update.contextLimitTokens } : {}),
-            ...(update.inputTokens !== undefined ? { input_tokens: update.inputTokens } : {}),
-            ...(update.outputTokens !== undefined ? { output_tokens: update.outputTokens } : {}),
-            ...(update.costUsd !== undefined ? { cost_usd: update.costUsd } : {}),
-          },
-        }));
+        this.applyUsageToSession(st.sessionId, update);
         break;
       }
 
@@ -817,6 +1109,10 @@ export class AcpAgentAdapter implements AapHandler {
             }
           }
           return;
+        }
+
+        if (update.usage) {
+          this.applyUsageToSession(st.sessionId, update.usage);
         }
 
         if (rawState === "idle" || rawState === "error") {
@@ -1016,10 +1312,19 @@ export class AcpAgentAdapter implements AapHandler {
     params: { agent?: string; cwd?: string; cursor?: string; limit?: number },
     ctx: CallOptions,
   ): Promise<{ sessions: Session[]; next_cursor?: string }> {
+    const filterCwd = params.cwd ? tryCanonicalizeCwd(params.cwd) : undefined;
+    let nextCursor: string | undefined;
     if (this.driver.capabilities.supportsList) {
       try {
-        const remote = await this.driver.listSessions(params.cwd, ctx.signal);
-        for (const entry of remote) {
+        const listed = await this.driver.listSessions(
+          {
+            ...(filterCwd ? { cwd: filterCwd } : {}),
+            ...(params.cursor ? { cursor: params.cursor } : {}),
+          },
+          ctx.signal,
+        );
+        nextCursor = listed.nextCursor;
+        for (const entry of listed.sessions) {
           this.ensureManagedSession(entry.sessionId, {
             cwd: entry.cwd,
             title: entry.title ?? undefined,
@@ -1040,14 +1345,21 @@ export class AcpAgentAdapter implements AapHandler {
     return {
       sessions: this.engine.listSessions({
         agent: params.agent,
-        cwd: params.cwd,
+        cwd: filterCwd,
         limit: params.limit,
       }),
+      ...(nextCursor ? { next_cursor: nextCursor } : {}),
     };
   }
 
   watchSessions(params: { agent?: string; cwd?: string }, ctx: CallOptions): AsyncIterable<SessionsWatchEvent> {
-    return this.engine.watchSessions(params, ctx.signal);
+    return this.engine.watchSessions(
+      {
+        agent: params.agent,
+        cwd: params.cwd ? tryCanonicalizeCwd(params.cwd) : undefined,
+      },
+      ctx.signal,
+    );
   }
 
   async getSession(params: { session_id: ID }, _ctx: CallOptions): Promise<{ session: Session }> {
@@ -1055,7 +1367,7 @@ export class AcpAgentAdapter implements AapHandler {
   }
 
   async createSession(params: CreateSessionRequest, ctx: CallOptions): Promise<CreateSessionResponse> {
-    const cwd = params.cwd ?? this.defaultCwd;
+    const cwd = params.cwd ? tryCanonicalizeCwd(params.cwd) : this.defaultCwd;
     let sessionId: string;
     let setup: AcpSessionSetupResult;
     try {
@@ -1207,6 +1519,8 @@ export class AcpAgentAdapter implements AapHandler {
     st.activeTurn = {
       turnId,
       activeUserItemId: itemId,
+      pendingLiveUserEchoItemIds: [itemId],
+      echoedUserAcpIds: new Set(),
       activeMessageByAcpId: new Map(),
       activeThoughtByAcpId: new Map(),
       sawUnstableIds: false,
@@ -1229,6 +1543,11 @@ export class AcpAgentAdapter implements AapHandler {
       if (submission.mode === "v2_async") {
         // Attach late-bound native `messageId` onto `stable_id` without renaming `item.id`!
         if (submission.acceptedMessageId) {
+          if (st.activeTurn?.turnId === turnId) {
+            st.activeTurn.echoedUserAcpIds.add(submission.acceptedMessageId);
+            const idx = st.activeTurn.pendingLiveUserEchoItemIds.indexOf(itemId);
+            if (idx !== -1) st.activeTurn.pendingLiveUserEchoItemIds.splice(idx, 1);
+          }
           this.engine.upsertItem(st.sessionId, turnId, {
             ...userItem,
             stable_id: submission.acceptedMessageId,
@@ -1238,6 +1557,23 @@ export class AcpAgentAdapter implements AapHandler {
         // ACP v1: `completion` resolves when the turn ends
         void submission.completion.then(
           (res) => {
+            if (res.usage) {
+              this.engine.updateSession(st.sessionId, (cur) => ({
+                ...cur,
+                usage: {
+                  ...(cur.usage ?? {}),
+                  ...(typeof res.usage!.inputTokens === "number" && res.usage!.inputTokens >= 0
+                    ? { input_tokens: Math.trunc(res.usage!.inputTokens) }
+                    : {}),
+                  ...(typeof res.usage!.outputTokens === "number" && res.usage!.outputTokens >= 0
+                    ? { output_tokens: Math.trunc(res.usage!.outputTokens) }
+                    : {}),
+                  ...(typeof res.usage!.costUsd === "number" && res.usage!.costUsd >= 0
+                    ? { cost_usd: res.usage!.costUsd }
+                    : {}),
+                },
+              }));
+            }
             this.finishForegroundTurn(st, { stopReason: res.stopReason });
           },
           (err) => {
@@ -1301,6 +1637,7 @@ export class AcpAgentAdapter implements AapHandler {
         await this.driver.steerPrompt(params.session_id, blocks, ctx.signal);
         const itemSeq = this.engine.allocateItemSeq(params.session_id, st.activeTurn.turnId);
         const steerItemId = `usr_steer_${st.activeTurn.turnId}_${itemSeq}`;
+        st.activeTurn.pendingLiveUserEchoItemIds.push(steerItemId);
         this.engine.upsertItem(params.session_id, st.activeTurn.turnId, {
           id: steerItemId,
           seq: itemSeq,
@@ -1392,16 +1729,18 @@ export class AcpAgentAdapter implements AapHandler {
       if (!targetSel) {
         throw new AapError("invalid_argument", `Unknown selection ID: ${selId}`);
       }
-      const strVal = String(rawVal);
-      const updatedSetup = await this.driver.setSelection(params.session_id, targetSel, strVal, ctx.signal);
-      if (updatedSetup) {
+      const updatedSetup = await this.driver.setSelection(params.session_id, targetSel, rawVal, ctx.signal);
+      if (updatedSetup && (updatedSetup.configOptions || updatedSetup.modes || updatedSetup.availableCommands)) {
         this.applySetupToSession(st, updatedSetup);
       } else if (targetSel.ext?.["acp/source"] === "legacy_modes" && st.legacyModes) {
-        st.legacyModes = { ...st.legacyModes, currentModeId: strVal };
+        st.legacyModes = { ...st.legacyModes, currentModeId: String(rawVal) };
         const selections = mapAcpSelections(st.configOptions, st.legacyModes);
         this.engine.updateSession(params.session_id, (cur) => ({ ...cur, selections }));
       } else {
-        st.configOptions = st.configOptions.map((c) => (c.id === selId ? { ...c, currentValue: strVal } : c));
+        const nextVal = typeof rawVal === "boolean" ? rawVal : String(rawVal);
+        st.configOptions = st.configOptions.map((c) =>
+          (c.configId ?? c.id) === selId ? { ...c, currentValue: nextVal } : c,
+        );
         const selections = mapAcpSelections(st.configOptions, st.legacyModes);
         this.engine.updateSession(params.session_id, (cur) => ({ ...cur, selections }));
       }

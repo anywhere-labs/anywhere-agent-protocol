@@ -105,7 +105,7 @@ export class AcpJsonRpcConnection {
   static spawn(
     command: string,
     args: readonly string[] = [],
-    options?: { cwd?: string; env?: NodeJS.ProcessEnv },
+    options?: { cwd?: string; env?: NodeJS.ProcessEnv; onStderr?: (line: string) => void },
   ): AcpJsonRpcConnection {
     const child = spawn(command, [...args], {
       cwd: options?.cwd,
@@ -114,6 +114,15 @@ export class AcpJsonRpcConnection {
     });
     if (!child.stdout || !child.stdin) {
       throw new AapError("internal", `Failed to open stdio pipes for ACP command: ${command}`);
+    }
+    if (child.stderr) {
+      if (options?.onStderr) {
+        const errRl = readline.createInterface({ input: child.stderr, crlfDelay: Infinity });
+        errRl.on("line", options.onStderr);
+      } else {
+        // Always drain stderr so noisy ACP agents never block on a full 64 KB pipe buffer.
+        child.stderr.resume();
+      }
     }
     return new AcpJsonRpcConnection(child.stdout, child.stdin, child);
   }

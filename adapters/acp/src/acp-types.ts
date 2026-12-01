@@ -97,13 +97,15 @@ export interface AcpConfigSelectGroup {
 }
 
 export interface AcpSessionConfigOption {
-  id: string;
+  id?: string;
+  configId?: string;
   name: string;
   description?: string | null;
   category?: string | null;
   type?: string;
-  currentValue: string;
-  options: (AcpConfigSelectOption | AcpConfigSelectGroup)[];
+  currentValue?: string | boolean;
+  value?: string | boolean;
+  options?: (AcpConfigSelectOption | AcpConfigSelectGroup)[];
   _meta?: Record<string, unknown> | null;
 }
 
@@ -119,11 +121,13 @@ export interface AcpAvailableCommand {
 }
 
 export interface AcpAuthMethod {
-  id: string;
+  id?: string;
+  methodId?: string;
   name: string;
   description?: string | null;
   type?: string;
   args?: string[];
+  _meta?: Record<string, unknown>;
 }
 
 export interface AcpImplementationInfo {
@@ -142,6 +146,7 @@ export interface AcpV2InitializeResult {
     session?: {
       prompt?: { image?: Record<string, unknown> | boolean; audio?: Record<string, unknown> | boolean; embeddedContext?: Record<string, unknown> | boolean };
       delete?: Record<string, unknown> | boolean;
+      title?: Record<string, unknown> | boolean;
       setTitle?: Record<string, unknown> | boolean;
       fork?: Record<string, unknown> | boolean;
       steering?: Record<string, unknown> | boolean;
@@ -202,10 +207,22 @@ export interface AcpPermissionOption {
   kind?: "allow_once" | "allow_always" | "reject_once" | "reject_always" | string;
 }
 
+export type AcpPermissionSubject =
+  | string
+  | {
+      type?: string;
+      toolCall?: AcpToolCall;
+      title?: string;
+      description?: string;
+      summary?: string;
+      [k: string]: unknown;
+    };
+
 export interface AcpRequestPermissionParams {
   sessionId: string;
   title?: string;
-  subject?: string;
+  description?: string;
+  subject?: AcpPermissionSubject;
   toolCall?: AcpToolCall;
   options: AcpPermissionOption[];
 }
@@ -236,11 +253,23 @@ export interface AcpElicitationParams {
 // ── Session Update Notification Variants (v1 & v2) ─────────────────────────────────────────────────────────────
 
 export type AcpSessionUpdate =
+  | { sessionUpdate: "user_message"; messageId?: string; content?: AcpContentBlock[] }
   | { sessionUpdate: "user_message_chunk"; messageId?: string; content: AcpContentBlock }
+  | { sessionUpdate: "agent_message"; messageId?: string; content?: AcpContentBlock[] }
   | { sessionUpdate: "agent_message_chunk"; messageId?: string; content: AcpContentBlock }
+  | { sessionUpdate: "agent_thought"; messageId?: string; content?: AcpContentBlock[] }
   | { sessionUpdate: "agent_thought_chunk"; messageId?: string; content: AcpContentBlock }
+  | { sessionUpdate: "replay_complete" }
   | ({ sessionUpdate: "tool_call" } & AcpToolCall)
   | ({ sessionUpdate: "tool_call_update" } & AcpToolCall)
+  | {
+      sessionUpdate: "terminal_update";
+      terminalId: string;
+      command?: string;
+      cwd?: string;
+      output?: { data?: string; text?: string } | string;
+      exitStatus?: { exitCode?: number | null; signal?: string | null } | null;
+    }
   | { sessionUpdate: "plan"; entries: AcpPlanEntry[] }
   | {
       sessionUpdate: "plan_update";
@@ -263,14 +292,27 @@ export type AcpSessionUpdate =
       state?: "idle" | "running" | "error" | string;
       status?: "idle" | "running" | "error" | string;
       stopReason?: string;
+      usage?: {
+        used?: number;
+        size?: number;
+        inputTokens?: number;
+        outputTokens?: number;
+        totalTokens?: number;
+        costUsd?: number;
+        cost?: { amount?: number; currency?: string };
+      };
       error?: { code?: string; message?: string };
     }
   | {
       sessionUpdate: "usage_update";
+      used?: number;
+      size?: number;
+      cost?: { amount?: number; currency?: string };
       contextUsedTokens?: number;
       contextLimitTokens?: number;
       inputTokens?: number;
       outputTokens?: number;
+      totalTokens?: number;
       costUsd?: number;
     }
   | {
