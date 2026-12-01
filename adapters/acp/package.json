@@ -1,0 +1,32 @@
+{
+  "name": "@anywhere-labs/aap-adapter-acp",
+  "version": "0.1.0",
+  "description": "ACP v2 and v1 dual-driver adapter for Anywhere Agent Protocol (AAP)",
+  "license": "MIT",
+  "type": "module",
+  "main": "dist/src/index.js",
+  "types": "dist/src/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/src/index.d.ts",
+      "import": "./dist/src/index.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "dist/src",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
+  "sideEffects": false,
+  "scripts": {
+    "build": "node -e \"require('fs').rmSync('dist', { recursive: true, force: true })\" && tsc -p tsconfig.json",
+    "check": "tsc -p tsconfig.json --noEmit",
+    "test": "yarn build && node --test dist/tests/*.test.js"
+  },
+  "dependencies": {
+    "@anywhere-labs/aap": "0.1.0"
+  }
+}

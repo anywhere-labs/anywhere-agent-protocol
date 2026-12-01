@@ -1,0 +1,194 @@
+import { AapError, type Selection } from "@anywhere-labs/aap";
+
+import type {
+  AcpContentBlock,
+  AcpImplementationInfo,
+  AcpSessionListEntry,
+  AcpSessionSetupResult,
+  AcpV2InitializeResult,
+} from "./acp-types.js";
+import type { AcpDriverCapabilities, AcpPromptSubmission, AcpVersionDriver } from "./driver.js";
+import type { AcpJsonRpcConnection } from "./jsonrpc.js";
+import { mapAcpAuthMethods } from "./mapper.js";
+
+function isPresentCapability(val: unknown): boolean {
+  return val !== undefined && val !== null && val !== false;
+}
+
+/**
+ * ACP v2 Driver (`protocolVersion: 2`).
+ * - Negotiates v2 `initialize({ protocolVersion: 2, info, capabilities })` (no legacy IDE fs/terminal callbacks).
+ * - Enforces baseline `capabilities.session != null`.
+ * - Hydrates history via `session/resume({ sessionId, cwd, replayFrom: { type: "start" } })`.
+ * - Uses v2 non-blocking `session/prompt` acceptance (`{ messageId }`), with turn completion driven by `state_update`.
+ */
+export class AcpV2Driver implements AcpVersionDriver {
+  readonly protocolVersion = 2 as const;
+  readonly agentInfo: AcpImplementationInfo;
+  readonly authMethods;
+  readonly capabilities: AcpDriverCapabilities;
+
+  constructor(
+    private readonly rpc: AcpJsonRpcConnection,
+    initResult: AcpV2InitializeResult,
+    options?: { strictHardGate?: boolean },
+  ) {
+    if ((options?.strictHardGate ?? true) && initResult.capabilities?.session == null) {
+      throw new AapError(
+        "unsupported_capability",
+        "ACP v2 agent rejected: baseline `capabilities.session` (`session/list` + `session/resume`) is missing",
+      );
+    }
+
+    const sessionCaps = initResult.capabilities?.session ?? {};
+    const promptCaps = sessionCaps.prompt ?? {};
+    const metaSteering = Boolean(
+      (initResult._meta as Record<string, Record<string, unknown>> | undefined)?.steering?.supported,
+    );
+
+    this.agentInfo = initResult.info ?? initResult.agentInfo ?? { name: "acp-v2-agent", version: "2.0" };
+    this.authMethods = mapAcpAuthMethods(initResult.authMethods);
+    this.capabilities = {
+      supportsList: true,
+      supportsDelete: isPresentCapability(sessionCaps.delete),
+      supportsRename: isPresentCapability(sessionCaps.setTitle),
+      supportsFork: isPresentCapability(sessionCaps.fork),
+      supportsSteer: isPresentCapability(sessionCaps.steering) || metaSteering,
+      supportsImage: isPresentCapability(promptCaps.image),
+      supportsAudio: isPresentCapability(promptCaps.audio),
+    };
+  }
+
+  static async initialize(
+    rpc: AcpJsonRpcConnection,
+    clientInfo: AcpImplementationInfo,
+    options?: { strictHardGate?: boolean; signal?: AbortSignal },
+  ): Promise<AcpV2Driver> {
+    const res = await rpc.request<AcpV2InitializeResult>(
+      "initialize",
+      {
+        protocolVersion: 2,
+        info: clientInfo,
+        capabilities: {
+          auth: { terminal: {} },
+        },
+      },
+      options?.signal,
+    );
+    if (res.protocolVersion !== 2) {
+      throw new AapError("unsupported_capability", `Agent negotiated protocolVersion ${res.protocolVersion}, not 2`);
+    }
+    return new AcpV2Driver(rpc, res, options);
+  }
+
+  async authenticate(methodId: string, signal?: AbortSignal): Promise<void> {
+    await this.rpc.request("authenticate", { methodId }, signal);
+  }
+
+  async listSessions(cwd?: string, signal?: AbortSignal): Promise<AcpSessionListEntry[]> {
+    const res = await this.rpc.request<{ sessions?: AcpSessionListEntry[] } | AcpSessionListEntry[]>(
+      "session/list",
+      cwd ? { cwd } : {},
+      signal,
+    );
+    return Array.isArray(res) ? res : (res.sessions ?? []);
+  }
+
+  async newSession(cwd: string, signal?: AbortSignal): Promise<{ sessionId: string; setup: AcpSessionSetupResult }> {
+    const res = await this.rpc.request<AcpSessionSetupResult & { sessionId: string }>(
+      "session/new",
+      { cwd, mcpServers: [] },
+      signal,
+    );
+    return { sessionId: res.sessionId, setup: res };
+  }
+
+  async hydrateSession(sessionId: string, cwd: string, signal?: AbortSignal): Promise<AcpSessionSetupResult> {
+    const res = await this.rpc.request<AcpSessionSetupResult>(
+      "session/resume",
+      {
+        sessionId,
+        cwd,
+        mcpServers: [],
+        replayFrom: { type: "start" },
+      },
+      signal,
+    );
+    return res ?? {};
+  }
+
+  async deleteSession(sessionId: string, signal?: AbortSignal): Promise<void> {
+    if (!this.capabilities.supportsDelete) {
+      throw new AapError("unsupported_capability", "ACP v2 agent does not advertise `session/delete`");
+    }
+    await this.rpc.request("session/delete", { sessionId }, signal);
+  }
+
+  async renameSession(sessionId: string, title: string, signal?: AbortSignal): Promise<void> {
+    if (!this.capabilities.supportsRename) {
+      throw new AapError("unsupported_capability", "ACP v2 agent does not advertise `session/set_title`");
+    }
+    await this.rpc.request("session/set_title", { sessionId, title }, signal);
+  }
+
+  async forkSession(
+    sessionId: string,
+    cwd: string,
+    signal?: AbortSignal,
+  ): Promise<{ sessionId: string; setup: AcpSessionSetupResult }> {
+    if (!this.capabilities.supportsFork) {
+      throw new AapError("unsupported_capability", "ACP v2 agent does not advertise `session/fork`");
+    }
+    const res = await this.rpc.request<AcpSessionSetupResult & { sessionId: string }>(
+      "session/fork",
+      { sessionId, cwd },
+      signal,
+    );
+    return { sessionId: res.sessionId, setup: res };
+  }
+
+  async submitPrompt(
+    sessionId: string,
+    blocks: AcpContentBlock[],
+    options?: { idempotencyKey?: string; signal?: AbortSignal },
+  ): Promise<AcpPromptSubmission> {
+    const res = await this.rpc.request<{ messageId?: string }>(
+      "session/prompt",
+      {
+        sessionId,
+        prompt: blocks,
+        ...(options?.idempotencyKey ? { idempotencyKey: options.idempotencyKey } : {}),
+      },
+      options?.signal,
+    );
+    return {
+      mode: "v2_async",
+      ...(res?.messageId ? { acceptedMessageId: res.messageId } : {}),
+    };
+  }
+
+  async steerPrompt(sessionId: string, blocks: AcpContentBlock[], signal?: AbortSignal): Promise<void> {
+    if (!this.capabilities.supportsSteer) {
+      throw new AapError("unsupported_capability", "ACP v2 agent does not advertise steering");
+    }
+    await this.rpc.request("_session/steering", { sessionId, prompt: blocks }, signal);
+  }
+
+  cancelTurn(sessionId: string): void {
+    this.rpc.notify("session/cancel", { sessionId });
+  }
+
+  async setSelection(
+    sessionId: string,
+    selection: Selection,
+    value: string,
+    signal?: AbortSignal,
+  ): Promise<AcpSessionSetupResult | null> {
+    const res = await this.rpc.request<AcpSessionSetupResult>(
+      "session/set_config_option",
+      { sessionId, configId: selection.id, value },
+      signal,
+    );
+    return res ?? null;
+  }
+}

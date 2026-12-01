@@ -1,0 +1,14 @@
+{
+  "name": "@anywhere-labs/aap-example-meshcall",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "node -e \"require('fs').rmSync('dist', { recursive: true, force: true })\" && tsc -p tsconfig.json",
+    "start": "yarn build && MESHCALL_STRICT=1 node dist/src/demo.js"
+  },
+  "dependencies": {
+    "@anywhere-labs/aap": "0.1.0",
+    "meshcall": "^0.5.0"
+  }
+}

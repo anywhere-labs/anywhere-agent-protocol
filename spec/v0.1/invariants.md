@@ -41,7 +41,10 @@
 3. **`epoch` 何时保持、何时轮换**：
    - 具备持久稳定 ID 的后端（原生 AAP Agent、Codex、Claude 等）在进程休眠重启后**应保持 `epoch` 不变**；
    - 发生 `rewind` 截断历史、外部破坏性改写历史、或无持久 ID 的后端重启重新回放水合时，**必须切换新 `epoch`**，并在活跃 `watch` 流上直接推送一帧完整的新 `snapshot` 事件。
-4. **简单客户端零 `epoch` 负担**：不维护离线持久缓存且不跨页拼接的轻量客户端，只需在收到 `WatchEvent(type: "snapshot")` 时整份替换内存状态即可，无需编写额外的 `epoch` 比对逻辑；带 `before_turn_seq` 向上翻页时传入当前 `epoch`，若遇 `epoch_mismatch` 则整份刷新。
+4. **简单客户端零 `epoch` 负担，分页严格受 `max_turns` 约束**：
+   - `sessions.watch`（及 `watch_slot`）建立后的**第 1 帧固定必发完整当前快照**（`snapshot` / `slot_snapshot`），消灭「先查快照再订流」的竞态窗口；
+   - 不维护离线持久缓存且不向上翻页的轻量客户端，只需在收到 `snapshot` 事件时整份替换内存状态即可，无需编写额外的 `epoch` 比对逻辑；
+   - 调用 `sessions.get_timeline({ session_id, slot_id?, epoch?, before_turn_seq?, max_turns })` 拉取更早历史时，服务端**必须保证返回 `turns.length <= max_turns`**（若传了 `before_turn_seq` 则所有返回项均满足 `turn.seq < before_turn_seq`），并在 `epoch` 不一致时返回 `epoch_mismatch` 供客户端重刷当前快照。
 
 ---
 
@@ -65,3 +68,10 @@
 
 - **传输层取消**（`stdio/WS` 发送 `{ t: "cancel", id }`、关闭 `SSE` 请求、断开连接、MeshCall 流取消）：仅取消该次查询或退订该观察流并释放服务端监听句柄，**绝不中断**正在后台运行的 `Turn` 或 `Slot`。
 - **业务层中断**：唯有显式调用 `sessions.interrupt({ session_id, slot_id? })` 才会停止正在执行的 Agent 任务。
+
+---
+
+## 不变量 8：严禁传输内联 Base64 二进制，一律传递文件系统路径
+
+- 所有 `ContentPart`（`file_ref`、`attachment`）均只允许携带文件系统路径 `path`，协议层禁止出现任何内联 Base64 文件内容字段。
+- 若底层被适配的旧协议（如部分 ACP Agent 的图片块）要求传入文件内容字节，由运行在 Agent 同机上的 Adapter 自行读取 `path` 转换，绝不向 AAP 客户端或网络流暴露 Base64 大载荷。

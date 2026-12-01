@@ -43,16 +43,22 @@
 
 当前已完成 v0.1 规范定稿，各代码包按以下工程约定推进：
 
-- **TypeScript 子包**：使用 `yarn` 管理依赖、类型检查与测试（不提交 `yarn.lock`）。
-- **Python 子包**：使用 `uv` 管理环境与运行测试（`uv run pytest`，不提交 `uv.lock`）。
-- **Headless 兼容**：全部单元测试、传输层回环与 `conformance/` 录制回放均支持无图形界面环境直接运行。
-- **MeshCall 严格契约检查**：运行或修改 `examples/meshcall/` 及 MeshCall 绑定时开启 `MESHCALL_STRICT=1`。
+- **TypeScript 工作区**：
+  ```bash
+  yarn install                        # 安装依赖（不提交 yarn.lock）
+  yarn verify                         # 编译全部包并检查 spec/v0.1/schema.json 无漂移
+  yarn test                           # 运行引擎、ACP v2/v1 适配器及四传输层一致性测试
+  yarn --cwd examples/meshcall start  # 运行推荐的 MeshCall 传输层完整样例（MESHCALL_STRICT=1）
+  ```
+- **Python 子包（规划中）**：使用 `uv` 管理环境与运行测试（`uv run pytest`，不提交 `uv.lock`）。
+- **Headless 兼容**：全部单元测试、传输层回环与 `conformance/` 套件均支持无图形界面环境直接运行。
 
 ---
 
 ## 注意事项
 
 - **守住轻量协议边界**：不在 AAP 内耦合终端 PTY、文件管理器、云盘、设备注册或账号鉴权。
+- **严禁内联 Base64**：所有附件与文件引用一律传递文件系统路径 `path`；底层协议若需读取文件字节由同机 Adapter 本地读取转换。
 - **如实承载，不造假状态机**：适配器只将底层原生能力投影为 AAP 声明式原语，不在本地落库伪造底层不支持的工作流。
 - **适配器零正文持久化**：不在适配器层落盘保存完整对话消息正文，也不持久化短生命周期的 `client_msg_id`。
 - **仓库卫生**：严禁提交 Lockfile、`.env`、凭据或本机真实敏感路径。
@@ -63,11 +69,12 @@
 
 - [x] 仓库骨架与协作规范（[`AGENTS.md`](AGENTS.md)）
 - [x] 架构总览与 AAP vs ACP 全维度对比（[`docs/protocol-overview.md`](docs/protocol-overview.md)）
-- [x] `spec/v0.1` 协议核心规范、状态机不变量与四类传输层绑定规范（[`spec/v0.1/`](spec/README.md)）
-- [ ] `packages/aap-ts` & `packages/aap-py`：核心类型/Schema 与 `stdio` / `WebSocket` / `Streamable HTTP` 传输实现
-- [ ] `examples/`：`stdio` / `WebSocket` 最小回环示例与 `examples/meshcall/` 推荐传输层完整样例
-- [ ] `conformance/`：传输无关一致性黑盒测试集与录制回放夹具
-- [ ] `adapters/acp`：通用 ACP（v2 / v1）兼容适配器
+- [x] `spec/v0.1` 协议核心规范、状态机不变量、四类传输层规范与自动导出的 [`schema.json`](spec/v0.1/schema.json)
+- [x] `@anywhere-labs/aap`（TypeScript）：Zod Schema、状态归约器、`AapSessionEngine`、以及 `stdio` / `WebSocket` / `Streamable HTTP+SSE` / `MeshCall` 四种传输层实现
+- [x] `examples/meshcall/`：推荐的 MeshCall 传输层可运行样例（`MESHCALL_STRICT=1`）
+- [x] `conformance/`：覆盖 `stdio`、`WebSocket`、`HTTP+SSE` 与 `MeshCall (Noise_IK E2EE)` 的一致性测试集
+- [x] `@anywhere-labs/aap-adapter-acp`：ACP v2 与 ACP v1 双驱动适配器（自动协商回退、多态 Plan/Subagent Slots、审批与 Elicitation 冒泡仲裁）
+- [ ] `packages/aap-py`：Python 核心 SDK（`uv` + Pydantic v2）与跨语言互操作测试
 - [ ] `adapters/codex` & `adapters/claude`：主力 Agent 原生私有协议适配器
 
 ---

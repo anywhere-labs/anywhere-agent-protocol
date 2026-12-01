@@ -1,0 +1,22 @@
+{
+  "name": "anywhere-agent-protocol-monorepo",
+  "private": true,
+  "packageManager": "yarn@1.22.22",
+  "workspaces": [
+    "packages/*",
+    "adapters/*",
+    "examples/*",
+    "conformance"
+  ],
+  "scripts": {
+    "build": "yarn --cwd packages/aap-ts build && yarn --cwd adapters/acp build && yarn --cwd examples/meshcall build && yarn --cwd conformance build",
+    "verify": "yarn build && yarn schema:export --check",
+    "schema:export": "node packages/aap-ts/dist/src/export-schema.js",
+    "test": "yarn build && node --test packages/aap-ts/dist/tests/*.test.js adapters/acp/dist/tests/*.test.js conformance/dist/tests/*.test.js"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.0",
+    "@types/ws": "^8.18.1",
+    "typescript": "^5.8.3"
+  }
+}

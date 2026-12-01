@@ -1,0 +1,56 @@
+import type { AuthMethod, Selection } from "@anywhere-labs/aap";
+
+import type {
+  AcpContentBlock,
+  AcpImplementationInfo,
+  AcpSessionListEntry,
+  AcpSessionSetupResult,
+} from "./acp-types.js";
+
+export interface AcpDriverCapabilities {
+  supportsList: boolean;
+  supportsDelete: boolean;
+  supportsRename: boolean;
+  supportsFork: boolean;
+  supportsSteer: boolean;
+  supportsImage: boolean;
+  supportsAudio: boolean;
+}
+
+export type AcpPromptSubmission =
+  | {
+      mode: "v2_async";
+      acceptedMessageId?: string;
+    }
+  | {
+      mode: "v1_blocking";
+      completion: Promise<{ stopReason: string }>;
+    };
+
+export interface AcpVersionDriver {
+  readonly protocolVersion: 1 | 2;
+  readonly agentInfo: AcpImplementationInfo;
+  readonly authMethods: AuthMethod[];
+  readonly capabilities: AcpDriverCapabilities;
+
+  authenticate(methodId: string, signal?: AbortSignal): Promise<void>;
+  listSessions(cwd?: string, signal?: AbortSignal): Promise<AcpSessionListEntry[]>;
+  newSession(cwd: string, signal?: AbortSignal): Promise<{ sessionId: string; setup: AcpSessionSetupResult }>;
+  hydrateSession(sessionId: string, cwd: string, signal?: AbortSignal): Promise<AcpSessionSetupResult>;
+  deleteSession(sessionId: string, signal?: AbortSignal): Promise<void>;
+  renameSession(sessionId: string, title: string, signal?: AbortSignal): Promise<void>;
+  forkSession(sessionId: string, cwd: string, signal?: AbortSignal): Promise<{ sessionId: string; setup: AcpSessionSetupResult }>;
+  submitPrompt(
+    sessionId: string,
+    blocks: AcpContentBlock[],
+    options?: { idempotencyKey?: string; signal?: AbortSignal },
+  ): Promise<AcpPromptSubmission>;
+  steerPrompt(sessionId: string, blocks: AcpContentBlock[], signal?: AbortSignal): Promise<void>;
+  cancelTurn(sessionId: string): void;
+  setSelection(
+    sessionId: string,
+    selection: Selection,
+    value: string,
+    signal?: AbortSignal,
+  ): Promise<AcpSessionSetupResult | null>;
+}

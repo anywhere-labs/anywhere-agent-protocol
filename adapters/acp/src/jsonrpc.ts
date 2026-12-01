@@ -1,0 +1,293 @@
+import { spawn, type ChildProcess } from "node:child_process";
+import * as readline from "node:readline";
+import type { Readable, Writable } from "node:stream";
+
+import { AapError } from "@anywhere-labs/aap";
+
+import type {
+  JsonRpcErrorObject,
+  JsonRpcFailure,
+  JsonRpcId,
+  JsonRpcMessage,
+  JsonRpcNotification,
+  JsonRpcRequest,
+  JsonRpcResponse,
+} from "./acp-types.js";
+
+export class JsonRpcRemoteError extends Error {
+  readonly code: number;
+  readonly data?: unknown;
+
+  constructor(err: JsonRpcErrorObject) {
+    super(err.message);
+    this.name = "JsonRpcRemoteError";
+    this.code = err.code;
+    this.data = err.data;
+  }
+}
+
+function isObject(v: unknown): v is Record<string, unknown> {
+  return typeof v === "object" && v !== null && !Array.isArray(v);
+}
+
+export interface AcpReverseRequestContext {
+  id: JsonRpcId;
+  signal: AbortSignal;
+}
+
+export type AcpNotificationHandler = (method: string, params: unknown) => void;
+export type AcpRequestHandler = (
+  method: string,
+  params: unknown,
+  ctx: AcpReverseRequestContext,
+) => Promise<unknown>;
+
+/**
+ * Bidirectional JSON-RPC 2.0 connection over NDJSON streams (`stdin`/`stdout` of an ACP agent subprocess
+ * or in-memory duplex test streams).
+ *
+ * Agent → Client reverse RPCs (`session/request_permission`, `elicitation/create`) are caught here
+ * so the ACP Adapter can project them into non-blocking AAP `Interactions` and resolve the JSON-RPC promise
+ * only when an AAP client calls `sessions.interact`.
+ */
+export class AcpJsonRpcConnection {
+  private nextId = 1;
+  private closed = false;
+  private readonly pendingOutbound = new Map<
+    JsonRpcId,
+    { resolve: (res: unknown) => void; reject: (err: Error) => void }
+  >();
+  private readonly activeInbound = new Map<JsonRpcId, AbortController>();
+  private readonly notificationHandlers = new Set<AcpNotificationHandler>();
+  private requestHandler: AcpRequestHandler | null = null;
+  private readonly rl: readline.Interface;
+  private readonly closeCallbacks = new Set<() => void>();
+
+  constructor(
+    private readonly input: Readable,
+    private readonly output: Writable,
+    private readonly childProcess?: ChildProcess,
+  ) {
+    this.rl = readline.createInterface({ input: this.input, crlfDelay: Infinity });
+    this.rl.on("line", (line) => {
+      const trimmed = line.trim();
+      if (!trimmed) return;
+      let parsed: JsonRpcMessage;
+      try {
+        parsed = JSON.parse(trimmed) as JsonRpcMessage;
+      } catch {
+        return;
+      }
+      this.dispatchMessage(parsed);
+    });
+
+    const handleClose = () => {
+      if (this.closed) return;
+      this.closed = true;
+      const err = new AapError("internal", "ACP JSON-RPC connection closed", { retryable: true });
+      for (const [, p] of this.pendingOutbound) {
+        p.reject(err);
+      }
+      this.pendingOutbound.clear();
+      for (const [, ac] of this.activeInbound) {
+        ac.abort();
+      }
+      this.activeInbound.clear();
+      for (const cb of this.closeCallbacks) cb();
+    };
+
+    this.rl.on("close", handleClose);
+    this.input.on("error", handleClose);
+    this.output.on("error", handleClose);
+    this.childProcess?.on("exit", handleClose);
+  }
+
+  static spawn(
+    command: string,
+    args: readonly string[] = [],
+    options?: { cwd?: string; env?: NodeJS.ProcessEnv },
+  ): AcpJsonRpcConnection {
+    const child = spawn(command, [...args], {
+      cwd: options?.cwd,
+      env: { ...process.env, ...(options?.env ?? {}) },
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    if (!child.stdout || !child.stdin) {
+      throw new AapError("internal", `Failed to open stdio pipes for ACP command: ${command}`);
+    }
+    return new AcpJsonRpcConnection(child.stdout, child.stdin, child);
+  }
+
+  onNotification(handler: AcpNotificationHandler): () => void {
+    this.notificationHandlers.add(handler);
+    return () => this.notificationHandlers.delete(handler);
+  }
+
+  onRequest(handler: AcpRequestHandler): void {
+    this.requestHandler = handler;
+  }
+
+  onClose(cb: () => void): () => void {
+    this.closeCallbacks.add(cb);
+    return () => this.closeCallbacks.delete(cb);
+  }
+
+  private writeJson(msg: unknown): void {
+    if (this.closed) {
+      throw new AapError("internal", "ACP connection is closed", { retryable: true });
+    }
+    this.output.write(`${JSON.stringify(msg)}\n`);
+  }
+
+  private dispatchMessage(msg: JsonRpcMessage): void {
+    if (!isObject(msg) || msg.jsonrpc !== "2.0") return;
+
+    // Response to our outbound request
+    if (!("method" in msg) && ("result" in msg || "error" in msg)) {
+      const resp = msg as JsonRpcResponse;
+      if (resp.id === null) return;
+      const pending = this.pendingOutbound.get(resp.id);
+      if (!pending) return;
+      this.pendingOutbound.delete(resp.id);
+      if ("error" in resp) {
+        pending.reject(new JsonRpcRemoteError((resp as JsonRpcFailure).error));
+      } else {
+        pending.resolve(resp.result);
+      }
+      return;
+    }
+
+    // Inbound request from Agent -> Client (has id + method)
+    if ("method" in msg && typeof msg.method === "string" && "id" in msg && msg.id !== undefined && msg.id !== null) {
+      const req = msg as JsonRpcRequest;
+      void this.handleInboundRequest(req);
+      return;
+    }
+
+    // Inbound notification from Agent -> Client (method without id)
+    if ("method" in msg && typeof msg.method === "string") {
+      const notif = msg as JsonRpcNotification;
+      if (notif.method === "$/cancel_request" || notif.method === "$/cancelRequest") {
+        const params = isObject(notif.params) ? notif.params : {};
+        const reqId = (params.id ?? params.requestId) as JsonRpcId | undefined;
+        if (reqId !== undefined) {
+          const ac = this.activeInbound.get(reqId);
+          if (ac) {
+            this.activeInbound.delete(reqId);
+            ac.abort();
+          }
+        }
+        return;
+      }
+      for (const handler of this.notificationHandlers) {
+        handler(notif.method, notif.params);
+      }
+    }
+  }
+
+  private async handleInboundRequest(req: JsonRpcRequest): Promise<void> {
+    if (!this.requestHandler) {
+      this.writeJson({
+        jsonrpc: "2.0",
+        id: req.id,
+        error: { code: -32601, message: `Method not supported: ${req.method}` },
+      });
+      return;
+    }
+
+    const ac = new AbortController();
+    this.activeInbound.set(req.id, ac);
+    try {
+      const result = await this.requestHandler(req.method, req.params, {
+        id: req.id,
+        signal: ac.signal,
+      });
+      if (!this.closed) {
+        this.writeJson({ jsonrpc: "2.0", id: req.id, result });
+      }
+    } catch (err) {
+      if (!this.closed) {
+        const code = err instanceof JsonRpcRemoteError ? err.code : -32603;
+        const message = err instanceof Error ? err.message : String(err);
+        this.writeJson({ jsonrpc: "2.0", id: req.id, error: { code, message } });
+      }
+    } finally {
+      this.activeInbound.delete(req.id);
+    }
+  }
+
+  request<TRes = unknown>(method: string, params?: unknown, signal?: AbortSignal): Promise<TRes> {
+    if (this.closed) {
+      return Promise.reject(new AapError("internal", "ACP connection is closed", { retryable: true }));
+    }
+    if (signal?.aborted) {
+      return Promise.reject(new AapError("cancelled", "ACP request aborted"));
+    }
+
+    const id = this.nextId++;
+    return new Promise<TRes>((resolve, reject) => {
+      const onAbort = () => {
+        if (this.pendingOutbound.delete(id)) {
+          try {
+            this.notify("$/cancel_request", { id });
+          } catch {
+            // Ignore write errors on cancel
+          }
+          reject(new AapError("cancelled", `ACP request ${method} cancelled`));
+        }
+      };
+      signal?.addEventListener("abort", onAbort, { once: true });
+
+      this.pendingOutbound.set(id, {
+        resolve: (val) => {
+          signal?.removeEventListener("abort", onAbort);
+          resolve(val as TRes);
+        },
+        reject: (err) => {
+          signal?.removeEventListener("abort", onAbort);
+          reject(err);
+        },
+      });
+
+      try {
+        this.writeJson({
+          jsonrpc: "2.0",
+          id,
+          method,
+          ...(params !== undefined ? { params } : {}),
+        });
+      } catch (err) {
+        this.pendingOutbound.delete(id);
+        signal?.removeEventListener("abort", onAbort);
+        reject(err instanceof Error ? err : new Error(String(err)));
+      }
+    });
+  }
+
+  notify(method: string, params?: unknown): void {
+    this.writeJson({
+      jsonrpc: "2.0",
+      method,
+      ...(params !== undefined ? { params } : {}),
+    });
+  }
+
+  async close(): Promise<void> {
+    this.closed = true;
+    this.rl.close();
+    if (this.childProcess && this.childProcess.exitCode === null) {
+      this.childProcess.kill("SIGTERM");
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(() => {
+          this.childProcess?.kill("SIGKILL");
+          resolve();
+        }, 1500);
+        timer.unref();
+        this.childProcess!.once("exit", () => {
+          clearTimeout(timer);
+          resolve();
+        });
+      });
+    }
+  }
+}

@@ -1,0 +1,1469 @@
+import { randomUUID } from "node:crypto";
+
+import {
+  AAP_PROTOCOL_VERSION,
+  AapError,
+  AapSessionEngine,
+  cap,
+  type AapHandler,
+  type AgentDescriptor,
+  type AgentsWatchEvent,
+  type AuthenticateResult,
+  type CallOptions,
+  type CommandInvocation,
+  type ContentPart,
+  type CreateSessionRequest,
+  type CreateSessionResponse,
+  type ID,
+  type InspectContextRequest,
+  type InspectContextResponse,
+  type QueuedMessage,
+  type RunSessionActionResponse,
+  type Selection,
+  type SelectionValue,
+  type SendResult,
+  type Session,
+  type SessionsWatchEvent,
+  type SlotSnapshot,
+  type SlotWatchEvent,
+  type Snapshot,
+  type TimelineItem,
+  type TimelineSlice,
+  type Turn,
+  type WatchEvent,
+} from "@anywhere-labs/aap";
+
+import type {
+  AcpElicitationParams,
+  AcpImplementationInfo,
+  AcpRequestPermissionParams,
+  AcpSessionConfigOption,
+  AcpSessionModeState,
+  AcpSessionSetupResult,
+  AcpSessionUpdate,
+  AcpSessionUpdateNotificationParams,
+  AcpV1InitializeResult,
+  AcpV2InitializeResult,
+} from "./acp-types.js";
+import type { AcpVersionDriver } from "./driver.js";
+import { AcpJsonRpcConnection, JsonRpcRemoteError, type AcpReverseRequestContext } from "./jsonrpc.js";
+import {
+  aapPartsToAcpPrompt,
+  acpBlockToAapPart,
+  buildDynamicSessionCapabilities,
+  classifyAcpDomainError,
+  mapAcpCommands,
+  mapAcpPlanEntries,
+  mapAcpSelections,
+  mapElicitationToInteraction,
+  mapPermissionRequestToInteraction,
+  mergeToolCallIntoItem,
+} from "./mapper.js";
+import { AcpV1Driver } from "./v1-driver.js";
+import { AcpV2Driver } from "./v2-driver.js";
+
+interface ManagedTurnAccumulator {
+  turnId: ID;
+  slotId?: ID;
+  activeUserItemId?: ID;
+  expectedEchoText?: string;
+  acceptedUserMessageId?: string;
+  activeMessageItemId?: ID;
+  activeMessageByAcpId: Map<string, ID>;
+  activeThoughtItemId?: ID;
+  activeThoughtByAcpId: Map<string, ID>;
+  sawUnstableIds: boolean;
+}
+
+interface ManagedSessionState {
+  sessionId: ID;
+  cwd: string;
+  hydrated: boolean;
+  hydratingPromise: Promise<void> | null;
+  everHydratedOnce: boolean;
+  sawUnstableReplayIds: boolean;
+  running: boolean;
+  configOptions: AcpSessionConfigOption[];
+  legacyModes: AcpSessionModeState | null;
+  activeTurn: ManagedTurnAccumulator | null;
+  subagentTurns: Map<ID, ManagedTurnAccumulator>;
+}
+
+interface PendingReverseInteraction {
+  sessionId: ID;
+  kind: "permission" | "elicitation";
+  resolveRpc: (result: unknown) => void;
+}
+
+export interface AcpAdapterOptions {
+  agentId?: string;
+  agentTitle?: string;
+  defaultCwd?: string;
+  preferredVersion?: "auto" | 1 | 2;
+  strictHardGate?: boolean;
+  clientInfo?: AcpImplementationInfo;
+}
+
+/**
+ * Full AAP v0.1 Adapter for ACP v2 and ACP v1 agents.
+ * - Negotiates ACP v2 first and falls back cleanly to ACP v1 (`preferredVersion: "auto"`).
+ * - Converts ACP reverse RPCs (`session/request_permission`, `elicitation/create`) into pure AAP `Interactions`
+ *   with automatic Subagent `Slot` bubbling and multi-client first-responder arbitration.
+ * - Coalesces ACP incremental chunks into AAP whole-item replacements (`item_upsert`) with late-bound `stable_id`.
+ */
+export class AcpAgentAdapter implements AapHandler {
+  readonly engine = new AapSessionEngine();
+  private driver!: AcpVersionDriver;
+  private agentId: string;
+  private agentTitle?: string;
+  private readonly defaultCwd: string;
+  private authenticated = true;
+  private readonly managedSessions = new Map<ID, ManagedSessionState>();
+  private readonly subagentParentMap = new Map<ID, ID>(); // subagentSessionId -> parentSessionId
+  private readonly pendingInteractions = new Map<ID, PendingReverseInteraction>();
+
+  private constructor(
+    private readonly rpc: AcpJsonRpcConnection,
+    options: AcpAdapterOptions = {},
+  ) {
+    this.agentId = options.agentId ?? "acp";
+    this.agentTitle = options.agentTitle;
+    this.defaultCwd = options.defaultCwd ?? process.cwd();
+
+    this.rpc.onNotification((method, params) => {
+      if (method === "session/update") {
+        this.handleSessionUpdateNotification(params as AcpSessionUpdateNotificationParams);
+      }
+    });
+
+    this.rpc.onRequest((method, params, ctx) => this.handleReverseRequest(method, params, ctx));
+  }
+
+  static async connect(rpc: AcpJsonRpcConnection, options: AcpAdapterOptions = {}): Promise<AcpAgentAdapter> {
+    const adapter = new AcpAgentAdapter(rpc, options);
+    await adapter.negotiateDriver(options);
+    return adapter;
+  }
+
+  get negotiatedProtocolVersion(): 1 | 2 {
+    return this.driver.protocolVersion;
+  }
+
+  private async negotiateDriver(options: AcpAdapterOptions): Promise<void> {
+    const clientInfo = options.clientInfo ?? {
+      name: "anywhere-agent-protocol",
+      title: "Anywhere Agent Protocol ACP Adapter",
+      version: "0.1.0",
+    };
+    const pref = options.preferredVersion ?? "auto";
+
+    if (pref === 2) {
+      this.driver = await AcpV2Driver.initialize(this.rpc, clientInfo, {
+        strictHardGate: options.strictHardGate,
+      });
+    } else if (pref === 1) {
+      this.driver = await AcpV1Driver.initialize(this.rpc, clientInfo, {
+        strictHardGate: options.strictHardGate,
+      });
+    } else {
+      // Auto side-by-side negotiation: request v2 first; if agent replies protocolVersion 1 or errors on v2 shape, fall back to v1
+      try {
+        const raw = await this.rpc.request<AcpV2InitializeResult | AcpV1InitializeResult>("initialize", {
+          protocolVersion: 2,
+          info: clientInfo,
+          clientInfo, // Helps dual-stack v1/v2 agents parse clientInfo cleanly during negotiation
+          capabilities: { auth: { terminal: {} } },
+          clientCapabilities: { auth: { terminal: true } },
+        });
+        if (raw.protocolVersion === 2) {
+          this.driver = new AcpV2Driver(this.rpc, raw, { strictHardGate: options.strictHardGate });
+        } else {
+          this.driver = new AcpV1Driver(this.rpc, raw as AcpV1InitializeResult, {
+            strictHardGate: options.strictHardGate,
+          });
+        }
+      } catch (err) {
+        if (err instanceof AapError && err.code === "unsupported_capability") throw err;
+        this.driver = await AcpV1Driver.initialize(this.rpc, clientInfo, {
+          strictHardGate: options.strictHardGate,
+        });
+      }
+    }
+
+    if (!options.agentId) {
+      this.agentId = this.driver.agentInfo.name;
+    }
+    this.syncAgentDescriptor();
+  }
+
+  private syncAgentDescriptor(): void {
+    const desc: AgentDescriptor = {
+      id: this.agentId,
+      title: this.agentTitle ?? this.driver.agentInfo.title ?? this.driver.agentInfo.name,
+      version: this.driver.agentInfo.version,
+      protocol_version: AAP_PROTOCOL_VERSION,
+      status: this.authenticated ? "ready" : "unauthenticated",
+      auth: {
+        status: this.authenticated ? "authenticated" : "unauthenticated",
+        methods: this.driver.authMethods,
+      },
+      capabilities: {
+        create_session: cap(true, this.authenticated, this.authenticated ? undefined : "unauthenticated"),
+        get_sessions: cap(this.driver.capabilities.supportsList, this.driver.capabilities.supportsList && this.authenticated),
+        watch_sessions: cap(true, true),
+        inspect_context: cap(true, true),
+      },
+      ext: {
+        "acp/protocol_version": this.driver.protocolVersion,
+      },
+    };
+    this.engine.upsertAgent(desc);
+  }
+
+  private buildSessionCapabilities(running: boolean) {
+    return buildDynamicSessionCapabilities({
+      running,
+      supportsSteer: this.driver.capabilities.supportsSteer,
+      supportsDelete: this.driver.capabilities.supportsDelete,
+      supportsRename: this.driver.capabilities.supportsRename,
+      supportsFork: this.driver.capabilities.supportsFork,
+      supportsImage: this.driver.capabilities.supportsImage,
+      supportsAudio: this.driver.capabilities.supportsAudio,
+    });
+  }
+
+  private ensureManagedSession(
+    sessionId: ID,
+    meta: { cwd?: string; title?: string; createdAt?: string; updatedAt?: string; hydrated?: boolean },
+  ): ManagedSessionState {
+    let st = this.managedSessions.get(sessionId);
+    const now = new Date().toISOString();
+    if (!st) {
+      st = {
+        sessionId,
+        cwd: meta.cwd ?? this.defaultCwd,
+        hydrated: Boolean(meta.hydrated),
+        hydratingPromise: null,
+        everHydratedOnce: Boolean(meta.hydrated),
+        sawUnstableReplayIds: false,
+        running: false,
+        configOptions: [],
+        legacyModes: null,
+        activeTurn: null,
+        subagentTurns: new Map(),
+      };
+      this.managedSessions.set(sessionId, st);
+
+      const sessionObj: Session = {
+        id: sessionId,
+        agent: {
+          id: this.agentId,
+          title: this.agentTitle ?? this.driver.agentInfo.title ?? this.driver.agentInfo.name,
+          version: this.driver.agentInfo.version,
+        },
+        native_session_id: sessionId,
+        title: meta.title || "Untitled session",
+        cwd: st.cwd,
+        status: "idle",
+        created_at: meta.createdAt ?? now,
+        updated_at: meta.updatedAt ?? now,
+        capabilities: this.buildSessionCapabilities(false),
+        selections: [],
+        commands: [],
+        actions: [],
+      };
+      this.engine.registerSession(sessionObj, {
+        epoch: `ep_${sessionId}_1`,
+        load: { state: st.hydrated ? "ready" : "loading" },
+      });
+    } else if (meta.title || meta.updatedAt) {
+      this.engine.updateSession(sessionId, (cur) => ({
+        ...cur,
+        ...(meta.title ? { title: meta.title } : {}),
+        ...(meta.updatedAt ? { updated_at: meta.updatedAt } : {}),
+      }));
+    }
+    return st;
+  }
+
+  private applySetupToSession(st: ManagedSessionState, setup: AcpSessionSetupResult): void {
+    if (setup.configOptions) st.configOptions = [...setup.configOptions];
+    if (setup.modes !== undefined) st.legacyModes = setup.modes ?? null;
+    const selections = mapAcpSelections(st.configOptions, st.legacyModes);
+    const commands = setup.availableCommands ? mapAcpCommands(setup.availableCommands) : undefined;
+
+    this.engine.updateSession(st.sessionId, (cur) => ({
+      ...cur,
+      ...(setup.title ? { title: setup.title } : {}),
+      selections,
+      ...(commands !== undefined ? { commands } : {}),
+      capabilities: this.buildSessionCapabilities(st.running),
+    }));
+  }
+
+  private setRunningState(st: ManagedSessionState, running: boolean): void {
+    st.running = running;
+    this.engine.updateSession(st.sessionId, (cur) => ({
+      ...cur,
+      status: running ? "running" : "idle",
+      updated_at: new Date().toISOString(),
+      capabilities: this.buildSessionCapabilities(running),
+    }));
+  }
+
+  private async ensureHydrated(sessionId: ID, signal?: AbortSignal): Promise<ManagedSessionState> {
+    const st = this.managedSessions.get(sessionId) ?? this.ensureManagedSession(sessionId, {});
+    if (st.hydrated) return st;
+    if (st.hydratingPromise) {
+      await st.hydratingPromise;
+      return st;
+    }
+
+    const runHydrate = async () => {
+      this.engine.setLoadState(sessionId, { state: "loading" });
+      if (st.everHydratedOnce && st.sawUnstableReplayIds) {
+        this.engine.resetTimelineEpoch(sessionId, []);
+      }
+      st.activeTurn = null;
+      try {
+        const setup = await this.driver.hydrateSession(sessionId, st.cwd, signal);
+        // Finalize any open replay turn populated asynchronously by `session/update` notifications
+        const replayTurn = st.activeTurn as ManagedTurnAccumulator | null;
+        if (replayTurn) {
+          const openTurn = this.engine.getTurn(sessionId, replayTurn.turnId);
+          if (openTurn && openTurn.status === "running") {
+            this.engine.upsertTurn(sessionId, {
+              ...openTurn,
+              status: "completed",
+              ended_at: new Date().toISOString(),
+            });
+          }
+          if (replayTurn.sawUnstableIds) {
+            st.sawUnstableReplayIds = true;
+          }
+          st.activeTurn = null;
+        }
+        this.applySetupToSession(st, setup);
+        st.hydrated = true;
+        st.everHydratedOnce = true;
+        this.engine.setLoadState(sessionId, { state: "ready" });
+      } catch (err) {
+        const domainErr = classifyAcpDomainError(err);
+        if (domainErr.code === "auth_required") {
+          this.authenticated = false;
+          this.syncAgentDescriptor();
+        }
+        this.engine.setLoadState(sessionId, { state: "failed", error: domainErr });
+      } finally {
+        st.hydratingPromise = null;
+      }
+    };
+
+    st.hydratingPromise = runHydrate();
+    await st.hydratingPromise;
+    return st;
+  }
+
+  // ── Inbound ACP Notifications → AAP Whole-Item Upserts ─────────────────────────────────────────
+
+  private handleSessionUpdateNotification(params: AcpSessionUpdateNotificationParams): void {
+    if (!params || !params.sessionId || !params.update) return;
+
+    // Determine whether this notification belongs to a child Subagent Slot
+    const parentId = params.parentSessionId ?? this.subagentParentMap.get(params.sessionId);
+    if (parentId && parentId !== params.sessionId) {
+      this.subagentParentMap.set(params.sessionId, parentId);
+      const parentSt = this.managedSessions.get(parentId);
+      if (parentSt) {
+        this.applyUpdateToTarget(parentSt, params.update, params.sessionId);
+      }
+      return;
+    }
+
+    const st = this.managedSessions.get(params.sessionId);
+    if (!st) return;
+    this.applyUpdateToTarget(st, params.update, undefined);
+  }
+
+  private ensureTurnAccumulator(st: ManagedSessionState, slotId?: ID): ManagedTurnAccumulator {
+    if (slotId) {
+      let acc = st.subagentTurns.get(slotId);
+      if (!acc) {
+        // Ensure timeline slot exists first
+        const now = new Date().toISOString();
+        if (!this.engine.getSnapshot(st.sessionId).slots.some((s) => s.id === slotId)) {
+          this.engine.upsertTimelineSlot(st.sessionId, {
+            id: slotId,
+            kind: "timeline",
+            role: "subagent",
+            title: `Subagent ${slotId}`,
+            status: "running",
+            capabilities: { interrupt: cap(true, true) },
+            updated_at: now,
+          });
+        }
+        const seq = this.engine.allocateTurnSeq(st.sessionId, slotId);
+        const turnId = `turn_${slotId}_${seq}`;
+        this.engine.upsertTurn(
+          st.sessionId,
+          {
+            id: turnId,
+            seq,
+            status: "running",
+            started_at: now,
+            items: [],
+          },
+          { slotId },
+        );
+        acc = {
+          turnId,
+          slotId,
+          activeMessageByAcpId: new Map(),
+          activeThoughtByAcpId: new Map(),
+          sawUnstableIds: false,
+        };
+        st.subagentTurns.set(slotId, acc);
+      }
+      return acc;
+    }
+
+    if (!st.activeTurn) {
+      const seq = this.engine.allocateTurnSeq(st.sessionId);
+      const turnId = `turn_${seq}`;
+      this.engine.upsertTurn(st.sessionId, {
+        id: turnId,
+        seq,
+        status: st.hydratingPromise ? "completed" : "running",
+        started_at: new Date().toISOString(),
+        items: [],
+      });
+      st.activeTurn = {
+        turnId,
+        activeMessageByAcpId: new Map(),
+        activeThoughtByAcpId: new Map(),
+        sawUnstableIds: false,
+      };
+    }
+    return st.activeTurn;
+  }
+
+  private applyUpdateToTarget(st: ManagedSessionState, update: AcpSessionUpdate, slotId?: ID): void {
+    switch (update.sessionUpdate) {
+      case "user_message_chunk": {
+        const part = acpBlockToAapPart(update.content);
+        if (!part) return;
+
+        // If we are in a live turn and already echoed the user message on `send`, swallow duplicate echo
+        // (and attach late-bound `stable_id` if ACP provided `messageId`)!
+        if (!slotId && st.activeTurn?.activeUserItemId) {
+          const turn = this.engine.getTurn(st.sessionId, st.activeTurn.turnId);
+          const userItem = turn?.items.find((it) => it.id === st.activeTurn!.activeUserItemId);
+          if (userItem && userItem.type === "user") {
+            if (update.messageId && !userItem.stable_id) {
+              this.engine.upsertItem(st.sessionId, st.activeTurn.turnId, {
+                ...userItem,
+                stable_id: update.messageId,
+              });
+            }
+            return;
+          }
+        }
+
+        // During replay (or external user turn): start a fresh Turn if the current replay turn already has assistant/tool items
+        if (!slotId && st.activeTurn) {
+          const currentTurn = this.engine.getTurn(st.sessionId, st.activeTurn.turnId);
+          const hasNonUser = currentTurn?.items.some((it) => it.type !== "user");
+          if (hasNonUser) {
+            st.activeTurn = null;
+          }
+        }
+
+        const acc = this.ensureTurnAccumulator(st, slotId);
+        if (!update.messageId) acc.sawUnstableIds = true;
+        const turn = this.engine.getTurn(st.sessionId, acc.turnId, slotId)!;
+        const targetId = update.messageId ?? acc.activeUserItemId ?? `usr_${acc.turnId}`;
+        acc.activeUserItemId = targetId;
+        const existing = turn.items.find((it) => it.id === targetId);
+
+        if (existing && existing.type === "user") {
+          const mergedParts = [...existing.parts];
+          const last = mergedParts[mergedParts.length - 1];
+          if (last?.type === "text" && part.type === "text") {
+            mergedParts[mergedParts.length - 1] = { type: "text", text: last.text + part.text };
+          } else {
+            mergedParts.push(part);
+          }
+          this.engine.upsertItem(
+            st.sessionId,
+            acc.turnId,
+            {
+              ...existing,
+              ...(update.messageId ? { stable_id: update.messageId } : {}),
+              parts: mergedParts,
+            },
+            { slotId },
+          );
+        } else {
+          const seq = this.engine.allocateItemSeq(st.sessionId, acc.turnId, slotId);
+          this.engine.upsertItem(
+            st.sessionId,
+            acc.turnId,
+            {
+              id: targetId,
+              ...(update.messageId ? { stable_id: update.messageId } : {}),
+              seq,
+              type: "user",
+              parts: [part],
+            },
+            { slotId },
+          );
+        }
+        break;
+      }
+
+      case "agent_message_chunk": {
+        const part = acpBlockToAapPart(update.content);
+        if (!part) return;
+        const acc = this.ensureTurnAccumulator(st, slotId);
+        if (!update.messageId) acc.sawUnstableIds = true;
+
+        let itemId = update.messageId
+          ? acc.activeMessageByAcpId.get(update.messageId)
+          : acc.activeMessageItemId;
+
+        const turn = this.engine.getTurn(st.sessionId, acc.turnId, slotId)!;
+        const existing = itemId ? turn.items.find((it) => it.id === itemId) : undefined;
+
+        if (existing && existing.type === "message") {
+          const mergedParts = [...existing.parts];
+          const last = mergedParts[mergedParts.length - 1];
+          if (last?.type === "text" && part.type === "text") {
+            mergedParts[mergedParts.length - 1] = { type: "text", text: last.text + part.text };
+          } else {
+            mergedParts.push(part);
+          }
+          this.engine.upsertItem(
+            st.sessionId,
+            acc.turnId,
+            {
+              ...existing,
+              ...(update.messageId ? { stable_id: update.messageId } : {}),
+              parts: mergedParts,
+            },
+            { slotId },
+          );
+        } else {
+          const seq = this.engine.allocateItemSeq(st.sessionId, acc.turnId, slotId);
+          itemId = update.messageId ?? `msg_${acc.turnId}_${seq}`;
+          if (update.messageId) acc.activeMessageByAcpId.set(update.messageId, itemId);
+          acc.activeMessageItemId = itemId;
+          this.engine.upsertItem(
+            st.sessionId,
+            acc.turnId,
+            {
+              id: itemId,
+              ...(update.messageId ? { stable_id: update.messageId } : {}),
+              seq,
+              type: "message",
+              parts: [part],
+            },
+            { slotId },
+          );
+        }
+        break;
+      }
+
+      case "agent_thought_chunk": {
+        if (update.content.type !== "text") return;
+        const acc = this.ensureTurnAccumulator(st, slotId);
+        if (!update.messageId) acc.sawUnstableIds = true;
+
+        let itemId = update.messageId
+          ? acc.activeThoughtByAcpId.get(update.messageId)
+          : acc.activeThoughtItemId;
+        const turn = this.engine.getTurn(st.sessionId, acc.turnId, slotId)!;
+        const existing = itemId ? turn.items.find((it) => it.id === itemId) : undefined;
+
+        if (existing && existing.type === "thinking") {
+          this.engine.upsertItem(
+            st.sessionId,
+            acc.turnId,
+            {
+              ...existing,
+              ...(update.messageId ? { stable_id: update.messageId } : {}),
+              text: existing.text + update.content.text,
+            },
+            { slotId },
+          );
+        } else {
+          const seq = this.engine.allocateItemSeq(st.sessionId, acc.turnId, slotId);
+          itemId = update.messageId ?? `thk_${acc.turnId}_${seq}`;
+          if (update.messageId) acc.activeThoughtByAcpId.set(update.messageId, itemId);
+          acc.activeThoughtItemId = itemId;
+          this.engine.upsertItem(
+            st.sessionId,
+            acc.turnId,
+            {
+              id: itemId,
+              ...(update.messageId ? { stable_id: update.messageId } : {}),
+              seq,
+              type: "thinking",
+              text: update.content.text,
+            },
+            { slotId },
+          );
+        }
+        break;
+      }
+
+      case "tool_call":
+      case "tool_call_update": {
+        const acc = this.ensureTurnAccumulator(st, slotId);
+        // Tool breaks consecutive text accumulation so subsequent reply text creates a fresh post-tool message item
+        acc.activeMessageItemId = undefined;
+        acc.activeThoughtItemId = undefined;
+
+        const turn = this.engine.getTurn(st.sessionId, acc.turnId, slotId)!;
+        const existing = turn.items.find((it) => it.id === update.toolCallId);
+        const seq =
+          existing?.seq ?? this.engine.allocateItemSeq(st.sessionId, acc.turnId, slotId);
+        const nextTool = mergeToolCallIntoItem(
+          existing?.type === "tool" ? existing : undefined,
+          update,
+          seq,
+        );
+        this.engine.upsertItem(st.sessionId, acc.turnId, nextTool, { slotId });
+        break;
+      }
+
+      case "plan": {
+        const planSlotId = "plan_default";
+        this.engine.upsertChecklistSlot(
+          st.sessionId,
+          {
+            id: planSlotId,
+            kind: "checklist",
+            role: "plan",
+            title: "Execution Plan",
+            status: "ready",
+            updated_at: new Date().toISOString(),
+          },
+          mapAcpPlanEntries(update.entries),
+        );
+        break;
+      }
+
+      case "plan_update": {
+        const plan = update.plan;
+        const planId = plan.planId ?? plan.id ?? "plan_default";
+        const now = new Date().toISOString();
+        if (plan.type === "markdown") {
+          this.engine.upsertDocumentSlot(
+            st.sessionId,
+            {
+              id: planId,
+              kind: "document",
+              role: "plan",
+              title: plan.title ?? "Plan",
+              status: "ready",
+              updated_at: now,
+            },
+            "text/markdown",
+            plan.markdown ?? plan.content ?? "",
+          );
+        } else {
+          this.engine.upsertChecklistSlot(
+            st.sessionId,
+            {
+              id: planId,
+              kind: "checklist",
+              role: "plan",
+              title: plan.title ?? "Plan",
+              status: "ready",
+              updated_at: now,
+            },
+            mapAcpPlanEntries(plan.entries),
+          );
+        }
+        if (!slotId && st.activeTurn) {
+          const turn = this.engine.getTurn(st.sessionId, st.activeTurn.turnId);
+          const refId = `slotref_${planId}`;
+          if (turn && !turn.items.some((it) => it.id === refId)) {
+            const seq = this.engine.allocateItemSeq(st.sessionId, st.activeTurn.turnId);
+            this.engine.upsertItem(st.sessionId, st.activeTurn.turnId, {
+              id: refId,
+              seq,
+              type: "slot_ref",
+              slot_id: planId,
+              role: "plan",
+              title: plan.title ?? "Plan",
+            });
+          }
+        }
+        break;
+      }
+
+      case "plan_removed":
+        this.engine.deleteSlot(st.sessionId, update.planId);
+        break;
+
+      case "config_option_update": {
+        st.configOptions = [...update.configOptions];
+        const selections = mapAcpSelections(st.configOptions, st.legacyModes);
+        this.engine.updateSession(st.sessionId, (cur) => ({ ...cur, selections }));
+        break;
+      }
+
+      case "current_mode_update": {
+        if (st.legacyModes) {
+          st.legacyModes = { ...st.legacyModes, currentModeId: update.currentModeId };
+          const selections = mapAcpSelections(st.configOptions, st.legacyModes);
+          this.engine.updateSession(st.sessionId, (cur) => ({ ...cur, selections }));
+        }
+        break;
+      }
+
+      case "available_commands_update": {
+        const commands = mapAcpCommands(update.availableCommands);
+        this.engine.updateSession(st.sessionId, (cur) => ({ ...cur, commands }));
+        break;
+      }
+
+      case "usage_update": {
+        this.engine.updateSession(st.sessionId, (cur) => ({
+          ...cur,
+          usage: {
+            ...(update.contextUsedTokens !== undefined ? { context_used_tokens: update.contextUsedTokens } : {}),
+            ...(update.contextLimitTokens !== undefined ? { context_limit_tokens: update.contextLimitTokens } : {}),
+            ...(update.inputTokens !== undefined ? { input_tokens: update.inputTokens } : {}),
+            ...(update.outputTokens !== undefined ? { output_tokens: update.outputTokens } : {}),
+            ...(update.costUsd !== undefined ? { cost_usd: update.costUsd } : {}),
+          },
+        }));
+        break;
+      }
+
+      case "session_info_update": {
+        if (update.title) {
+          this.engine.updateSession(st.sessionId, (cur) => ({ ...cur, title: update.title! }));
+        }
+        break;
+      }
+
+      case "subagent_started":
+      case "subagent_update":
+      case "subagent_completed": {
+        const subId = update.subagentSessionId;
+        this.subagentParentMap.set(subId, st.sessionId);
+        const status =
+          update.sessionUpdate === "subagent_completed"
+            ? (update.status ?? "completed")
+            : (update.status ?? "running");
+        this.engine.upsertTimelineSlot(st.sessionId, {
+          id: subId,
+          kind: "timeline",
+          role: "subagent",
+          title: update.title ?? `Subagent ${subId}`,
+          status,
+          ...(update.summary ? { summary: update.summary } : {}),
+          ...(st.activeTurn ? { parent_turn_id: st.activeTurn.turnId } : {}),
+          ...(update.toolCallId ? { parent_item_id: update.toolCallId } : {}),
+          capabilities: {
+            interrupt: cap(true, status === "running", status === "running" ? undefined : "not_running"),
+          },
+          updated_at: new Date().toISOString(),
+        });
+
+        if (status !== "running") {
+          const subAcc = st.subagentTurns.get(subId);
+          if (subAcc) {
+            const subTurn = this.engine.getTurn(st.sessionId, subAcc.turnId, subId);
+            if (subTurn && subTurn.status === "running") {
+              this.engine.upsertTurn(
+                st.sessionId,
+                {
+                  ...subTurn,
+                  status: status === "failed" ? "error" : status === "cancelled" ? "interrupted" : "completed",
+                  ended_at: new Date().toISOString(),
+                },
+                { slotId: subId },
+              );
+            }
+            st.subagentTurns.delete(subId);
+          }
+        }
+        break;
+      }
+
+      case "state_update": {
+        const rawState = update.state ?? update.status;
+        if (slotId) {
+          if (rawState === "idle" || rawState === "completed" || rawState === "error") {
+            const subAcc = st.subagentTurns.get(slotId);
+            if (subAcc) {
+              const subTurn = this.engine.getTurn(st.sessionId, subAcc.turnId, slotId);
+              if (subTurn && subTurn.status === "running") {
+                this.engine.upsertTurn(
+                  st.sessionId,
+                  {
+                    ...subTurn,
+                    status: rawState === "error" ? "error" : update.stopReason === "cancelled" ? "interrupted" : "completed",
+                    ended_at: new Date().toISOString(),
+                  },
+                  { slotId },
+                );
+              }
+              st.subagentTurns.delete(slotId);
+            }
+          }
+          return;
+        }
+
+        if (rawState === "idle" || rawState === "error") {
+          this.finishForegroundTurn(st, {
+            stopReason: update.stopReason,
+            error: update.error
+              ? {
+                  code: update.error.code ?? "provider_error",
+                  message: update.error.message ?? "Turn failed",
+                  retryable: true,
+                }
+              : undefined,
+          });
+        } else if (rawState === "running" && !st.running) {
+          this.setRunningState(st, true);
+        }
+        break;
+      }
+    }
+  }
+
+  private finishForegroundTurn(
+    st: ManagedSessionState,
+    outcome: { stopReason?: string; error?: { code: string; message: string; retryable: boolean } },
+  ): void {
+    if (st.activeTurn) {
+      const turn = this.engine.getTurn(st.sessionId, st.activeTurn.turnId);
+      if (turn && turn.status === "running") {
+        const finalStatus = outcome.error
+          ? "error"
+          : outcome.stopReason === "cancelled"
+            ? "interrupted"
+            : "completed";
+        this.engine.upsertTurn(st.sessionId, {
+          ...turn,
+          status: finalStatus,
+          ended_at: new Date().toISOString(),
+          ...(outcome.error ? { error: outcome.error } : {}),
+        });
+      }
+      st.activeTurn = null;
+    }
+
+    this.setRunningState(st, false);
+
+    // Automatically dispatch next queued message if session did not error or get cancelled
+    if (!outcome.error && outcome.stopReason !== "cancelled") {
+      const queued = this.engine.getQueued(st.sessionId);
+      if (queued.length > 0) {
+        const [next, ...rest] = queued;
+        this.engine.setQueued(st.sessionId, rest);
+        if (next) {
+          void this.dispatchNewForegroundTurn(st, {
+            client_msg_id: next.client_msg_id,
+            parts: next.parts,
+            command: next.command,
+          });
+        }
+      }
+    }
+  }
+
+  // ── Reverse ACP Requests (`session/request_permission`, `elicitation/create`) → AAP Interactions ──
+
+  private async handleReverseRequest(
+    method: string,
+    rawParams: unknown,
+    ctx: AcpReverseRequestContext,
+  ): Promise<unknown> {
+    if (method === "session/request_permission") {
+      const params = rawParams as AcpRequestPermissionParams;
+      const parentId = this.subagentParentMap.get(params.sessionId);
+      const targetSessionId = parentId ?? params.sessionId;
+      const slotId = parentId ? params.sessionId : undefined;
+      const st = this.managedSessions.get(targetSessionId);
+      if (!st) {
+        return { outcome: { outcome: "cancelled" } };
+      }
+
+      const interactionId = `int_${randomUUID()}`;
+      const interaction = mapPermissionRequestToInteraction(interactionId, params, {
+        slotId,
+        turnId: slotId ? st.subagentTurns.get(slotId)?.turnId : st.activeTurn?.turnId,
+      });
+
+      return new Promise<unknown>((resolve) => {
+        const onAbort = () => {
+          if (this.pendingInteractions.delete(interactionId)) {
+            try {
+              this.engine.closeInteraction(targetSessionId, interactionId);
+            } catch {
+              // Already closed
+            }
+            resolve({ outcome: { outcome: "cancelled" } });
+          }
+        };
+        ctx.signal.addEventListener("abort", onAbort, { once: true });
+
+        this.pendingInteractions.set(interactionId, {
+          sessionId: targetSessionId,
+          kind: "permission",
+          resolveRpc: (res) => {
+            ctx.signal.removeEventListener("abort", onAbort);
+            resolve(res);
+          },
+        });
+        this.engine.putInteraction(targetSessionId, interaction);
+      });
+    }
+
+    if (method === "elicitation/create") {
+      const params = rawParams as AcpElicitationParams;
+      const rawSid = params.sessionId ?? [...this.managedSessions.keys()][0];
+      if (!rawSid) {
+        return { action: "cancel" };
+      }
+      const parentId = this.subagentParentMap.get(rawSid);
+      const targetSessionId = parentId ?? rawSid;
+      const slotId = parentId ? rawSid : undefined;
+      const st = this.managedSessions.get(targetSessionId);
+      if (!st) {
+        return { action: "cancel" };
+      }
+
+      const interactionId = params.elicitationId ?? `elic_${randomUUID()}`;
+      const interaction = mapElicitationToInteraction(interactionId, params, {
+        slotId,
+        turnId: slotId ? st.subagentTurns.get(slotId)?.turnId : st.activeTurn?.turnId,
+      });
+
+      return new Promise<unknown>((resolve) => {
+        const onAbort = () => {
+          if (this.pendingInteractions.delete(interactionId)) {
+            try {
+              this.engine.closeInteraction(targetSessionId, interactionId);
+            } catch {
+              // Already closed
+            }
+            resolve({ action: "cancel" });
+          }
+        };
+        ctx.signal.addEventListener("abort", onAbort, { once: true });
+
+        this.pendingInteractions.set(interactionId, {
+          sessionId: targetSessionId,
+          kind: "elicitation",
+          resolveRpc: (res) => {
+            ctx.signal.removeEventListener("abort", onAbort);
+            resolve(res);
+          },
+        });
+        this.engine.putInteraction(targetSessionId, interaction);
+      });
+    }
+
+    throw new JsonRpcRemoteError({
+      code: -32601,
+      message: `Unsupported reverse request method: ${method}`,
+    });
+  }
+
+  // ── AapHandler Implementation ──────────────────────────────────────────────────────────────────
+
+  async getAgents(_params: Record<string, never>, _ctx: CallOptions): Promise<{ agents: AgentDescriptor[] }> {
+    return { agents: this.engine.getAgents() };
+  }
+
+  watchAgents(_params: Record<string, never>, ctx: CallOptions): AsyncIterable<AgentsWatchEvent> {
+    return this.engine.watchAgents(ctx.signal);
+  }
+
+  async authenticate(
+    params: { agent?: string; method_id: string; input?: Record<string, string> },
+    ctx: CallOptions,
+  ): Promise<AuthenticateResult> {
+    await this.driver.authenticate(params.method_id, ctx.signal);
+    this.authenticated = true;
+    this.syncAgentDescriptor();
+    return { status: "authenticated" };
+  }
+
+  async inspectContext(params: InspectContextRequest, _ctx: CallOptions): Promise<InspectContextResponse> {
+    return {
+      agent: {
+        id: this.agentId,
+        title: this.agentTitle ?? this.driver.agentInfo.title ?? this.driver.agentInfo.name,
+        version: this.driver.agentInfo.version,
+      },
+      ...(params.cwd ? { cwd: params.cwd } : {}),
+      capabilities: this.buildSessionCapabilities(false),
+      selections: [],
+      commands: [],
+    };
+  }
+
+  async getSessions(
+    params: { agent?: string; cwd?: string; cursor?: string; limit?: number },
+    ctx: CallOptions,
+  ): Promise<{ sessions: Session[]; next_cursor?: string }> {
+    if (this.driver.capabilities.supportsList) {
+      try {
+        const remote = await this.driver.listSessions(params.cwd, ctx.signal);
+        for (const entry of remote) {
+          this.ensureManagedSession(entry.sessionId, {
+            cwd: entry.cwd,
+            title: entry.title ?? undefined,
+            createdAt: entry.createdAt,
+            updatedAt: entry.updatedAt,
+          });
+        }
+      } catch (err) {
+        const domainErr = classifyAcpDomainError(err);
+        if (domainErr.code === "auth_required") {
+          this.authenticated = false;
+          this.syncAgentDescriptor();
+          throw new AapError("unauthenticated", domainErr.message);
+        }
+        throw AapError.fromUnknown(err);
+      }
+    }
+    return {
+      sessions: this.engine.listSessions({
+        agent: params.agent,
+        cwd: params.cwd,
+        limit: params.limit,
+      }),
+    };
+  }
+
+  watchSessions(params: { agent?: string; cwd?: string }, ctx: CallOptions): AsyncIterable<SessionsWatchEvent> {
+    return this.engine.watchSessions(params, ctx.signal);
+  }
+
+  async getSession(params: { session_id: ID }, _ctx: CallOptions): Promise<{ session: Session }> {
+    return { session: this.engine.getSession(params.session_id) };
+  }
+
+  async createSession(params: CreateSessionRequest, ctx: CallOptions): Promise<CreateSessionResponse> {
+    const cwd = params.cwd ?? this.defaultCwd;
+    let sessionId: string;
+    let setup: AcpSessionSetupResult;
+    try {
+      const created = await this.driver.newSession(cwd, ctx.signal);
+      sessionId = created.sessionId;
+      setup = created.setup;
+    } catch (err) {
+      const domainErr = classifyAcpDomainError(err);
+      if (domainErr.code === "auth_required") {
+        this.authenticated = false;
+        this.syncAgentDescriptor();
+        throw new AapError("unauthenticated", domainErr.message);
+      }
+      throw AapError.fromUnknown(err);
+    }
+
+    const st = this.ensureManagedSession(sessionId, {
+      cwd,
+      title: params.title ?? setup.title ?? undefined,
+      hydrated: true,
+    });
+    this.applySetupToSession(st, setup);
+    this.engine.setLoadState(sessionId, { state: "ready" });
+
+    if (params.selections && Object.keys(params.selections).length > 0) {
+      await this.setSelections({ session_id: sessionId, values: params.selections }, ctx);
+    }
+
+    let sendResult: SendResult | undefined;
+    if (params.initial_send) {
+      sendResult = await this.send(
+        {
+          session_id: sessionId,
+          client_msg_id: params.initial_send.client_msg_id,
+          parts: params.initial_send.parts,
+          command: params.initial_send.command,
+          delivery: params.initial_send.delivery,
+        },
+        ctx,
+      );
+    }
+
+    return {
+      session: this.engine.getSession(sessionId),
+      ...(sendResult ? { send_result: sendResult } : {}),
+    };
+  }
+
+  async renameSession(params: { session_id: ID; title: string }, ctx: CallOptions): Promise<{ session: Session }> {
+    await this.driver.renameSession(params.session_id, params.title, ctx.signal);
+    const updated = this.engine.updateSession(params.session_id, (cur) => ({
+      ...cur,
+      title: params.title,
+      updated_at: new Date().toISOString(),
+    }));
+    return { session: updated };
+  }
+
+  async deleteSession(params: { session_id: ID }, ctx: CallOptions): Promise<{ ok: true }> {
+    await this.driver.deleteSession(params.session_id, ctx.signal);
+    this.managedSessions.delete(params.session_id);
+    if (this.engine.hasSession(params.session_id)) {
+      this.engine.deleteSession(params.session_id);
+    }
+    return { ok: true };
+  }
+
+  async forkSession(
+    params: { session_id: ID; upto_turn_id?: ID; title?: string },
+    ctx: CallOptions,
+  ): Promise<{ session: Session }> {
+    const st = await this.ensureHydrated(params.session_id, ctx.signal);
+    const forked = await this.driver.forkSession(params.session_id, st.cwd, ctx.signal);
+    const newSt = this.ensureManagedSession(forked.sessionId, {
+      cwd: st.cwd,
+      title: params.title ?? forked.setup.title ?? `${this.engine.getSession(params.session_id).title} (Fork)`,
+      hydrated: false,
+    });
+    this.applySetupToSession(newSt, forked.setup);
+    const updated = this.engine.updateSession(forked.sessionId, (cur) => ({
+      ...cur,
+      forked_from: {
+        session_id: params.session_id,
+        ...(params.upto_turn_id ? { turn_id: params.upto_turn_id } : {}),
+      },
+    }));
+    return { session: updated };
+  }
+
+  async rewindSession(
+    _params: { session_id: ID; after_turn_id: ID | null; mode?: "conversation" | "files" | "both" },
+    _ctx: CallOptions,
+  ): Promise<{ epoch: string }> {
+    throw new AapError("unsupported_capability", "ACP does not natively support `rewind`");
+  }
+
+  async runSessionAction(
+    _params: { session_id: ID; action_id: string; input?: string },
+    _ctx: CallOptions,
+  ): Promise<RunSessionActionResponse> {
+    throw new AapError("unsupported_capability", "No custom session actions registered on ACP adapter");
+  }
+
+  async getSnapshot(params: { session_id: ID; max_turns?: number }, ctx: CallOptions): Promise<Snapshot> {
+    await this.ensureHydrated(params.session_id, ctx.signal);
+    return this.engine.getSnapshot(params.session_id, params.max_turns);
+  }
+
+  async getTimeline(
+    params: { session_id: ID; slot_id?: ID; epoch?: string; before_turn_seq?: number; max_turns: number },
+    ctx: CallOptions,
+  ): Promise<TimelineSlice> {
+    await this.ensureHydrated(params.session_id, ctx.signal);
+    return this.engine.getTimeline(params);
+  }
+
+  async *watchSession(params: { session_id: ID; max_turns?: number }, ctx: CallOptions): AsyncIterable<WatchEvent> {
+    await this.ensureHydrated(params.session_id, ctx.signal);
+    yield* this.engine.watchSession(params.session_id, params.max_turns, ctx.signal);
+  }
+
+  private async dispatchNewForegroundTurn(
+    st: ManagedSessionState,
+    input: {
+      client_msg_id?: string;
+      parts: ContentPart[];
+      command?: CommandInvocation;
+    },
+  ): Promise<{ turn_id: ID; item_id: ID }> {
+    const blocks = await aapPartsToAcpPrompt(input.parts, input.command, {
+      inlineImageBytes: this.driver.capabilities.supportsImage,
+      inlineAudioBytes: this.driver.capabilities.supportsAudio,
+    });
+
+    const turnSeq = this.engine.allocateTurnSeq(st.sessionId);
+    const turnId = `turn_${turnSeq}`;
+    const itemId = `usr_${turnId}_0`;
+    const now = new Date().toISOString();
+
+    const userItem: TimelineItem = {
+      id: itemId,
+      seq: 0,
+      type: "user",
+      ...(input.client_msg_id ? { client_msg_id: input.client_msg_id } : {}),
+      ...(input.command ? { command: input.command } : {}),
+      parts: input.parts,
+    };
+
+    st.activeTurn = {
+      turnId,
+      activeUserItemId: itemId,
+      activeMessageByAcpId: new Map(),
+      activeThoughtByAcpId: new Map(),
+      sawUnstableIds: false,
+    };
+    this.setRunningState(st, true);
+
+    this.engine.upsertTurn(st.sessionId, {
+      id: turnId,
+      seq: turnSeq,
+      status: "running",
+      started_at: now,
+      items: [userItem],
+    });
+
+    try {
+      const submission = await this.driver.submitPrompt(st.sessionId, blocks, {
+        idempotencyKey: input.client_msg_id,
+      });
+
+      if (submission.mode === "v2_async") {
+        // Attach late-bound native `messageId` onto `stable_id` without renaming `item.id`!
+        if (submission.acceptedMessageId) {
+          this.engine.upsertItem(st.sessionId, turnId, {
+            ...userItem,
+            stable_id: submission.acceptedMessageId,
+          });
+        }
+      } else {
+        // ACP v1: `completion` resolves when the turn ends
+        void submission.completion.then(
+          (res) => {
+            this.finishForegroundTurn(st, { stopReason: res.stopReason });
+          },
+          (err) => {
+            this.finishForegroundTurn(st, { error: classifyAcpDomainError(err) });
+          },
+        );
+      }
+    } catch (err) {
+      this.finishForegroundTurn(st, { error: classifyAcpDomainError(err) });
+      throw AapError.fromUnknown(err);
+    }
+
+    return { turn_id: turnId, item_id: itemId };
+  }
+
+  async send(
+    params: {
+      session_id: ID;
+      slot_id?: ID;
+      client_msg_id: string;
+      parts: ContentPart[];
+      command?: CommandInvocation;
+      delivery?: "auto" | "steer" | "queue";
+    },
+    ctx: CallOptions,
+  ): Promise<SendResult> {
+    if (params.slot_id) {
+      throw new AapError("unsupported_capability", "Direct send to child subagent slot is not supported by ACP");
+    }
+
+    const st = await this.ensureHydrated(params.session_id, ctx.signal);
+    return this.engine.deduplicateSend(params.session_id, params.client_msg_id, async () => {
+      const delivery = params.delivery ?? "auto";
+
+      if (!st.running) {
+        if (delivery === "queue") {
+          const queueId = `q_${randomUUID()}`;
+          const nextQueue: QueuedMessage = {
+            id: queueId,
+            client_msg_id: params.client_msg_id,
+            parts: params.parts,
+            ...(params.command ? { command: params.command } : {}),
+            created_at: new Date().toISOString(),
+          };
+          this.engine.setQueued(params.session_id, [...this.engine.getQueued(params.session_id), nextQueue]);
+          return { outcome: "queued", queue_id: queueId };
+        }
+        const started = await this.dispatchNewForegroundTurn(st, params);
+        return { outcome: "started", ...started };
+      }
+
+      // Session is currently running a foreground turn
+      if (delivery === "steer") {
+        if (!this.driver.capabilities.supportsSteer || !st.activeTurn) {
+          throw new AapError("unsupported_capability", "Agent does not support mid-turn steering");
+        }
+        const blocks = await aapPartsToAcpPrompt(params.parts, params.command, {
+          inlineImageBytes: this.driver.capabilities.supportsImage,
+          inlineAudioBytes: this.driver.capabilities.supportsAudio,
+        });
+        await this.driver.steerPrompt(params.session_id, blocks, ctx.signal);
+        const itemSeq = this.engine.allocateItemSeq(params.session_id, st.activeTurn.turnId);
+        const steerItemId = `usr_steer_${st.activeTurn.turnId}_${itemSeq}`;
+        this.engine.upsertItem(params.session_id, st.activeTurn.turnId, {
+          id: steerItemId,
+          seq: itemSeq,
+          type: "user",
+          client_msg_id: params.client_msg_id,
+          ...(params.command ? { command: params.command } : {}),
+          parts: params.parts,
+        });
+        return { outcome: "steered", turn_id: st.activeTurn.turnId, item_id: steerItemId };
+      }
+
+      // Default `"auto"` or `"queue"` while running -> enqueue
+      const queueId = `q_${randomUUID()}`;
+      const nextQueue: QueuedMessage = {
+        id: queueId,
+        client_msg_id: params.client_msg_id,
+        parts: params.parts,
+        ...(params.command ? { command: params.command } : {}),
+        created_at: new Date().toISOString(),
+      };
+      this.engine.setQueued(params.session_id, [...this.engine.getQueued(params.session_id), nextQueue]);
+      return { outcome: "queued", queue_id: queueId };
+    });
+  }
+
+  async cancelQueued(params: { session_id: ID; queue_id: ID }, _ctx: CallOptions): Promise<{ ok: true }> {
+    const current = this.engine.getQueued(params.session_id);
+    const filtered = current.filter((q) => q.id !== params.queue_id);
+    if (filtered.length === current.length) {
+      throw new AapError("not_found", `Queued message not found: ${params.queue_id}`);
+    }
+    this.engine.setQueued(params.session_id, filtered);
+    return { ok: true };
+  }
+
+  async promoteQueued(
+    params: { session_id: ID; queue_id: ID; mode: "steer" | "interrupt_and_send" },
+    ctx: CallOptions,
+  ): Promise<SendResult> {
+    const current = this.engine.getQueued(params.session_id);
+    const idx = current.findIndex((q) => q.id === params.queue_id);
+    if (idx === -1) {
+      throw new AapError("not_found", `Queued message not found: ${params.queue_id}`);
+    }
+    const target = current[idx]!;
+    const remaining = current.filter((q) => q.id !== params.queue_id);
+    this.engine.setQueued(params.session_id, remaining);
+
+    if (params.mode === "steer") {
+      return this.send(
+        {
+          session_id: params.session_id,
+          client_msg_id: target.client_msg_id ?? `promote_${target.id}`,
+          parts: target.parts,
+          command: target.command,
+          delivery: "steer",
+        },
+        ctx,
+      );
+    }
+
+    await this.interrupt({ session_id: params.session_id }, ctx);
+    const st = await this.ensureHydrated(params.session_id, ctx.signal);
+    const started = await this.dispatchNewForegroundTurn(st, {
+      client_msg_id: target.client_msg_id,
+      parts: target.parts,
+      command: target.command,
+    });
+    return { outcome: "started", ...started };
+  }
+
+  async interrupt(params: { session_id: ID; slot_id?: ID }, _ctx: CallOptions): Promise<{ ok: true }> {
+    if (params.slot_id) {
+      this.driver.cancelTurn(params.slot_id);
+      return { ok: true };
+    }
+    this.driver.cancelTurn(params.session_id);
+    return { ok: true };
+  }
+
+  async setSelections(
+    params: { session_id: ID; values: Record<string, SelectionValue> },
+    ctx: CallOptions,
+  ): Promise<{ selections: Selection[] }> {
+    const st = await this.ensureHydrated(params.session_id, ctx.signal);
+    for (const [selId, rawVal] of Object.entries(params.values)) {
+      const currentSelections = this.engine.getSession(params.session_id).selections;
+      const targetSel = currentSelections.find((s) => s.id === selId);
+      if (!targetSel) {
+        throw new AapError("invalid_argument", `Unknown selection ID: ${selId}`);
+      }
+      const strVal = String(rawVal);
+      const updatedSetup = await this.driver.setSelection(params.session_id, targetSel, strVal, ctx.signal);
+      if (updatedSetup) {
+        this.applySetupToSession(st, updatedSetup);
+      } else if (targetSel.ext?.["acp/source"] === "legacy_modes" && st.legacyModes) {
+        st.legacyModes = { ...st.legacyModes, currentModeId: strVal };
+        const selections = mapAcpSelections(st.configOptions, st.legacyModes);
+        this.engine.updateSession(params.session_id, (cur) => ({ ...cur, selections }));
+      } else {
+        st.configOptions = st.configOptions.map((c) => (c.id === selId ? { ...c, currentValue: strVal } : c));
+        const selections = mapAcpSelections(st.configOptions, st.legacyModes);
+        this.engine.updateSession(params.session_id, (cur) => ({ ...cur, selections }));
+      }
+    }
+    return { selections: this.engine.getSession(params.session_id).selections };
+  }
+
+  async runCommand(
+    _params: { session_id: ID; command_id: string; args?: string },
+    _ctx: CallOptions,
+  ): Promise<{ notice?: string }> {
+    throw new AapError("unsupported_capability", "ACP slash commands execute as `turn` commands via `sessions.send`");
+  }
+
+  async interact(
+    params: { session_id: ID; interaction_id: ID; action_id: string; input?: unknown },
+    _ctx: CallOptions,
+  ): Promise<{ resolved: boolean }> {
+    // First-responder wins via `closeInteraction` (concurrent second responder throws `interaction_closed`!)
+    this.engine.closeInteraction(params.session_id, params.interaction_id);
+    const pending = this.pendingInteractions.get(params.interaction_id);
+    if (!pending) {
+      return { resolved: true };
+    }
+    this.pendingInteractions.delete(params.interaction_id);
+
+    if (pending.kind === "permission") {
+      pending.resolveRpc({
+        outcome: {
+          outcome: "selected",
+          optionId: params.action_id,
+        },
+      });
+    } else {
+      if (params.action_id === "accept") {
+        pending.resolveRpc({
+          action: "accept",
+          ...(params.input && typeof params.input === "object" ? { content: params.input } : {}),
+        });
+      } else {
+        pending.resolveRpc({
+          action: params.action_id === "decline" ? "decline" : "cancel",
+        });
+      }
+    }
+    return { resolved: true };
+  }
+
+  async getSlot(params: { session_id: ID; slot_id: ID; max_turns?: number }, ctx: CallOptions): Promise<SlotSnapshot> {
+    await this.ensureHydrated(params.session_id, ctx.signal);
+    return this.engine.getSlotSnapshot(params.session_id, params.slot_id, params.max_turns);
+  }
+
+  async *watchSlot(
+    params: { session_id: ID; slot_id: ID; max_turns?: number },
+    ctx: CallOptions,
+  ): AsyncIterable<SlotWatchEvent> {
+    await this.ensureHydrated(params.session_id, ctx.signal);
+    yield* this.engine.watchSlot(params.session_id, params.slot_id, params.max_turns, ctx.signal);
+  }
+
+  async close(): Promise<void> {
+    await this.rpc.close();
+  }
+}

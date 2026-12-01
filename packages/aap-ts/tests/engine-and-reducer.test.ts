@@ -1,0 +1,221 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+
+import {
+  AapError,
+  AapSessionEngine,
+  applyWatchEvent,
+  cap,
+  createClientSessionView,
+  mergeTimelineSlice,
+  resolveItemRenderKey,
+  type Session,
+} from "../src/index.js";
+
+function sampleSession(id = "s1"): Session {
+  const now = "2026-12-01T10:00:00Z";
+  return {
+    id,
+    agent: { id: "test-agent", title: "Test Agent" },
+    title: "Test Session",
+    cwd: "/repo",
+    status: "idle",
+    created_at: now,
+    updated_at: now,
+    capabilities: {
+      send: cap(true, true),
+      steer: cap(false),
+      queue: cap(true, false, "session_idle"),
+      interrupt: cap(true, false, "no_active_turn"),
+      rename: cap(true, true),
+      delete: cap(true, true),
+      fork: cap(false),
+      rewind: cap(true, true),
+      set_selections: cap(true, true),
+      run_command: cap(false),
+      input_image: cap(false),
+      input_audio: cap(false),
+      input_file: cap(true, true),
+    },
+    selections: [],
+    commands: [],
+    actions: [],
+  };
+}
+
+test("Reducer sorts out-of-order item_upsert by seq and preserves late-bound stable_id + client_msg_id render key", () => {
+  const engine = new AapSessionEngine();
+  engine.registerSession(sampleSession("s1"), { epoch: "ep_1" });
+  engine.upsertTurn("s1", {
+    id: "t1",
+    seq: 10,
+    status: "running",
+    started_at: "2026-12-01T10:00:01Z",
+    items: [],
+  });
+
+  const snap = engine.getSnapshot("s1");
+  let view = createClientSessionView(snap);
+
+  // Out-of-order arrival: item seq=2 arrives BEFORE item seq=0 and seq=1!
+  view = applyWatchEvent(view, {
+    type: "item_upsert",
+    epoch: "ep_1",
+    turn_id: "t1",
+    item: { id: "tool_2", seq: 2, type: "tool", title: "Run tests", kind: "execute", status: "completed" },
+  })!;
+  view = applyWatchEvent(view, {
+    type: "item_upsert",
+    epoch: "ep_1",
+    turn_id: "t1",
+    item: {
+      id: "usr_0",
+      seq: 0,
+      type: "user",
+      client_msg_id: "cmsg_abc",
+      parts: [{ type: "text", text: "Hello" }],
+    },
+  })!;
+  view = applyWatchEvent(view, {
+    type: "item_upsert",
+    epoch: "ep_1",
+    turn_id: "t1",
+    item: { id: "thk_1", seq: 1, type: "thinking", text: "Checking..." },
+  })!;
+
+  assert.deepEqual(
+    view.turns[0]!.items.map((it) => it.id),
+    ["usr_0", "thk_1", "tool_2"],
+  );
+  assert.equal(resolveItemRenderKey(view.turns[0]!.items[0]!), "cmsg:cmsg_abc");
+
+  // Late-bound stable_id attaches without changing item.id or splitting items
+  view = applyWatchEvent(view, {
+    type: "item_upsert",
+    epoch: "ep_1",
+    turn_id: "t1",
+    item: {
+      id: "usr_0",
+      stable_id: "native_uuid_999",
+      seq: 0,
+      type: "user",
+      client_msg_id: "cmsg_abc",
+      parts: [{ type: "text", text: "Hello" }],
+    },
+  })!;
+  assert.equal(view.turns[0]!.items.length, 3);
+  assert.equal(view.turns[0]!.items[0]!.stable_id, "native_uuid_999");
+  assert.equal(resolveItemRenderKey(view.turns[0]!.items[0]!), "cmsg:cmsg_abc");
+});
+
+test("get_snapshot vs get_timeline strictly enforces turns.length <= max_turns and epoch checks", () => {
+  const engine = new AapSessionEngine();
+  engine.registerSession(sampleSession("s_page"), { epoch: "ep_fixed" });
+
+  // Non-contiguous byte-offset-like turn seqs: 100, 250, 480, 910, 1200
+  const seqs = [100, 250, 480, 910, 1200];
+  for (const seq of seqs) {
+    engine.upsertTurn("s_page", {
+      id: `t_${seq}`,
+      stable_id: `t_${seq}`,
+      seq,
+      status: "completed",
+      started_at: "2026-12-01T10:00:00Z",
+      ended_at: "2026-12-01T10:00:01Z",
+      items: [{ id: `u_${seq}`, seq: 0, type: "user", parts: [{ type: "text", text: `Turn ${seq}` }] }],
+    });
+  }
+
+  const snap = engine.getSnapshot("s_page", 2);
+  assert.equal(snap.turns.length, 2);
+  assert.deepEqual(snap.turns.map((t) => t.seq), [910, 1200]);
+  assert.equal(snap.has_more, true);
+
+  let view = createClientSessionView(snap);
+  const page2 = engine.getTimeline({
+    session_id: "s_page",
+    epoch: "ep_fixed",
+    before_turn_seq: 910,
+    max_turns: 2,
+  });
+  assert.ok(page2.turns.length <= 2);
+  assert.deepEqual(page2.turns.map((t) => t.seq), [250, 480]);
+  assert.equal(page2.has_more, true);
+
+  view = mergeTimelineSlice(view, page2);
+  assert.deepEqual(view.turns.map((t) => t.seq), [250, 480, 910, 1200]);
+
+  const page3 = engine.getTimeline({
+    session_id: "s_page",
+    epoch: "ep_fixed",
+    before_turn_seq: 250,
+    max_turns: 2,
+  });
+  assert.ok(page3.turns.length <= 2);
+  assert.deepEqual(page3.turns.map((t) => t.seq), [100]);
+  assert.equal(page3.has_more, false);
+
+  view = mergeTimelineSlice(view, page3);
+  assert.deepEqual(view.turns.map((t) => t.seq), [100, 250, 480, 910, 1200]);
+  assert.equal(view.has_more, false);
+
+  assert.throws(
+    () =>
+      engine.getTimeline({
+        session_id: "s_page",
+        epoch: "ep_stale",
+        before_turn_seq: 910,
+        max_turns: 2,
+      }),
+    (err: unknown) => err instanceof AapError && err.code === "epoch_mismatch",
+  );
+});
+
+test("Slot interaction bubbling & first-responder atomic closure without revisions", () => {
+  const engine = new AapSessionEngine();
+  engine.registerSession(sampleSession("s_sub"), { epoch: "ep_sub" });
+  engine.setSessionStatus("s_sub", "running");
+
+  engine.upsertTimelineSlot("s_sub", {
+    id: "worker_1",
+    kind: "timeline",
+    role: "subagent",
+    title: "Explorer Worker",
+    status: "running",
+    updated_at: "2026-12-01T10:00:00Z",
+  });
+
+  engine.putInteraction("s_sub", {
+    id: "int_perm_1",
+    role: "permission",
+    blocking: true,
+    title: "Allow `git clean -fd`?",
+    slot_id: "worker_1",
+    actions: [
+      { id: "allow", kind: "button", label: "Allow once", tone: "accent" },
+      { id: "deny", kind: "button", label: "Deny", tone: "danger" },
+    ],
+    created_at: "2026-12-01T10:00:02Z",
+  });
+
+  const snapDuring = engine.getSnapshot("s_sub");
+  assert.equal(snapDuring.session.status, "waiting_interaction");
+  assert.equal(snapDuring.session.pending_interaction_count, 1);
+  assert.equal(snapDuring.interactions[0]?.slot_id, "worker_1");
+  assert.equal(snapDuring.slots[0]?.status, "waiting_interaction");
+
+  // First responder closes interaction cleanly
+  const closed = engine.closeInteraction("s_sub", "int_perm_1");
+  assert.equal(closed.id, "int_perm_1");
+
+  // Concurrent second responder receives `interaction_closed`
+  assert.throws(
+    () => engine.closeInteraction("s_sub", "int_perm_1"),
+    (err: unknown) => err instanceof AapError && err.code === "interaction_closed",
+  );
+
+  const snapAfter = engine.getSnapshot("s_sub");
+  assert.equal(snapAfter.session.status, "running");
+  assert.equal(snapAfter.session.pending_interaction_count, 0);
+  assert.equal(snapAfter.slots[0]?.status, "running");
+});
