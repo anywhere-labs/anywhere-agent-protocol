@@ -1,42 +1,49 @@
-# Anywhere Agent Protocol (AAP) — Agent 工作指南
+# Anywhere Agent Protocol — Agent 工作指南
 
-本文件面向在本仓库中协作的编码 Agent。修改任何规范、Schema、SDK 或适配器前请先阅读。
+本文件面向在本仓库中工作的编码 Agent。面向使用者的介绍见 [README.md](README.md)，文档索引见 [docs/README.md](docs/README.md)。修改规范、Schema、SDK 或适配器前请先阅读本文件。
 
-## 定位与边界
+## 项目定位
 
-**AAP（Anywhere Agent Protocol）是一套轻量、纯粹、传输层无关的 Agent 会话业务协议**——对标 ACP 的轻量职责边界，但采用面向状态直投、多端并发与声明式交互的现代协议模型。
+**Anywhere Agent Protocol（AAP）** 是面向编程与通用 AI Agent 的会话协议与多传输层运行时仓库，涵盖 Agent 发现与认证、新建前上下文预取、会话生命周期、二维单调时间线（`Timeline`）、二级懒加载槽位（`Slots`）、声明式配置项（`Selections`）、斜杠命令（`Commands`）与状态化交互（`Interactions`）。
 
-三条核心边界：
-1. **只做轻量 Agent 会话业务协议，不做重型平台**：严格收口在 Agent 发现与认证、会话生命周期、时间线投影（`Timeline`）、二级懒加载槽位（`Slots`）、声明式控制栏（`Selections`）、斜杠命令与动作（`Commands`）、以及活跃交互控件（`Interactions`）。**禁止**把终端 PTY、文件系统管理、端口预览、云盘、房间、账号体系或设备配对塞进协议核心。
-2. **传输层完全解耦**：`spec/` 与核心协议逻辑不强依赖任何特定 RPC 框架。`stdio`、`WebSocket`、`Streamable HTTP / SSE` 是一等公民的内置常见传输层；[MeshCall](https://github.com/t4wefan/meshcall) 作为官方推荐的高阶传输层绑定与最佳实践样例提供（见 `examples/meshcall/`）。
-3. **零业务平台耦合**：本仓库必须能脱离 Agents Anywhere 服务端在本地或内网独立安装、运行与测试。
+仓库内的核心 SDK、适配器、示例与一致性测试均设计为可在无外部业务服务端、无图形界面（headless）的环境中独立构建与验证。
 
-## 核心设计铁律（Invariants）
+## 目录地图
 
-1. **三无铁律：No Reverse RPCs · No Streaming Deltas · No Revisions**
-   - **无反向 RPC**：永远只有 `Client → Agent` 的 Unary 调用与 `Agent → Client` 的单向状态流推送，彻底消灭 `Agent → Client` 阻塞式反向请求。
-   - **无字符级流式 Delta**：所有实时更新一律采用按 `id` 的**整项幂等替换**（`turn_upsert` / `item_upsert` / `slot_upsert` / `interactions_upsert`），客户端无需维护增量拼接状态机，传输层可在背压时按 `id` 自动折叠合并。
-   - **无 `revision` 乐观锁**：禁止设计 `revision` / `expected_revision` 版本号机制。一次性门控靠**换新 `interaction.id`** 隔离先后并首答生效；持续控制条（如 Goal）与 `Selections` 靠**幂等目标态（Desired State / Last-Write-Wins）**直接生效。
-2. **二维严格递增排序 + 连续性承诺 `epoch` + 三类明确分工的 ID**
-   - 时间线顺序由 `turn.seq`（轮间排序与 `before_turn_seq` 分页）与 `item.seq`（轮内条目排序）决定；`seq` 只要求严格递增（`a.seq < b.seq`），禁止假设从 `0` 开始或步长为 `1`（以便大历史文件直接用字节偏移等实现尾部秒开）。
-   - `epoch` 承诺 ID 连续性：原生稳定 ID 的 Agent 跨重启保持同一 `epoch`；无持久 ID 的底层重水合或历史回退重写时切换新 `epoch`。
-   - `id` 是当前 `epoch` 内唯一且不可改名的渲染与操作主键（协议内一切调用只认 `id`）；可选 `stable_id` 专供跨重启外部持久化关联（支持晚绑定补填）；可选 `client_msg_id` 专供发送端短期幂等与本地乐观气泡对齐（无需落盘）。
-3. **声明式容器承载，绝不强行拉平各家工作流**
-   - `Selections`、`Commands`、`Interactions`、`Slots` 均采用「有限固定原子结构 + 可选语义 `role`」设计，如实表达各家 Agent 的原生能力与交互步骤，**禁止在 Adapter 中落本地数据库去伪造底层 Agent 本不存在的状态机**。
-4. **规范优先与录制回放验证**
-   - 修改协议先改 [`spec/v0.1/`](spec/v0.1/protocol.md)，再改 SDK 与适配器；`MESHCALL_STRICT=1` 生成物禁止手改。
-   - 适配器不落盘保存完整对话正文；所有适配器行为在 `conformance/` 中以脱敏 JSONL 录制样本做 headless 回归验证。
-5. **仓库与工具链约定**
-   - 不提交任何 Lockfile（`yarn.lock`、`uv.lock`、`package-lock.json`）或凭据文件（`.env`）。
-   - TypeScript 使用 `yarn`；Python 使用 `uv`（默认 `pydantic`、`httpx`、`loguru`）。
+| 目录 | 内容 | 技术栈 |
+| --- | --- | --- |
+| `spec/v0.1/` | 逻辑协议规范、状态机不变量、传输绑定规范及自动导出的 `schema.json` | Markdown / JSON Schema |
+| `packages/aap-ts/` | `@anywhere-labs/aap`：Zod v4 Schema 真源、纯函数归约器、`AapSessionEngine`、四类传输绑定 | TypeScript、Node.js 20+、Yarn |
+| `adapters/acp/` | `@anywhere-labs/aap-adapter-acp`：ACP v2 / v1 自动协商双驱动适配器 | TypeScript、Yarn |
+| `examples/meshcall/` | 基于 MeshCall `LocalRouter` 承载 AAP 会话服务的可运行示例 | TypeScript、MeshCall |
+| `conformance/` | 跨 `stdio`、`WebSocket`、`HTTP+SSE`、`MeshCall + Noise_IK E2EE` 的一致性测试 | TypeScript、`node:test` |
+| `docs/` | 架构设计与核心机制、SDK 接入实战指南 | Markdown |
 
-## 目录结构
+## 协议核心不变量
 
-| 目录 | 职责 |
-| --- | --- |
-| [`spec/`](spec/README.md) | AAP 协议规范（`protocol.md`、`invariants.md`、`transports.md`） |
-| [`packages/`](packages/README.md) | 多语言核心 SDK 与常见传输层（`stdio`、`WebSocket`、`Streamable HTTP / SSE`） |
-| [`adapters/`](adapters/README.md) | Agent 协议适配器（`codex`、`claude` 原生私有协议适配，及 `acp` 通用兼容桥） |
-| [`examples/`](examples/README.md) | 最小可运行示例与推荐的 [`meshcall/`](examples/meshcall/README.md) 传输层样例 |
-| [`conformance/`](conformance/README.md) | 传输无关的一致性测试套件与脱敏 JSONL 录制样本 |
-| [`docs/`](docs/protocol-overview.md) | 架构设计总览、与 ACP 的对比及演进说明 |
+修改任何模块时，必须保持 [`spec/v0.1/invariants.md`](spec/v0.1/invariants.md) 中的 8 条状态机保证成立：
+
+1. **客户端单向发起与状态化交互**：全协议仅包含 `Client → Agent` 的 Unary 调用与 Server Stream 订阅；权限审批、提问与外部授权统一投影为 `Snapshot.interactions` 并经 `sessions.interact` 解除。
+2. **首帧完整快照与整项幂等替换**：四个 `watch*` 流在首帧固定返回完整当前快照，后续 `*_upsert` 事件携带实体完整最新态；客户端按 `id` 覆盖并按 `seq` 严格升序排列。
+3. **基于交互实例 ID 与目标态的并发仲裁**：一次性门控每次分配独立 `interaction.id`，首个有效响应生效，后续并发请求返回 `interaction_closed`；常驻控制挂件与 `Selections` 采用目标态幂等更新。
+4. **`epoch` 连续性标识、三重身份与有界分页**：同 `epoch` 内已发出的 `id` 与 `seq` 恒定不变，晚绑定持久 ID 仅补填至 `stable_id`；`get_snapshot` 与 `get_timeline` 返回轮次数严格满足 `turns.length <= max_turns`。
+5. **用户输入即时接纳与短期幂等**：`sessions.send` 接纳即返回 `SendResult`，凭 `client_msg_id` 在会话存活期内幂等去重，并在进入轮次时立即广播标准 `UserItem`。
+6. **子槽位待决交互冒泡**：子 `Slot` 产生的阻塞式 `Interaction` 自动携带 `slot_id` 冒泡至父会话 `Snapshot.interactions`，同时将对应 `SlotSummary.status` 置为 `"waiting_interaction"`。
+7. **观察流退订与任务中断隔离**：取消流订阅或关闭连接只释放观察者句柄，后台轮次保持运行；停止执行仅由显式调用 `sessions.interrupt` 触发。
+8. **宿主文件系统路径引用**：`file_ref` 与 `attachment` 统一传递宿主文件系统路径 `path`；对接需要字节数据的旧协议时，由同机适配器按本地路径读取转换。
+
+## 开发与验证流程
+
+- **规范与 Schema 同步**：修改协议数据结构、方法或错误码时，按顺序更新：
+  1. [`spec/v0.1/`](spec/v0.1/protocol.md) 规范文档；
+  2. [`packages/aap-ts/src/schema.ts`](packages/aap-ts/src/schema.ts)，并执行 `yarn schema:export` 更新 [`spec/v0.1/schema.json`](spec/v0.1/schema.json)；
+  3. 受影响的传输绑定、适配器，并同步更新中英文说明文档（[README.md](README.md) 与 [README.en.md](README.en.md)）。
+- **文档写作准则**：面向外部阅读者聚焦阐述**协议提供什么能力、为什么设计该机制以及实现怎样的效果**；如需作取舍对比，仅与业界已知的标准或常见模式（如 ACP、LSP 双向 JSON-RPC、SSE Token Delta 流）对照，避免使用内部口语或无上下文的否定式黑话。
+- **MeshCall 契约质量**：修改 `packages/aap-ts/src/meshcall.ts` 或示例时保持 `MESHCALL_STRICT=1` 零契约告警。
+- **提交前必跑检查**：
+  ```bash
+  yarn verify
+  yarn test
+  yarn --cwd examples/meshcall start
+  ```
+- **仓库卫生**：不提交包管理器锁文件（`yarn.lock`、`uv.lock`、`package-lock.json`）、`dist/` 构建产物、`.env` 凭据或未脱敏路径。新增 Python 包时统一使用 `uv`、`pydantic`、`httpx` 与 `loguru`。

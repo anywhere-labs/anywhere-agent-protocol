@@ -1,77 +1,79 @@
-# AAP v0.1 状态机与通信不变量（Invariants）
+# AAP 状态机与通信不变量规范 v0.1
 
-所有原生 AAP Agent、Adapter 与客户端 SDK 实现必须满足以下硬性不变量，`conformance/` 测试集将逐条做黑盒校验。
+配套规范：[逻辑协议规范](protocol.md) · [传输层绑定规范](transports.md)
 
----
-
-## 不变量 1：无反向请求（Zero Reverse RPCs）
-
-- Agent/Adapter **绝不**向客户端发起阻塞式请求。
-- 一切需要外部决策或输入的阻塞点（权限审批、澄清提问、计划确认、OAuth 登录）必须投影为 `Snapshot.interactions` 中的条目并通过 `watch` 广播，由任一在线客户端通过 Unary `sessions.interact` 解除。
-- 客户端断开重连、或者换另一台新设备连接同一会话时，拉取 `get_snapshot` 必须能看到仍在等待的 `Interaction` 并正常完成操作。
+本文件定义所有原生 AAP Agent、协议适配器与客户端 SDK 实现共同遵守的 8 条状态机与通信不变量。每条不变量均说明其**设计目的**、**协议机制**与**可验证效果**，并由 [`conformance/`](../../conformance/README.md) 套件执行跨传输层黑盒校验。
 
 ---
 
-## 不变量 2：整项幂等替换，无流式 Delta（Whole Replacement Only）
+## 1. 客户端单向发起与状态化交互投影
 
-- `turn_upsert`、`item_upsert`、`queued_upsert`、`interactions_upsert`、`slot_summary_upsert` 以及 `document/checklist/log` 型 `Slot` 更新均携带该实体的**当前完整最新态**。
-- 客户端状态归约必须是可交换、幂等的：
-  - `Turn` 集合按 `turn.id` 覆盖，按 `turn.seq` 升序排列；
-  - 单个 `Turn` 内的 `items` 按 `item.id` 覆盖，按 `item.seq` 升序排列。
-- 即使 Adapter 因 16–50ms 节流合批或并行工具调用导致 `item.seq = 2` 的帧先于 `item.seq = 1` 到达，客户端排序后的结果也必须与 `Snapshot` 完全一致。
+- **设计目的**：使会话生命周期与单条客户端网络连接解耦。与依赖服务端向单一客户端发起阻塞回调的 LSP / ACP 双向管道相比，单向模型天然支持断线重连恢复、多台设备同时接管同一会话以及穿过标准无状态 HTTP 网关。
+- **协议机制**：全协议仅由客户端向服务端发起 Unary 调用与 Server Stream 订阅。运行期产生的权限审批、澄清提问、计划确认或外部登录统一投影为 `Snapshot.interactions` 中的状态条目并通过 `sessions.watch` 广播，由任一在线客户端通过 `sessions.interact` 提交响应。
+- **验证效果**：Agent 进入权限等待后，即使原客户端断开连接并由新客户端重新连接，调用 `sessions.get_snapshot` 仍可完整获取待决 `Interaction` 并完成审批推进轮次。
 
 ---
 
-## 不变量 3：无 `revision` 版本锁（Zero Optimistic-Lock Revisions）
+## 2. 首帧完整快照与按主键整项幂等替换
 
-- 协议内任何对象均不维护 `revision` / `expected_revision`。
-- **一次性门控交互**（如 `permission`、`question`、`plan_review`）：
-  - 每个待决请求拥有全局唯一 `interaction.id`；
-  - 首个到达的合法 `sessions.interact` 立即生效并将该条目移出活跃列表（或终结），后续对同一 `interaction.id` 的重复或并发调用返回 `interaction_closed`（良性竞态，不视为系统故障）；
-  - 若打回修改后再次发起审阅，**必须生成全新的 `interaction.id`**，绝不复用旧 ID。
-- **持续控制挂件与配置项**（如 `goal` 控制条、`set_selections`）：
-  - 动作采用**幂等目标态（Desired State / Last-Write-Wins）**——对已暂停的目标再次调 `pause` 直接成功，编辑内容以最后到达者为准，后台计量指标刷新绝不导致用户按钮操作报冲突失败。
+- **设计目的**：消除传统 SSE 逐字符增量流（Token Delta Chunks）在丢帧、乱序或中途接入时的拼接脆弱性，同时赋予传输层在慢消费者背压下原地折叠排队帧的能力。
+- **协议机制**：
+  1. `watch_agents`、`watch_sessions`、`watch` 与 `watch_slot` 在订阅建立的第 1 帧固定发送对应的完整当前快照；
+  2. 后续所有 `*_upsert` 事件均携带目标实体在当前时刻的完整状态；客户端归约函数对 `Turn` 按 `turn.id` 覆盖并按 `turn.seq` 升序排列，对 `Turn.items` 按 `item.id` 覆盖并按 `item.seq` 升序排列。
+- **验证效果**：客户端归约具备幂等性与交换律——无论中间过渡帧是否被传输层合批折叠，也无论并行工具更新到达顺序如何，归约结果始终与同一时刻调用 `sessions.get_snapshot` 一致。
 
 ---
 
-## 不变量 4：`epoch` 连续性承诺与 ID 不改名铁律
+## 3. 基于交互实例 ID 与目标态的无锁并发仲裁
 
-1. **同 `epoch` 内主键不可变**：在同一个 `epoch` 内，一旦某个 `turn.id` 或 `item.id` 被发出，它的 `id` 与 `seq` **绝不允许修改**。
-2. **晚绑定持久 ID 只能补填 `stable_id`**：若底层 Agent 在流式结束落盘时才产生原生持久 ID，Adapter 必须保持原 `id` 不变，仅通过一帧 `item_upsert` / `turn_upsert` 将原生持久 ID 填入 `stable_id`，严禁中途改 `id` 导致前端消息裂变。
-3. **`epoch` 何时保持、何时轮换**：
-   - 具备持久稳定 ID 的后端（原生 AAP Agent、Codex、Claude 等）在进程休眠重启后**应保持 `epoch` 不变**；
-   - 发生 `rewind` 截断历史、外部破坏性改写历史、或无持久 ID 的后端重启重新回放水合时，**必须切换新 `epoch`**，并在活跃 `watch` 流上直接推送一帧完整的新 `snapshot` 事件。
-4. **简单客户端零 `epoch` 负担，分页严格受 `max_turns` 约束**：
-   - `sessions.watch`（及 `watch_slot`）建立后的**第 1 帧固定必发完整当前快照**（`snapshot` / `slot_snapshot`），消灭「先查快照再订流」的竞态窗口；
-   - 不维护离线持久缓存且不向上翻页的轻量客户端，只需在收到 `snapshot` 事件时整份替换内存状态即可，无需编写额外的 `epoch` 比对逻辑；
-   - 调用 `sessions.get_timeline({ session_id, slot_id?, epoch?, before_turn_seq?, max_turns })` 拉取更早历史时，服务端**必须保证返回 `turns.length <= max_turns`**（若传了 `before_turn_seq` 则所有返回项均满足 `turn.seq < before_turn_seq`），并在 `epoch` 不一致时返回 `epoch_mismatch` 供客户端重刷当前快照。
+- **设计目的**：在桌面与移动端同时在线，且后台持续推送 Token 用量与运行指标的场景下，确保用户的审批决策和配置修改不会因后台状态刷新而发生并发冲突。
+- **协议机制**：
+  1. **一次性门控交互**（`permission`、`question`、`plan_review`）：每次触发门控时分配全新的唯一 `interaction.id`。首个到达的有效 `sessions.interact` 原子生效并将该条目移出活跃列表；后续对同一 `interaction_id` 的并发调用收到 `interaction_closed`。若计划打回修改后进入新一轮审阅，必须分配新的 `interaction.id`。
+  2. **持续控制挂件与配置项**（如 `goal` 控制栏、`sessions.set_selections`）：动作定义为目标态幂等更新（例如对已暂停任务再次请求暂停直接成功，配置更新以目标键值重算生效）。
+- **验证效果**：两个在线客户端同时点击同一审批卡片时，仅首个请求生效，第二个请求收到明确的 `interaction_closed` 良性通知，会话状态保持确定性收敛。
 
 ---
 
-## 不变量 5：用户消息「接纳即返回」与多端即时可见
+## 4. `epoch` 连续性标识、三重身份分离与有界分页
 
-1. **非阻塞接纳回执**：`sessions.send` 在确认消息已启动新 `Turn`（`started`）、已插入当前 `Turn`（`steered`）或已入队（`queued`）后必须**立即返回**，严禁阻塞等待模型生成完毕。
-2. **`client_msg_id` 短期幂等**：同一会话在运行期收到相同 `client_msg_id` 的重试请求时，必须直接返回首次接纳的 `SendResult`，绝不重复向底层模型提交两次输入。
-3. **用户消息立即进 `Turn` 广播**：一旦消息开始执行（含从 `queued` 出队转正时），Adapter 必须立即将 `Item(type: "user", client_msg_id, ...)` 放入对应 `Turn` 并向所有 `watch` 订阅端广播——屏蔽底层 Agent「回显 vs 不回显用户消息」的方言差异，且吞掉底层的重复回显以防出现双份气泡。
-4. **无需落盘 `client_msg_id`**：`client_msg_id` 仅服务于发送瞬间的重试幂等与本地乐观气泡无闪烁过渡，Adapter 无需将其持久化到磁盘。
-
----
-
-## 不变量 6：子槽位审批自动冒泡（Slot Interaction Bubbling）
-
-- 当某个子 `Slot`（如后台运行的 `subagent`）内部产生需要处理的 `Interaction` 时，该 `Interaction` **必须携带对应的 `slot_id` 同步出现在主会话 `Snapshot.interactions` 及主会话 `watch` 流的 `interactions_upsert` 中**，同时将该 `SlotSummary.status` 置为 `"waiting_interaction"`。
-- 客户端在主会话界面即可直接调用 `sessions.interact` 处理该请求，无需先打开所有子 `Slot` 抽屉排查卡点。
+- **设计目的**：兼顾超长会话的恒定首屏打开速度、底层流式结束晚绑定持久 ID 时前端组件零重挂载，以及历史回退后分页缓存的安全失效。
+- **协议机制**：
+  1. 在同一个 `epoch` 内，任何已发出的 `Turn` 或 `TimelineItem` 的 `id` 与 `seq` 保持恒定不变；底层运行时在流式结束落盘后才生成的持久 UUID 仅通过 `turn_upsert` / `item_upsert` 补填至 `stable_id`。
+  2. 具备持久稳定 ID 的运行时跨重启保持 `epoch` 不变；当执行 `sessions.rewind` 截断历史，或底层无持久 ID 而在重水合时重新分配 `id` 时，服务端切换新的 `epoch` 并向活跃 `watch` 流直接推送完整的新 `snapshot`。
+  3. `sessions.get_snapshot` 与 `sessions.get_timeline` 返回的轮次数量严格满足 `turns.length <= max_turns`；当 `get_timeline` 传入过期的 `epoch` 时返回 `epoch_mismatch`。
+- **验证效果**：无论历史累计多少轮，首屏快照与每次向上翻页的载荷均有严格上界；`rewind` 后旧 `epoch` 的翻页请求被准确拦截。
 
 ---
 
-## 不变量 7：传输取消与业务中断严格隔离
+## 5. 用户输入即时接纳、发送幂等与统一回显
 
-- **传输层取消**（`stdio/WS` 发送 `{ t: "cancel", id }`、关闭 `SSE` 请求、断开连接、MeshCall 流取消）：仅取消该次查询或退订该观察流并释放服务端监听句柄，**绝不中断**正在后台运行的 `Turn` 或 `Slot`。
-- **业务层中断**：唯有显式调用 `sessions.interrupt({ session_id, slot_id? })` 才会停止正在执行的 Agent 任务。
+- **设计目的**：让发送按钮具备即时确定性反馈，防止弱网超时重试造成重复提问，并抹平不同底层 Agent「回显或不回显用户消息」的行为差异。
+- **协议机制**：
+  1. `sessions.send` 在确认输入已开启新轮次（`started`）、已注入当前轮次（`steered`）或已入队（`queued`）后立即返回 `SendResult`，推理进展通过 `watch` 流异步推送；
+  2. 会话存活期内收到相同 `client_msg_id` 的重试请求时，直接返回首次接纳记录的 `SendResult`；
+  3. 输入进入轮次执行时（含从队列出队启动），服务端立即广播携带该 `client_msg_id` 的正式 `UserItem`，并自动吸收底层运行时的重复用户消息回显。
+- **验证效果**：相同 `client_msg_id` 重复调用 `send` 返回一致的 `SendResult` 且只生成一条 `UserItem`；发送端可以凭 `client_msg_id` 将乐观气泡无闪烁对齐至服务端条目。
 
 ---
 
-## 不变量 8：严禁传输内联 Base64 二进制，一律传递文件系统路径
+## 6. 子槽位阻塞交互自动冒泡
 
-- 所有 `ContentPart`（`file_ref`、`attachment`）均只允许携带文件系统路径 `path`，协议层禁止出现任何内联 Base64 文件内容字段。
-- 若底层被适配的旧协议（如部分 ACP Agent 的图片块）要求传入文件内容字节，由运行在 Agent 同机上的 Adapter 自行读取 `path` 转换，绝不向 AAP 客户端或网络流暴露 Base64 大载荷。
+- **设计目的**：当子代理（Subagent）或后台任务被收纳在二级折叠 `Slot` 中运行时，确保其内部触发的工具审批或澄清提问能够立即在主会话界面可见并可操作。
+- **协议机制**：子 `Slot` 内产生的待决 `Interaction` 自动携带对应 `slot_id`，同步投影到父会话 `Snapshot.interactions` 与主会话 `watch` 流的 `interactions_upsert` 事件中，同时将该 `SlotSummary.status` 更新为 `"waiting_interaction"`。
+- **验证效果**：客户端仅订阅主会话即可感知所有子代理的待决请求，并直接通过 `sessions.interact` 完成授权恢复执行。
+
+---
+
+## 7. 观察流订阅生命周期与任务执行控制解耦
+
+- **设计目的**：允许用户自由切换会话标签页、锁屏休眠或切换网络，而使工作设备上的长耗时 Agent 任务持续稳定运行。
+- **协议机制**：传输层的请求取消、流退订（`{ t: "cancel", id }`、SSE 连接断开、MeshCall 流取消）及套接字关闭仅释放当前客户端的观察句柄；停止正在运行的轮次或子代理统一通过显式业务方法 `sessions.interrupt`（或 `promote_queued` 的 `"interrupt_and_send"` 模式）触发。
+- **验证效果**：在轮次运行中途主动 `abort()` 退订 `sessions.watch` 后查询 `sessions.get_session`，会话状态仍为 `"running"`；调用 `sessions.interrupt` 后状态准确转为 `"idle"` 且轮次标记为 `"interrupted"`。
+
+---
+
+## 8. 基于宿主文件系统路径的内容与附件引用
+
+- **设计目的**：将实时会话信令通道与大体积媒体字节流解耦，避免高分辨率截图、音频或长文件把 JSON 状态帧膨胀至数兆字节而阻塞实时交互。
+- **协议机制**：`ContentPart` 中的 `file_ref` 与 `attachment` 统一传递 Agent 所在宿主的文件系统路径 `path` 及轻量元信息（MIME 类型、文件名、字节数、起止行号）。当适配器对接要求内联字节的旧版协议（如部分 ACP 实现的图像输入块）时，由同机适配器按本地 `path` 读取转换。
+- **验证效果**：无论会话中包含多少张截图或文件引用，`Snapshot` 与 `WatchEvent` 帧大小始终保持轻量稳定。

@@ -1,71 +1,118 @@
-# AAP v0.1 传输层映射规范（Transports）
+# AAP 传输层绑定规范 v0.1
 
-由于 AAP 严格遵循 **纯单向 `Client → Agent` 调用（仅 `Unary` 与 `Server Stream`）+ 整项幂等替换**，同一套业务语义可零摩擦承载在四类常见与高阶传输层上，并在 SDK 内部统一收敛为标准取消信号（TypeScript `AbortSignal` / Python `asyncio.CancelledError`）。
+配套规范：[逻辑协议规范](protocol.md) · [状态机与通信不变量](invariants.md)
 
----
+AAP 的全部业务交互由客户端发起的一元调用（Unary）与服务端流（Server Stream）组成，且流事件具备整项幂等替换性质。因此，同一份 `AapHandler` 实现可以无缝绑定到本机标准流、WebSocket、HTTP 反向代理以及跨语言分布式路由网格上。
 
-## 1. `stdio`（NDJSON）与 `WebSocket`：共用 5 帧多路复用信封
-
-`stdio`（每行一个 UTF-8 JSON 对象，`\n` 分隔，`stdout` 严禁混入日志）与 `WebSocket`（每条 Text Message 一个 JSON 对象）完全共用同一套 **5 帧多路复用协议**，在单条连接上并发承载任意数量的 Unary 请求与 Stream 订阅。
-
-### 1.1 帧结构定义
-
-#### Client → Agent（共 3 种帧）
-```ts
-type ClientFrame =
-  | { t: "req"; id: string; method: string; params: Record<string, unknown> } // 发起 Unary 调用
-  | { t: "sub"; id: string; method: string; params: Record<string, unknown> } // 开启 Server Stream 订阅
-  | { t: "cancel"; id: string }; // 统一取消在途 req 或退订活跃 sub
-```
-
-#### Agent → Client（共 3 种帧）
-```ts
-type AgentFrame =
-  | { t: "res"; id: string; ok: true; result: unknown }
-  | { t: "res"; id: string; ok: false; error: RpcError }
-  | { t: "ev"; id: string; data: unknown } // Stream 推送帧
-  | { t: "end"; id: string; error?: RpcError }; // Stream 终止帧（正常结束、退订完成或出错终止）
-```
-
-### 1.2 取消与竞态处理规则（必选）
-1. **单连接内 `id` 单调不复用**：客户端在单条连接生命周期内必须使用严格递增或不重复的 `id`（如 `"1"`, `"2"`, `"3"`），禁止复用刚取消的 `id`，防止在途残留帧串流。
-2. **双方静默容忍在途帧**：
-   - 客户端发出 `{ t: "cancel", id }` 后可立即从本地活跃表移除该 `id`，随后到达的属于该 `id` 的任何在途 `ev / end / res` 帧**必须静默丢弃，不得抛异常**；
-   - 服务端收到 `{ t: "cancel", id }` 后立即触发对应处理器取消并清理订阅；若 `id` 不存在或已结束，**必须静默忽略（幂等 no-op）**。
-3. **连接关闭自动全清**：`stdio` 读到 `stdin EOF` 或 `WebSocket` 连接关闭（建议配合 20–30s Ping/Pong 保活）时，服务端必须立即取消并清理该连接名下所有未决 `req` 与活跃 `sub`（注意：**绝不触发业务 `sessions.interrupt`**）。
-
-### 1.3 慢消费者背压折叠（Coalescing Outbox）
-当底层管道写缓冲积压（如 `stdout.write()` 返回 `false` 或 `ws.bufferedAmount` 超阈值）时：
-- 因 AAP 采用整项幂等替换，服务端发送缓冲对同一订阅下的同类型按主键（如 `(turn_id, item.id)`、`session_upsert`、`interactions_upsert`）**直接用最新态覆盖尚未发出的旧帧**；
-- 若缓冲积压仍超过硬上限（如 4 MiB），服务端主动发送 `{ t: "end", id, error: { code: "internal", message: "slow_consumer", retryable: true } }` 断开该慢订阅，客户端恢复后重开 `watch` 拉取最新 `snapshot` 自愈。
+本文件规范四种标准传输绑定的帧结构、取消传播、背压控制与安全隧道机制。
 
 ---
 
-## 2. `Streamable HTTP / SSE`：无状态网关友好绑定
+## 1. `stdio`（NDJSON）与 `WebSocket` 多路复用传输
 
-适用于需要穿过标准 HTTP 反向代理、CDN 或轻量 Web 客户端直连的场景：
+`stdio` 与 `WebSocket` 共用同一套 **6 类逻辑帧多路复用信封**，使单条双向连接能够同时并发承载多个一元调用与多路实时观察流：
 
-- **Unary 方法**：`POST <base_url>/v0.1/<method>`
-  - 请求头：`Content-Type: application/json`
-  - 响应：`200 OK` 返回 `{ ok: true, result }`，业务错误返回对应 HTTP 状态码与 `{ ok: false, error }`。
-  - **取消**：客户端直接 `AbortController.abort()` 中断 HTTP 请求。
-- **Server Stream 方法（`watch*`）**：`POST <base_url>/v0.1/<method>`（或 `GET` 查询参数），请求头 `Accept: text/event-stream`
-  - 响应头：`Content-Type: text/event-stream; charset=utf-8`、`Cache-Control: no-cache`、`X-Accel-Buffering: no`。
-  - 事件推送：`data: <JSON serialized WatchEvent>\n\n`。
-  - **取消与半开连接回收（强制心跳）**：客户端通过 `abort()` 关闭连接退订；服务端**必须每 15–20 秒写入一帧注释心跳 `: ping\n\n`**，既防止反向代理空闲超时断流，也确保客户端断开后最多一个心跳周期内服务端即可感知写失败并回收订阅句柄。
+- **`stdio` 物理编码**：每帧编码为单行 UTF-8 JSON 对象，以 `\n`（`0x0A`）分隔。服务端 `stdout` 专用于输出协议帧，运行日志统一写入 `stderr` 或日志文件。
+- **`WebSocket` 物理编码**：每帧对应一条独立的 WebSocket UTF-8 Text Message。
+
+### 1.1 逻辑帧定义
+
+客户端发送三类帧（以字段 `t` 判别）：
+
+| 帧类型 (`t`) | 字段结构 | 作用 |
+| --- | --- | --- |
+| `"req"` | `{ t: "req", id: string, method: string, params: object }` | 发起一次一元调用（如 `"sessions.send"`） |
+| `"sub"` | `{ t: "sub", id: string, method: string, params: object }` | 开启一条服务端流订阅（如 `"sessions.watch"`） |
+| `"cancel"` | `{ t: "cancel", id: string }` | 取消在途 `"req"` 或退订活跃 `"sub"` |
+
+服务端返回三类帧：
+
+| 帧类型 (`t`) | 字段结构 | 作用 |
+| --- | --- | --- |
+| `"res"` | `{ t: "res", id: string, ok: true, result: unknown }` 或 `{ t: "res", id: string, ok: false, error: RpcError }` | **终止帧**：返回 `"req"` 的执行结果或结构化 `RpcError` |
+| `"ev"` | `{ t: "ev", id: string, data: unknown }` | 推送 `"sub"` 订阅的一条流事件 |
+| `"end"` | `{ t: "end", id: string, error?: RpcError }` | **终止帧**：标识 `"sub"` 正常结束、已完成退订或因错误终止 |
+
+### 1.2 调用 ID 分配、取消竞态与连接回收
+
+1. **单连接内单调唯一 `id`**：客户端在同一连接生命周期内使用单调递增或不重复的字符串 `id`（如 `"1"`, `"2"`, `"3"`），避免已取消调用的网络在途帧与后续新调用发生串扰。
+2. **双端幂等处理取消竞态**：
+   - 客户端发送 `{ t: "cancel", id }` 后即可释放本地回调；此后到达的属于该 `id` 的在途 `"res"`、`"ev"` 或 `"end"` 帧直接静默忽略；
+   - 服务端收到 `{ t: "cancel", id }` 后触发对应调用的取消信号（`AbortSignal`）并释放订阅资源；若该 `id` 已完成或不存在，作为幂等空操作忽略。
+3. **连接关闭自动回收观察句柄**：当 `stdio` 读到 `EOF` 或 `WebSocket` 连接关闭时，服务端自动取消该连接名下所有未决 `"req"` 与活跃 `"sub"`，同时保持后台正在执行的会话轮次继续运行（见 [invariants.md](invariants.md) 第 7 条）。
+
+### 1.3 慢消费者背压与按主键折叠缓冲（Coalescing Outbox）
+
+当客户端处于移动弱网或渲染繁忙导致底层写通道出现背压（如管道写缓冲满或 `WebSocket.bufferedAmount` 达到水位线）时，服务端利用 AAP 整项替换特性，在每条订阅独立的折叠发送队列（`SubscriptionCoalescingOutbox`）内自动合并未发出的旧状态：
+
+- `item_upsert` 按 `(turn_id, item.id)` 保留最新一帧；
+- `turn_upsert` 按 `turn.id` 保留最新一帧；
+- `session_upsert` 按 `session.id` 保留最新一帧；
+- `slot_summary_upsert` 按 `slot.id` 保留最新一帧；
+- `interactions_upsert` 与 `queued_upsert` 各自按整表最新态保留一帧；
+- `snapshot`、`slot_deleted`、`session_deleted` 等结构性边界事件保持先后顺序原样排队。
+
+当底层通道恢复可写（`drain`）时，客户端直接收到折叠后的最新状态而无需追赶积压的历史中间帧。若极端情况下单条订阅队列的独立帧数仍达到上限（默认 `1024` 帧），服务端发送 `{ t: "end", id, error: { code: "internal", message: "Subscription slow consumer overflow", retryable: true } }` 结束该慢订阅；客户端重开订阅即可通过首帧 `snapshot` 恢复同步。
 
 ---
 
-## 3. `MeshCall`（官方推荐高阶传输层）
+## 2. `Streamable HTTP / SSE` 传输
 
-在跨语言、跨设备路由、多客户端并发与端到端加密（E2EE）场景下，推荐使用 [MeshCall](https://github.com/t4wefan/meshcall)（`v0.5.0+`）承载 AAP：
+适用于穿过 Nginx、Cloudflare、API Gateway 等标准 HTTP/1.1 或 HTTP/2 反向代理的场景，无需升级 WebSocket 连接即可完整承载 AAP。默认路径前缀为 `/v0.1`。
 
-- **服务映射**：
-  - 将 AAP 方法组定义为强类型 `@service("aap.v1.Agent")` / `@service("aap.v1.Sessions")`（开启 `MESHCALL_STRICT=1`）；
-  - 所有 Unary 方法映射为 MeshCall Unary 方法（只读方法标注 `read_only`，幂等写方法标注 `idempotent`）；
-  - `watch`、`watch_list`、`watch_slot` 直接映射为 MeshCall `server_stream`（无需 `duplex`）。
-- **天然获得的传输增强**：
-  1. **强类型多端客户端生成**：由单一服务源码一键生成 TypeScript（Node & Web）、Python、Go、Swift、Kotlin 客户端；
-  2. **原生流取消与信用流控**：直接复用 MeshCall 内置的调用取消、流退订与窗口信用流控；
-  3. **多边缘 Router 路由与故障转移**：接入任一边缘 Router 即可跨网寻址目标 Agent 实例；
-  4. **端到端加密（E2EE）**：开启 `mtun_e2e.` 隧道与 `Noise_IK_25519_AESGCM_SHA256`（`requireE2EPeer + authorizeE2EPeer`）即可在不改动一行 AAP 业务代码的前提下实现全载荷端到端密封。
+### 2.1 一元方法映射
+
+- **请求**：`POST <base_url>/v0.1/<method>`，`Content-Type: application/json`，请求体为 JSON 参数对象（默认上限 4 MiB）。
+- **成功响应**：HTTP `200 OK`，`Content-Type: application/json; charset=utf-8`，返回 `{ "ok": true, "result": <Result> }`。
+- **错误响应**：返回 `{ "ok": false, "error": <RpcError> }`，HTTP 状态码映射如下：
+
+| `RpcError.code` | HTTP 状态码 |
+| --- | --- |
+| `invalid_argument` | `400 Bad Request` |
+| `unauthenticated` | `401 Unauthorized` |
+| `not_found` | `404 Not Found` |
+| `epoch_mismatch` · `interaction_closed` · `busy` | `409 Conflict` |
+| `payload_too_large` | `413 Payload Too Large` |
+| `unsupported_capability` | `422 Unprocessable Entity` |
+| `cancelled` | `499 Client Closed Request` |
+| `internal` | `500 Internal Server Error` |
+
+### 2.2 服务端流（SSE）与周期心跳保活回收
+
+- **请求**：对 `watch*` 方法发起 `POST <base_url>/v0.1/<method>`，请求体携带 JSON 过滤或轮次上限参数。
+- **响应头**：HTTP `200 OK`，设置 `Content-Type: text/event-stream; charset=utf-8`、`Cache-Control: no-cache, no-transform`、`Connection: keep-alive` 与 `X-Accel-Buffering: no`。
+- **帧格式**：状态事件按 `data: <JSON>\n\n` 输出；运行期异常按 `event: error\ndata: <JSON RpcError>\n\n` 输出后关闭流。
+- **周期注释心跳**：服务端每隔固定周期（默认 15 秒）写入 `: ping\n\n`。这一机制既避免反向代理因连接空闲而主动断开静默观察流，又保证客户端非正常断网时服务端能在下一个心跳写操作中立即感知套接字关闭并释放订阅句柄。
+
+---
+
+## 3. `MeshCall` 传输绑定（跨语言与分布式路由传输层）
+
+在跨语言协作（TypeScript、Python、Go、Swift、Kotlin）、通过边缘 Router 寻址多台工作站或需要端到端加密（E2EE）的场景下，AAP 通过 `@anywhere-labs/aap/meshcall` 直接映射到 [MeshCall](https://github.com/t4wefan/meshcall)（`v0.5.0+`）。
+
+### 3.1 定向服务契约（`targeted: true`）与流控复用
+
+AAP 映射为两个满足 `MESHCALL_STRICT=1` 规范的定向服务（`targeted: true`，按工作站 `instanceId` 或绑定实例的 Tunnel 精确路由）：
+
+1. **`aap.v1.Agents`**：暴露 `get_agents`（只读幂等 Unary）、`watch_agents`（只读幂等 `server_stream`）、`authenticate`（Unary）与 `inspect_context`（只读幂等 Unary）。
+2. **`aap.v1.Sessions`**：暴露全部会话方法，其中 `watch_sessions`、`watch`、`watch_slot` 直接映射为 MeshCall `server_stream`，自动获得基于条目信用窗口（Credit Flow Control）的消费端限速与原生取消传播；`create`（凭 `client_request_id`）与 `send`（凭 `client_msg_id`）同时将幂等键传入 MeshCall 的 `idempotencyKey` 调用选项。
+
+### 3.2 错误码双向无损映射
+
+服务端将 `AapError` 封装为 `MeshCallError` 时在 `details.aap_code` 中携带原始 AAP 错误码与 `retryable` 标记，客户端 `connectMeshCall` 据此无损还原为精确的 `AapError`：
+
+| AAP `RpcErrorCode` | MeshCall `ErrorCode` | `details.aap_code` |
+| --- | --- | --- |
+| `invalid_argument` · `not_found` · `epoch_mismatch` · `interaction_closed` · `unsupported_capability` | `INVALID_ARGUMENT` | 原始 `RpcErrorCode` |
+| `unauthenticated` | `UNAUTHENTICATED` | `"unauthenticated"` |
+| `busy` · `payload_too_large` | `RESOURCE_EXHAUSTED` | 原始 `RpcErrorCode` |
+| `cancelled` | `CANCELLED` | `"cancelled"` |
+| `internal` | `INTERNAL` | `"internal"` |
+
+### 3.3 基于 `Noise_IK` 的端到端加密隧道
+
+当客户端经由公网 Router 连接远程工作站上的 Agent 时，可直接启用 MeshCall 的 `mtun_e2e.` 加密隧道：
+
+- 工作站宿主挂载服务时配置静态 X25519 私钥（`e2ePrivateKey`），开启 `acceptTunnels: true` 与 `requireE2EPeer: true`，并通过 `authorizeE2EPeer` 校验客户端静态公钥；
+- 签发方调用 `mesh.tunnels.open` 签发限定 `scopes: ["aap.v1.Agents", "aap.v1.Sessions"]` 并绑定工作站公钥的隧道凭据；
+- 客户端与工作站在 Router 转发之上完成 `Noise_IK_25519_AESGCM_SHA256` 双向密钥协商，使中转节点仅负责路由与流控而无法窥探任何提示词、文件路径或会话内容。

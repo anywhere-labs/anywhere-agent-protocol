@@ -1,15 +1,16 @@
-# `adapters/` — Agent 协议适配器
+# Agent 协议适配器目录 (`adapters/`)
 
-所有适配器均遵循「**不落盘对话正文、不传 Base64（仅传文件系统路径 `path`）、面向整项替换实时投影**」原则。
+本目录包含将各类外部 Agent 运行时桥接为标准 **Anywhere Agent Protocol（AAP）** `AapHandler` 的协议适配器。
 
-## 已实现
+适配器统一采用以下工程机制：
+1. **能力驱动的声明式映射**：将底层运行时的真实能力映射为 `CapabilityState`、`Selections`、`Commands`、`Interactions` 与多态 `Slots`，保留各 Agent 的原生交互特征。
+2. **以底层运行时为单一历史真源**：适配器在内存中维护活跃会话的实时状态投影与短期发送幂等缓存，持久会话历史由底层 Agent 自身管理，避免双份存储漂移并支持与本机 CLI 会话直接接力。
+3. **同机路径按需读取**：AAP 通道内统一传递宿主文件系统路径 `path`；当对接需要内联字节的外部协议时，由同机运行的适配器按路径就地读取转换。
 
-- **`@anywhere-labs/aap-adapter-acp`**（[`adapters/acp/`](acp/package.json)）：
-  - **双驱动隔离架构**：优先协商 [`AcpV2Driver`](acp/src/v2-driver.ts)（`protocolVersion: 2`，`session/resume({ replayFrom: { type: "start" } })`，异步 `session/prompt` 接纳回执 + `state_update`），对仅支持 v1 的 Agent 自动无缝回退至 [`AcpV1Driver`](acp/src/v1-driver.ts)（`protocolVersion: 1`，`session/load`，将阻塞式 `session/prompt` 封装为非阻塞 AAP `send`，支持 `_session/steering` 与旧版 `modes`）。
-  - **反向请求转单向 `Interactions`**：拦截 ACP 的 `session/request_permission` 与 `elicitation/create`（表单模式与外部 URL 模式），投影为 AAP `Interactions`，支持子代理 `Slot` 审批自动冒泡与多客户端首答仲裁。
-  - **多态 `Slots` 映射**：将 ACP `plan` / `plan_update`（`items` 清单与 `markdown` 长文档）及 `plan_removed`、子代理 `subagent_*` 映射为 AAP `Slots`。
+## 适配器列表
 
-## 规划中
-
-- `codex/`：Codex 原生私有协议适配器
-- `claude/`：Claude Code 原生私有协议适配器
+| 包名 / 目录 | 状态 | 说明 |
+| --- | --- | --- |
+| [`@anywhere-labs/aap-adapter-acp`](acp/README.md)（`adapters/acp/`） | 已完成 | 通用 ACP v2 / v1 双驱动协议适配器（自动版本协商回退、权限与提问状态化投影、多态 `Slots` 映射） |
+| `adapters/codex/` | 规划中 | Codex 原生协议适配器 |
+| `adapters/claude/` | 规划中 | Claude Code 原生协议适配器 |
