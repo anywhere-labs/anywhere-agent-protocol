@@ -1,14 +1,14 @@
 # `@anywhere-labs/aap-adapter-acp`
 
-将遵循 **Agent Client Protocol（ACP v2 与 ACP v1）** 的 Agent 进程无损接入 **Anywhere Agent Protocol（AAP v0.1）** 的通用适配器。
+把遵循 **Agent Client Protocol（ACP v2 或 v1）** 的 Agent 进程接入 **Anywhere Agent Protocol（AAP v0.1）** 的适配器。
 
-## 核心架构与映射机制
+## 工作方式
 
-- **ACP v2 / v1 双驱动自动协商**：`AcpAgentAdapter.connect()` 默认优先以 `protocolVersion: 2` 发起 `initialize` 握手，命中时启用 [`AcpV2Driver`](src/v2-driver.ts)（支持 `session/resume({ replayFrom: { type: "start" } })`、异步 `session/prompt` 接纳回执与 `state_update`）；若对端返回 `protocolVersion: 1` 或不识别 v2 握手结构，自动回退至 [`AcpV1Driver`](src/v1-driver.ts)（支持 `session/load`、将阻塞式 `session/prompt` 封装为非阻塞 AAP `send`、兼容 `_session/steering` 与旧版 `modes`）。
-- **反向阻塞调用转单向 `Interactions`**：拦截 ACP Agent 发起的 `session/request_permission` 与 `elicitation/create`（支持结构化表单模式与外部 URL 授权模式），将其投影为 `Snapshot.interactions` 条目并挂起底层 JSON-RPC Promise；任一在线 AAP 客户端调用 `sessions.interact` 后即向底层回写响应，并发次优调用收到标准的 `interaction_closed`。
-- **增量分片收敛为整项替换**：在适配器内存累加器中合并 ACP 的 `agent_message_chunk`、`agent_thought_chunk` 与 `tool_call_update`，向 AAP 客户端输出按 `item.id` 覆盖的完整 `item_upsert`；当底层在轮次末尾提供稳定 `messageId` 时，通过 `stable_id` 晚绑定补填而不修改 `item.id`。
-- **多态 `Slots` 与子代理冒泡**：将 ACP 的 `plan` / `plan_update`（步骤数组与 Markdown 正文）及 `plan_removed`、子代理会话映射为 AAP 的 `checklist`、`document` 与 `timeline` 型 `Slots`；子代理内部发起的权限请求自动附带 `slot_id` 冒泡至父会话。
-- **本地路径按需转码**：当 AAP 客户端传入 `{ type: "attachment", path }` 而底层 ACP Agent 要求图像内容块时，由同机运行的适配器在本地读取文件转换，不在 AAP 通道中传输 Base64。
+- **版本协商**：`AcpAgentAdapter.connect()` 默认先用 `protocolVersion: 2` 发送 `initialize`。对端支持 v2 时使用 [`AcpV2Driver`](src/v2-driver.ts)（用 `session/resume({ replayFrom: { type: "start" } })` 加载历史，`session/prompt` 立即返回接纳结果，轮次结束由 `state_update` 通知）；对端返回 `protocolVersion: 1` 或不认识 v2 的请求格式时，改用 [`AcpV1Driver`](src/v1-driver.ts)（用 `session/load` 加载历史，把阻塞的 `session/prompt` 包装成非阻塞的 AAP `send`，支持 `_session/steering` 和旧版 `modes`）。也可以用 `preferredVersion: 1 | 2` 固定版本。
+- **反向请求转为 `Interaction`**：ACP Agent 发来的 `session/request_permission` 和 `elicitation/create`（表单模式和 URL 授权模式）会被转换成 `Snapshot.interactions` 中的条目，对应的 JSON-RPC 请求先挂起；任意 AAP 客户端调用 `sessions.interact` 后，适配器再回复 ACP。晚到的其他响应会收到 `interaction_closed`。
+- **增量合并为整项更新**：`agent_message_chunk`、`agent_thought_chunk` 和 `tool_call_update` 在适配器内存中合并，对外以按 `item.id` 覆盖的完整 `item_upsert` 发出。ACP 提供 `messageId` 时补填到 `stable_id`，`item.id` 不变。
+- **计划与子代理映射为 `Slot`**：ACP 的 `plan` / `plan_update`（步骤列表或 Markdown 正文）和 `plan_removed` 映射为 `checklist` / `document` Slot，子代理会话映射为 `timeline` Slot。子代理中的权限请求会带上 `slot_id` 出现在父会话中。
+- **按路径读取附件**：AAP 客户端传入 `{ type: "attachment", path }`，而 ACP Agent 需要图片内容块时，由同机运行的适配器读取文件并转换，AAP 通道中不传输 Base64。
 
 ## 使用示例
 
@@ -16,15 +16,15 @@
 import { serveWebSocket } from "@anywhere-labs/aap";
 import { AcpAgentAdapter, AcpJsonRpcConnection } from "@anywhere-labs/aap-adapter-acp";
 
-const rpc = AcpJsonRpcConnection.spawn("claude-code-acp", []);
+const rpc = AcpJsonRpcConnection.spawn("my-acp-agent", ["--acp"]);
 const adapter = await AcpAgentAdapter.connect(rpc, {
-  agentId: "claude-acp",
-  agentTitle: "Claude (via ACP)",
+  agentId: "my-acp-agent",
+  agentTitle: "My ACP Agent",
   preferredVersion: "auto",
 });
 
 const server = await serveWebSocket(adapter, { port: 8788 });
-console.log(`AAP endpoint listening at ${server.url} (ACP v${adapter.negotiatedProtocolVersion})`);
+console.log(`AAP endpoint: ${server.url} (ACP v${adapter.negotiatedProtocolVersion})`);
 ```
 
 ## 构建与测试

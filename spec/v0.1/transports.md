@@ -2,7 +2,7 @@
 
 配套规范：[逻辑协议规范](protocol.md) · [状态机与通信不变量](invariants.md)
 
-AAP 的全部业务交互由客户端发起的一元调用（Unary）与服务端流（Server Stream）组成，且流事件具备整项幂等替换性质。因此，同一份 `AapHandler` 实现可以无缝绑定到本机标准流、WebSocket、HTTP 反向代理以及跨语言分布式路由网格上。
+AAP 的全部业务交互由客户端发起的一元调用（Unary）与服务端流（Server Stream）组成，且流事件具备整项幂等替换性质。因此，同一份 `AapHandler` 实现可以绑定到本机标准流、WebSocket、经过 HTTP 反向代理的连接，以及 MeshCall 路由网络上。
 
 本文件规范四种标准传输绑定的帧结构、取消传播、背压控制与安全隧道机制。
 
@@ -97,9 +97,9 @@ AAP 映射为两个满足 `MESHCALL_STRICT=1` 规范的定向服务（`targeted:
 1. **`aap.v1.Agents`**：暴露 `get_agents`（只读幂等 Unary）、`watch_agents`（只读幂等 `server_stream`）、`authenticate`（Unary）与 `inspect_context`（只读幂等 Unary）。
 2. **`aap.v1.Sessions`**：暴露全部会话方法，其中 `watch_sessions`、`watch`、`watch_slot` 直接映射为 MeshCall `server_stream`，自动获得基于条目信用窗口（Credit Flow Control）的消费端限速与原生取消传播；`create`（凭 `client_request_id`）与 `send`（凭 `client_msg_id`）同时将幂等键传入 MeshCall 的 `idempotencyKey` 调用选项。
 
-### 3.2 错误码双向无损映射
+### 3.2 错误码映射
 
-服务端将 `AapError` 封装为 `MeshCallError` 时在 `details.aap_code` 中携带原始 AAP 错误码与 `retryable` 标记，客户端 `connectMeshCall` 据此无损还原为精确的 `AapError`：
+服务端将 `AapError` 封装为 `MeshCallError` 时在 `details.aap_code` 中携带原始 AAP 错误码与 `retryable` 标记，客户端 `connectMeshCall` 据此还原出原来的 `AapError`：
 
 | AAP `RpcErrorCode` | MeshCall `ErrorCode` | `details.aap_code` |
 | --- | --- | --- |

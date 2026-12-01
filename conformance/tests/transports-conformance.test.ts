@@ -110,7 +110,7 @@ async function runCoreConformanceSuite(
   }
 }
 
-test("Conformance over stdio (NDJSON 5-frame multiplexer)", async () => {
+test("Conformance over stdio (NDJSON, 6 frame types)", async () => {
   await runCoreConformanceSuite("stdio", async () => {
     const agent = new ReferenceAapAgent();
     const c2s = new PassThrough();
@@ -128,7 +128,7 @@ test("Conformance over stdio (NDJSON 5-frame multiplexer)", async () => {
   });
 });
 
-test("Conformance over WebSocket (5-frame multiplexer)", async () => {
+test("Conformance over WebSocket (6 frame types)", async () => {
   await runCoreConformanceSuite("WebSocket", async () => {
     const agent = new ReferenceAapAgent();
     const server = await serveWebSocket(agent);

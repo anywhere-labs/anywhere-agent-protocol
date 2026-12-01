@@ -1,18 +1,16 @@
-# Anywhere Agent Protocol 文档
+# 文档目录
 
-选择要完成的任务或查阅的主题，打开对应文档。
-
-| 目标 | 文档 |
+| 想了解 | 文档 |
 | --- | --- |
-| 理解设计目标、分层架构、核心机制原理及与 ACP v1/v2 的对照 | [架构设计与核心机制](protocol-overview.md) |
-| 接入客户端状态归约器、使用 `AapSessionEngine` 或配置传输层 | [SDK 与接入实战指南](guide.md) |
-| 查阅全部数据结构、25 个方法契约、流事件与双层错误模型 | [AAP 逻辑协议规范 v0.1](../spec/v0.1/protocol.md) |
-| 核对服务端、适配器与客户端实现的 8 条状态机保证 | [状态机与通信不变量 v0.1](../spec/v0.1/invariants.md) |
-| 查看 `stdio`、`WebSocket`、`HTTP + SSE` 与 `MeshCall` 帧级绑定 | [传输层绑定规范 v0.1](../spec/v0.1/transports.md) |
-| 获取自动导出的机器可读 JSON Schema（Draft 2020-12） | [`spec/v0.1/schema.json`](../spec/v0.1/schema.json) |
-| 查看 TypeScript 核心包 `@anywhere-labs/aap` 的模块与接口说明 | [`packages/aap-ts/README.md`](../packages/aap-ts/README.md) |
-| 查看 ACP v2 / v1 双驱动适配器的协商与状态映射机制 | [`adapters/acp/README.md`](../adapters/acp/README.md) |
-| 运行 MeshCall 传输绑定示例或四传输层一致性测试 | [`examples/meshcall/README.md`](../examples/meshcall/README.md) · [`conformance/README.md`](../conformance/README.md) |
-| 查阅仓库目录约定与编码 Agent 开发指南 | [`AGENTS.md`](../AGENTS.md) |
+| 设计动机、分层、主要机制，以及与 ACP v1/v2 的对比 | [设计说明](protocol-overview.md) |
+| 如何编写客户端、使用 `AapSessionEngine`、选择传输层 | [SDK 使用指南](guide.md) |
+| 数据结构、25 个方法、流事件与错误码 | [协议规范 v0.1](../spec/v0.1/protocol.md) |
+| 服务端、适配器与客户端需要满足的 8 条不变量 | [不变量 v0.1](../spec/v0.1/invariants.md) |
+| `stdio`、`WebSocket`、`HTTP + SSE` 与 `MeshCall` 的帧格式 | [传输绑定 v0.1](../spec/v0.1/transports.md) |
+| 机器可读的 JSON Schema（Draft 2020-12） | [`spec/v0.1/schema.json`](../spec/v0.1/schema.json) |
+| TypeScript 包 `@anywhere-labs/aap` 的模块说明 | [`packages/aap-ts/README.md`](../packages/aap-ts/README.md) |
+| ACP v2 / v1 适配器的协商与映射方式 | [`adapters/acp/README.md`](../adapters/acp/README.md) |
+| 运行 MeshCall 示例或一致性测试 | [`examples/meshcall/README.md`](../examples/meshcall/README.md) · [`conformance/README.md`](../conformance/README.md) |
+| 仓库目录约定与编码 Agent 工作指南 | [`AGENTS.md`](../AGENTS.md) |
 
-当前协议版本为 `0.1`，机器可读 Schema 以 [`packages/aap-ts/src/schema.ts`](../packages/aap-ts/src/schema.ts) 为单一真源并通过 `yarn verify` 校验一致性。
+当前协议版本为 `0.1`。JSON Schema 由 [`packages/aap-ts/src/schema.ts`](../packages/aap-ts/src/schema.ts) 生成，`yarn verify` 会检查两者是否一致。

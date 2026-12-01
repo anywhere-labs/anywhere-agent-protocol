@@ -2,15 +2,15 @@
 
 配套规范：[逻辑协议规范](protocol.md) · [传输层绑定规范](transports.md)
 
-本文件定义所有原生 AAP Agent、协议适配器与客户端 SDK 实现共同遵守的 8 条状态机与通信不变量。每条不变量均说明其**设计目的**、**协议机制**与**可验证效果**，并由 [`conformance/`](../../conformance/README.md) 套件执行跨传输层黑盒校验。
+本文件定义所有原生 AAP Agent、协议适配器与客户端 SDK 实现共同遵守的 8 条状态机与通信不变量。每条不变量都说明其**设计目的**、**协议机制**与**验证方式**。其中发送幂等、分页上限、能力更新和退订不中断等行为由 [`conformance/`](../../conformance/README.md) 在四种传输上检查，交互关闭与子 Slot 冒泡等行为由 `packages/aap-ts` 和 `adapters/acp` 的单元测试覆盖。
 
 ---
 
 ## 1. 客户端单向发起与状态化交互投影
 
-- **设计目的**：使会话生命周期与单条客户端网络连接解耦。与依赖服务端向单一客户端发起阻塞回调的 LSP / ACP 双向管道相比，单向模型天然支持断线重连恢复、多台设备同时接管同一会话以及穿过标准无状态 HTTP 网关。
+- **设计目的**：使会话生命周期与单条客户端网络连接解耦。与依赖服务端向单一客户端发起阻塞回调的 LSP / ACP 双向管道相比，单向模型更容易支持断线重连、多台设备访问同一会话，以及经过普通的 HTTP 网关。
 - **协议机制**：全协议仅由客户端向服务端发起 Unary 调用与 Server Stream 订阅。运行期产生的权限审批、澄清提问、计划确认或外部登录统一投影为 `Snapshot.interactions` 中的状态条目并通过 `sessions.watch` 广播，由任一在线客户端通过 `sessions.interact` 提交响应。
-- **验证效果**：Agent 进入权限等待后，即使原客户端断开连接并由新客户端重新连接，调用 `sessions.get_snapshot` 仍可完整获取待决 `Interaction` 并完成审批推进轮次。
+- **验证方式**：Agent 进入权限等待后，即使原客户端断开连接并由新客户端重新连接，调用 `sessions.get_snapshot` 仍可完整获取待决 `Interaction` 并完成审批推进轮次。
 
 ---
 
@@ -20,28 +20,28 @@
 - **协议机制**：
   1. `watch_agents`、`watch_sessions`、`watch` 与 `watch_slot` 在订阅建立的第 1 帧固定发送对应的完整当前快照；
   2. 后续所有 `*_upsert` 事件均携带目标实体在当前时刻的完整状态；客户端归约函数对 `Turn` 按 `turn.id` 覆盖并按 `turn.seq` 升序排列，对 `Turn.items` 按 `item.id` 覆盖并按 `item.seq` 升序排列。
-- **验证效果**：客户端归约具备幂等性与交换律——无论中间过渡帧是否被传输层合批折叠，也无论并行工具更新到达顺序如何，归约结果始终与同一时刻调用 `sessions.get_snapshot` 一致。
+- **验证方式**：重复应用同一事件不改变归约结果；由于每个事件都携带实体的完整状态，即使传输层丢弃了同一实体的中间帧，在同一订阅流内按顺序归约后的结果也与同一时刻调用 `sessions.get_snapshot` 的结果一致。
 
 ---
 
-## 3. 基于交互实例 ID 与目标态的无锁并发仲裁
+## 3. 基于交互实例 ID 与目标态的并发处理
 
-- **设计目的**：在桌面与移动端同时在线，且后台持续推送 Token 用量与运行指标的场景下，确保用户的审批决策和配置修改不会因后台状态刷新而发生并发冲突。
+- **设计目的**：在桌面与移动端同时在线，且后台持续推送 Token 用量与运行指标的场景下，让用户的审批和配置修改在并发情况下有明确的结果，不受后台状态刷新干扰。
 - **协议机制**：
   1. **一次性门控交互**（`permission`、`question`、`plan_review`）：每次触发门控时分配全新的唯一 `interaction.id`。首个到达的有效 `sessions.interact` 原子生效并将该条目移出活跃列表；后续对同一 `interaction_id` 的并发调用收到 `interaction_closed`。若计划打回修改后进入新一轮审阅，必须分配新的 `interaction.id`。
   2. **持续控制挂件与配置项**（如 `goal` 控制栏、`sessions.set_selections`）：动作定义为目标态幂等更新（例如对已暂停任务再次请求暂停直接成功，配置更新以目标键值重算生效）。
-- **验证效果**：两个在线客户端同时点击同一审批卡片时，仅首个请求生效，第二个请求收到明确的 `interaction_closed` 良性通知，会话状态保持确定性收敛。
+- **验证方式**：两个在线客户端同时点击同一审批卡片时，仅首个请求生效，第二个请求收到 `interaction_closed`，会话状态是确定的。
 
 ---
 
 ## 4. `epoch` 连续性标识、三重身份分离与有界分页
 
-- **设计目的**：兼顾超长会话的恒定首屏打开速度、底层流式结束晚绑定持久 ID 时前端组件零重挂载，以及历史回退后分页缓存的安全失效。
+- **设计目的**：让长会话的首屏加载量不随历史增长；底层在流式结束后才分配持久 ID 时，前端组件不需要重建；历史回退后，旧的分页请求能被识别出来。
 - **协议机制**：
   1. 在同一个 `epoch` 内，任何已发出的 `Turn` 或 `TimelineItem` 的 `id` 与 `seq` 保持恒定不变；底层运行时在流式结束落盘后才生成的持久 UUID 仅通过 `turn_upsert` / `item_upsert` 补填至 `stable_id`。
   2. 具备持久稳定 ID 的运行时跨重启保持 `epoch` 不变；当执行 `sessions.rewind` 截断历史，或底层无持久 ID 而在重水合时重新分配 `id` 时，服务端切换新的 `epoch` 并向活跃 `watch` 流直接推送完整的新 `snapshot`。
   3. `sessions.get_snapshot` 与 `sessions.get_timeline` 返回的轮次数量严格满足 `turns.length <= max_turns`；当 `get_timeline` 传入过期的 `epoch` 时返回 `epoch_mismatch`。
-- **验证效果**：无论历史累计多少轮，首屏快照与每次向上翻页的载荷均有严格上界；`rewind` 后旧 `epoch` 的翻页请求被准确拦截。
+- **验证方式**：无论历史累计多少轮，首屏快照与每次向上翻页的载荷均有严格上界；`rewind` 后旧 `epoch` 的翻页请求被准确拦截。
 
 ---
 
@@ -52,7 +52,7 @@
   1. `sessions.send` 在确认输入已开启新轮次（`started`）、已注入当前轮次（`steered`）或已入队（`queued`）后立即返回 `SendResult`，推理进展通过 `watch` 流异步推送；
   2. 会话存活期内收到相同 `client_msg_id` 的重试请求时，直接返回首次接纳记录的 `SendResult`；
   3. 输入进入轮次执行时（含从队列出队启动），服务端立即广播携带该 `client_msg_id` 的正式 `UserItem`，并自动吸收底层运行时的重复用户消息回显。
-- **验证效果**：相同 `client_msg_id` 重复调用 `send` 返回一致的 `SendResult` 且只生成一条 `UserItem`；发送端可以凭 `client_msg_id` 将乐观气泡无闪烁对齐至服务端条目。
+- **验证方式**：相同 `client_msg_id` 重复调用 `send` 返回一致的 `SendResult` 且只生成一条 `UserItem`；发送端可以凭 `client_msg_id` 把本地先显示的消息与服务端条目对应起来。
 
 ---
 
@@ -60,7 +60,7 @@
 
 - **设计目的**：当子代理（Subagent）或后台任务被收纳在二级折叠 `Slot` 中运行时，确保其内部触发的工具审批或澄清提问能够立即在主会话界面可见并可操作。
 - **协议机制**：子 `Slot` 内产生的待决 `Interaction` 自动携带对应 `slot_id`，同步投影到父会话 `Snapshot.interactions` 与主会话 `watch` 流的 `interactions_upsert` 事件中，同时将该 `SlotSummary.status` 更新为 `"waiting_interaction"`。
-- **验证效果**：客户端仅订阅主会话即可感知所有子代理的待决请求，并直接通过 `sessions.interact` 完成授权恢复执行。
+- **验证方式**：客户端仅订阅主会话即可感知所有子代理的待决请求，并直接通过 `sessions.interact` 完成授权恢复执行。
 
 ---
 
@@ -68,7 +68,7 @@
 
 - **设计目的**：允许用户自由切换会话标签页、锁屏休眠或切换网络，而使工作设备上的长耗时 Agent 任务持续稳定运行。
 - **协议机制**：传输层的请求取消、流退订（`{ t: "cancel", id }`、SSE 连接断开、MeshCall 流取消）及套接字关闭仅释放当前客户端的观察句柄；停止正在运行的轮次或子代理统一通过显式业务方法 `sessions.interrupt`（或 `promote_queued` 的 `"interrupt_and_send"` 模式）触发。
-- **验证效果**：在轮次运行中途主动 `abort()` 退订 `sessions.watch` 后查询 `sessions.get_session`，会话状态仍为 `"running"`；调用 `sessions.interrupt` 后状态准确转为 `"idle"` 且轮次标记为 `"interrupted"`。
+- **验证方式**：在轮次运行中途主动 `abort()` 退订 `sessions.watch` 后查询 `sessions.get_session`，会话状态仍为 `"running"`；调用 `sessions.interrupt` 后状态准确转为 `"idle"` 且轮次标记为 `"interrupted"`。
 
 ---
 
@@ -76,4 +76,4 @@
 
 - **设计目的**：将实时会话信令通道与大体积媒体字节流解耦，避免高分辨率截图、音频或长文件把 JSON 状态帧膨胀至数兆字节而阻塞实时交互。
 - **协议机制**：`ContentPart` 中的 `file_ref` 与 `attachment` 统一传递 Agent 所在宿主的文件系统路径 `path` 及轻量元信息（MIME 类型、文件名、字节数、起止行号）。当适配器对接要求内联字节的旧版协议（如部分 ACP 实现的图像输入块）时，由同机适配器按本地 `path` 读取转换。
-- **验证效果**：无论会话中包含多少张截图或文件引用，`Snapshot` 与 `WatchEvent` 帧大小始终保持轻量稳定。
+- **验证方式**：无论会话中包含多少张截图或文件引用，`Snapshot` 与 `WatchEvent` 帧大小不受附件内容大小影响。

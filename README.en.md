@@ -2,24 +2,24 @@
 
 **English** · [简体中文](./README.md)
 
-**Anywhere Agent Protocol (AAP)** is a session protocol and multi-transport runtime toolkit for coding and general-purpose AI agents.
+**Anywhere Agent Protocol (AAP)** is a session protocol for coding and general-purpose AI agents, together with a TypeScript SDK, several transport implementations, and an ACP adapter.
 
-When an agent session serves desktop workbenches, web apps, mobile devices, CLIs, and orchestrators simultaneously, the session outlives any single network connection: a user may start a long-running task on a workstation and approve tool permissions from a phone, clients may reconnect across unstable networks or HTTP reverse proxies, and different agents expose distinct model options, project commands, subagents, and planning workflows.
+The use case it targets: one agent session accessed from several clients — for example, you start a long task on your desktop and later check progress or answer a permission prompt from your phone. A session in this setting usually outlives any single connection, clients reconnect and may sit behind HTTP reverse proxies, and different agents have different model options, slash commands, subagents, and planning flows.
 
-AAP addresses these requirements through **session state projection, declarative interaction primitives, and transport decoupling**:
+## Design Overview
 
-- **Snapshot-First State Projection** — Sessions exist as durable state independent of individual client connections. Subscribing via `sessions.watch` immediately yields a complete current `Snapshot` as frame 1, followed by self-contained latest entity states (`turn_upsert`, `item_upsert`) keyed by `id`. Because every update carries the complete state of its entity, clients reduce streams with commutative pure functions, recover cleanly across reconnects or device handoffs without replaying historical streams from scratch, and allow backpressured transports to coalesce queued updates in place by entity ID.
-- **Stateful Interactions & Lock-Free Arbitration** — Tool approvals, clarifying questions, plan reviews, external OAuth flows, and ongoing controllers (such as Goal bars) are modeled directly in `Snapshot.interactions` using four atomic action shapes (`button`, `text_input`, `form`, `open_url`) and resolved via `sessions.interact`. One-shot gating prompts allocate a fresh `interaction.id` per round where the first valid responder wins atomically; ongoing controllers apply desired-state updates. Reconnecting or newly joined devices immediately see pending prompts, and concurrent multi-device actions stay conflict-free even while background usage metrics update continuously.
-- **Bounded 2D Timeline & Tri-Role Identity** — Timelines are ordered by a continuity token `epoch` and strictly increasing 2D coordinates `(turn.seq, item.seq)`, separating the in-epoch primary key `id`, the cross-restart persistent anchor `stable_id`, and the sender idempotency key `client_msg_id`. `Snapshot` carries only the trailing `max_turns` turns while older history is paged on demand via `sessions.get_timeline`—delivering constant first-screen load latency on thousand-turn sessions, flicker-free optimistic send reconciliation, and late-bound persistent ID population without UI remounts.
-- **Polymorphic Slots & Interaction Bubbling** — Subagent timelines (`timeline`), plans and artifacts (`document`), step checklists (`checklist`), and task logs (`log`) live in secondary `Slot` containers. The main snapshot carries lightweight `SlotSummary` entries so heavy payloads are fetched or watched only when expanded; if a background subagent raises a blocking prompt, that `Interaction` bubbles up to the parent session tagged with `slot_id` so hidden subtasks never stall silently.
-- **Capability-Driven Declarative Primitives** — Both before session creation (`agents.inspect_context`) and throughout a session, the server computes real-time `CapabilityState { supported, available, reason }` flags alongside two-tier `Selections` (control `kind` × semantic `role`) and dual-mode `Commands` (`turn` vs. immediate `action`). Cascading updates (such as recalculating effort levels and modality support when switching models) happen server-side, allowing clients to render each agent's native workflow without provider-specific branching.
-- **Pluggable Transports & MeshCall E2EE Routing** — The same `AapHandler` and `AapClient` run unchanged over subprocess `stdio` (NDJSON), `WebSocket`, proxy-friendly `Streamable HTTP / SSE`, and [MeshCall](https://github.com/t4wefan/meshcall) (providing typed cross-language client generation, targeted multi-workstation routing, and `Noise_IK` end-to-end encrypted tunnels), paired with `@anywhere-labs/aap-adapter-acp` for automatic ACP v2 and ACP v1 bridging.
+- **Snapshot-first subscriptions**: the first frame of `sessions.watch` is a full `Snapshot` of the session. Later events such as `turn_upsert` and `item_upsert` carry the full current state of one entity. Clients overwrite by `id` to get the current view, and recover from a reconnect by subscribing again instead of replaying history; when a client is slow, the server can keep only the latest pending frame per entity.
+- **Interactions as state**: tool approvals, clarifying questions, plan reviews, and OAuth logins are represented as `Interaction` entries in the snapshot and answered with `sessions.interact`. Each one-shot prompt gets a fresh `interaction.id`; the first valid response wins and later responses from other clients receive `interaction_closed`. A device that reconnects or joins later can still see and answer pending prompts.
+- **Paged timeline and three kinds of IDs**: the timeline is ordered by `epoch` and `(turn.seq, item.seq)`. A snapshot contains only the last `max_turns` turns; older history is paged with `sessions.get_timeline`. Items carry an `id` (primary key within the session), a `stable_id` (persistent ID that may be filled in later), and a `client_msg_id` (sender idempotency key), so optimistic messages line up with server items and filling in a persistent ID does not change the render key.
+- **Secondary content in Slots**: subagent conversations, long documents, checklists, and logs live in separate `Slot`s. The snapshot only includes a `SlotSummary` for each; clients fetch or watch the details when needed. A blocking interaction raised inside a child slot also shows up in the parent session's interaction list, tagged with `slot_id`.
+- **Server-described capabilities**: the server reports which operations are available through `CapabilityState { supported, available, reason }`, and describes agent options through `Selections` (model, mode, permission, etc.) and `Commands` (slash commands). `agents.inspect_context` returns the same information before a session exists. Clients render from this data rather than branching on agent names.
+- **Multiple transports**: one `AapHandler` can be served over `stdio` (NDJSON), `WebSocket`, `HTTP + SSE`, or [MeshCall](https://github.com/t4wefan/meshcall); the MeshCall binding supports per-instance routing and `Noise_IK` end-to-end encryption. `@anywhere-labs/aap-adapter-acp` connects existing ACP v2 / v1 agents to AAP.
 
 ---
 
-## Installation & Workspace Setup
+## Installation
 
-This repository uses a TypeScript workspace (Node.js 20+ and Yarn) containing the core SDK, ACP adapter, conformance suite, and runnable examples:
+The repository is a Yarn workspace and requires Node.js 20+:
 
 ```bash
 git clone https://github.com/anywhere-labs/anywhere-agent-protocol.git
@@ -30,21 +30,21 @@ yarn verify
 yarn test
 ```
 
-Workspace packages:
+Packages:
 
 | Package | Path | Description |
 | --- | --- | --- |
-| `@anywhere-labs/aap` | [`packages/aap-ts/`](packages/aap-ts/README.md) | Zod schemas, pure client state reducers, `AapSessionEngine`, and built-in transports |
-| `@anywhere-labs/aap/meshcall` | [`packages/aap-ts/src/meshcall.ts`](packages/aap-ts/src/meshcall.ts) | Typed MeshCall services (`aap.v1.Agents`, `aap.v1.Sessions`) and client wrapper |
-| `@anywhere-labs/aap-adapter-acp` | [`adapters/acp/`](adapters/acp/README.md) | Dual-driver adapter with automatic negotiation across ACP v2 and ACP v1 agents |
+| `@anywhere-labs/aap` | [`packages/aap-ts/`](packages/aap-ts/README.md) | Protocol schemas (Zod), client reducers, `AapSessionEngine`, `stdio` / `WebSocket` / `HTTP + SSE` transports |
+| `@anywhere-labs/aap/meshcall` | [`packages/aap-ts/src/meshcall.ts`](packages/aap-ts/src/meshcall.ts) | MeshCall binding: `aap.v1.Agents` and `aap.v1.Sessions` services plus a client |
+| `@anywhere-labs/aap-adapter-acp` | [`adapters/acp/`](adapters/acp/README.md) | ACP v2 / v1 adapter |
 
 ---
 
 ## Quick Start
 
-### 1. Serve Sessions and Reduce Live State Streams
+### 1. Serve a session and watch it from a client
 
-`AapSessionEngine` handles tail turn slicing, monotonic `(turn.seq, item.seq)` assignment, `client_msg_id` send deduplication, child-slot interaction bubbling, and multi-subscriber fan-out. Any `AapHandler` can be exposed over `stdio`, `WebSocket`, or `HTTP + SSE`:
+`AapSessionEngine` takes care of snapshot trimming, `seq` assignment, `client_msg_id` deduplication, child-slot interaction bubbling, and fan-out to multiple subscribers. The same `AapHandler` can be served over `stdio`, `WebSocket`, or `HTTP + SSE`:
 
 ```typescript
 import {
@@ -54,10 +54,10 @@ import {
   type ClientSessionView,
 } from "@anywhere-labs/aap";
 
-// 1. Start a WebSocket server (the same handler works with serveStdio and serveHttpSse)
+// Server (the same handler also works with serveStdio or serveHttpSse)
 const server = await serveWebSocket(myAgentHandler, { port: 8787 });
 
-// 2. Connect a client and watch the session (frame 1 is always a full current Snapshot)
+// Client
 const client = await connectWebSocket(server.url);
 const { session } = await client.createSession({ cwd: "/workspace/app", title: "Refactor auth" });
 
@@ -65,12 +65,13 @@ let view: ClientSessionView | undefined;
 const abort = new AbortController();
 
 const watching = (async () => {
+  // The first frame is a full snapshot; later frames are whole-entity updates
   for await (const event of client.watchSession({ session_id: session.id, max_turns: 20 }, { signal: abort.signal })) {
     view = applyWatchEvent(view, event);
   }
 })();
 
-// 3. Submit input: resolves immediately upon acceptance while watchSession streams updates
+// send returns once the input is accepted; agent output arrives through watchSession
 await client.send({
   session_id: session.id,
   client_msg_id: "cmsg_01",
@@ -81,9 +82,9 @@ await client.send({
 });
 ```
 
-### 2. Route Across Processes and Networks with MeshCall (with Optional E2EE)
+### 2. Access over MeshCall
 
-For cross-language RPC, multi-workstation discovery via an edge Router, or end-to-end encrypted tunnels, mount `createAapMeshServices` onto a MeshCall `Mesh`:
+Mount the same `AapHandler` as the MeshCall services `aap.v1.Agents` and `aap.v1.Sessions`, then connect by instance ID:
 
 ```typescript
 import { LocalRouter, Mesh, Router } from "meshcall";
@@ -92,27 +93,27 @@ import { connectMeshCall, createAapMeshServices } from "@anywhere-labs/aap/meshc
 const router = await LocalRouter.start({ port: 8765 });
 const endpoint = new Router(router.url);
 
-// Agent host: mount targeted AAP services under a workstation instance ID
+// Agent side
 const hostMesh = new Mesh(endpoint);
 const [agentsService, sessionsService] = createAapMeshServices(myAgentHandler);
 hostMesh.mount(agentsService, sessionsService, { instanceId: "workstation-01" });
 const serving = await hostMesh.startServing();
 
-// Client: connect to the target instance and use the standard AapClient interface
+// Client side: the same AapClient interface
 const clientMesh = new Mesh(endpoint);
 const client = connectMeshCall(clientMesh, { instance: "workstation-01" });
 const { agents } = await client.getAgents();
 ```
 
-Run the standalone MeshCall showcase included in this repository:
+A complete example is included:
 
 ```bash
 yarn --cwd examples/meshcall start
 ```
 
-### 3. Bridge Existing ACP v2 / v1 Agents
+### 3. Connect an ACP agent
 
-`AcpAgentAdapter` manages an ACP JSON-RPC subprocess pipe, negotiates ACP v2 first with automatic fallback to ACP v1, and projects permission and elicitation requests into stateful AAP `Interactions`:
+`AcpAgentAdapter` starts and manages an ACP process. It tries ACP v2 first, switches to the v1 driver when the agent only supports v1, and turns ACP permission requests and questions into AAP `Interaction`s:
 
 ```typescript
 import { serveWebSocket } from "@anywhere-labs/aap";
@@ -133,56 +134,56 @@ await serveWebSocket(adapter, { port: 8788 });
 
 | Directory | Contents |
 | --- | --- |
-| [`spec/`](spec/README.md) | AAP v0.1 logical protocol specification, state-machine invariants, transport bindings, and generated [`schema.json`](spec/v0.1/schema.json) |
-| [`packages/aap-ts/`](packages/aap-ts/README.md) | `@anywhere-labs/aap` TypeScript SDK, reducers, `AapSessionEngine`, and four transport bindings |
-| [`adapters/acp/`](adapters/acp/README.md) | `@anywhere-labs/aap-adapter-acp` dual-driver adapter for ACP v2 and ACP v1 agents |
-| [`examples/meshcall/`](examples/meshcall/README.md) | Runnable end-to-end showcase hosting AAP over MeshCall `LocalRouter` |
-| [`conformance/`](conformance/README.md) | Behavioral conformance suite verified across `stdio`, `WebSocket`, `HTTP + SSE`, and `MeshCall (Noise_IK E2EE)` |
-| [`docs/`](docs/README.md) | Architecture & core mechanisms design guide and SDK integration cookbook |
+| [`spec/`](spec/README.md) | v0.1 protocol spec, invariants, transport bindings, and the exported [`schema.json`](spec/v0.1/schema.json) |
+| [`packages/aap-ts/`](packages/aap-ts/README.md) | TypeScript SDK `@anywhere-labs/aap` |
+| [`adapters/acp/`](adapters/acp/README.md) | ACP v2 / v1 adapter |
+| [`examples/meshcall/`](examples/meshcall/README.md) | Runnable example on a MeshCall `LocalRouter` |
+| [`conformance/`](conformance/README.md) | Conformance tests run over all four transports |
+| [`docs/`](docs/README.md) | Design notes and SDK guide (Chinese) |
 
 ---
 
-## Development & Verification
+## Development
 
-All build checks, schema drift checks, and conformance tests run headlessly:
+All commands run headless:
 
 ```bash
-# Build all packages and verify spec/v0.1/schema.json matches src/schema.ts
+# Build all packages and check that spec/v0.1/schema.json matches the source schema
 yarn verify
 
-# Regenerate spec/v0.1/schema.json after modifying packages/aap-ts/src/schema.ts
+# Regenerate spec/v0.1/schema.json after editing packages/aap-ts/src/schema.ts
 yarn schema:export
 
-# Run unit tests, ACP v2/v1 adapter tests, and 4-transport conformance tests
+# Run SDK unit tests, ACP adapter tests, and transport conformance tests
 yarn test
 
-# Run the MeshCall showcase under MESHCALL_STRICT=1
+# Run the MeshCall example with MESHCALL_STRICT=1
 yarn --cwd examples/meshcall start
 ```
 
 ---
 
-## Core Design Conventions
+## Conventions
 
-- **Host Filesystem Path References**: Code references (`file_ref`) and multimodal attachments (`attachment`) carry host filesystem `path` strings and file metadata so control frames and state streams maintain predictable, lightweight sizes; co-located agents or adapters read file bytes directly from local paths when needed.
-- **Decoupled Stream Lifecycle & Task Execution**: Closing a socket or aborting a `watch` stream releases observer resources for that client while active background turns continue running; stopping agent execution is performed explicitly via `sessions.interrupt`, ensuring tab switches, mobile sleep, or network handoffs never disrupt running work.
-- **Single Source of Truth for Session History**: Protocol adapters maintain live in-memory session projections and short-lived send deduplication caches while delegating durable transcript storage to the underlying agent runtime, preventing dual-storage drift and enabling seamless handoff with local CLI sessions.
-- **Repository Hygiene**: Lockfiles and `.env` credentials are gitignored; test fixtures and recorded traces use sanitized placeholder paths and tokens.
+- **Files are referenced by path**: `file_ref` and `attachment` carry a filesystem `path` on the agent's machine plus metadata, not file contents, so snapshots and event frames stay small. Whoever needs the bytes (the agent, or an adapter on the same machine) reads the file itself.
+- **Unsubscribing does not stop work**: cancelling a subscription or closing a connection only releases that observer. Stopping the agent requires an explicit `sessions.interrupt`, so switching tabs, sleeping a device, or changing networks does not interrupt a running task.
+- **History lives in the underlying agent**: adapters keep only active session state and short-lived send deduplication records in memory; persistent history is managed by the agent itself. This avoids two copies drifting apart and makes it easy to continue the same session from a local CLI.
+- **Repository hygiene**: lock files and local credentials are ignored via `.gitignore`. Make sure commits and recorded test fixtures contain no secrets or local machine paths.
 
 ---
 
-## Implementation Status
+## Status
 
 | Component | Status | Notes |
 | --- | --- | --- |
-| `spec/v0.1` Specification & JSON Schema | Complete | 25 methods, 5 declarative primitives, two-tier error model, and JSON Schema 2020-12 export |
-| `@anywhere-labs/aap` (TypeScript SDK) | Complete | Runtime validation, `applyWatchEvent` / `mergeTimelineSlice` reducers, `AapSessionEngine` |
-| Built-In Transports (`stdio` / `WebSocket` / `HTTP+SSE`) | Complete | 6-frame multiplexing envelope, coalescing outbox, periodic SSE `: ping` heartbeat |
-| MeshCall Binding (`@anywhere-labs/aap/meshcall`) | Complete | `MESHCALL_STRICT=1` clean, targeted instances, lossless `aap_code` mapping, `Noise_IK` E2EE verified |
-| `@anywhere-labs/aap-adapter-acp` | Complete | ACP v2 / v1 auto-fallback, polymorphic Plan/Subagent `Slots`, child-slot interaction bubbling |
-| `conformance` Suite | Complete | Shared black-box assertions executed across all four transports |
-| `packages/aap-py` (Python SDK) | Planned | `uv` + Pydantic v2 server/client runtime and cross-language interoperability suite |
-| `adapters/codex` · `adapters/claude` | Planned | Direct native protocol adapters for Codex and Claude Code |
+| `spec/v0.1` spec and JSON Schema | Done | 25 methods; schema exported from source as JSON Schema 2020-12 |
+| `@anywhere-labs/aap` | Done | Runtime validation, reducers such as `applyWatchEvent` / `mergeTimelineSlice`, `AapSessionEngine` |
+| `stdio` / `WebSocket` / `HTTP + SSE` transports | Done | Multiplexed frames, per-entity merging of pending frames for slow consumers, WebSocket ping and SSE heartbeat |
+| MeshCall binding | Done | Passes `MESHCALL_STRICT=1`; per-instance routing, error-code round-trip, `Noise_IK` encryption |
+| `@anywhere-labs/aap-adapter-acp` | Done | ACP v2 / v1 negotiation, plans and subagents mapped to slots, child-slot approval bubbling |
+| `conformance` | Done | One test suite run over four transports (including the encrypted tunnel) |
+| `packages/aap-py` (Python SDK) | Planned | Based on `uv` and Pydantic v2 |
+| `adapters/codex` · `adapters/claude` | Planned | Native protocol adapters for Codex and Claude Code |
 
 ---
 
@@ -190,15 +191,15 @@ yarn --cwd examples/meshcall start
 
 | Topic | Document |
 | --- | --- |
-| Core mechanisms, design rationale, layered architecture, and ACP mapping | [Architecture & Core Mechanisms](docs/protocol-overview.md) |
-| Client state reduction, building native agents, and configuring E2EE transports | [SDK & Integration Guide](docs/guide.md) |
-| Data models, all 25 method contracts, stream events, and error codes | [AAP Logical Protocol Specification v0.1](spec/v0.1/protocol.md) |
-| Normative state-machine and communication guarantees | [State-Machine & Communication Invariants v0.1](spec/v0.1/invariants.md) |
-| Wire framing for `stdio`, `WebSocket`, `HTTP + SSE`, and `MeshCall` | [Transport Bindings Specification v0.1](spec/v0.1/transports.md) |
-| Documentation index and coding-agent guidelines | [Docs Index](docs/README.md) · [AGENTS.md](AGENTS.md) |
+| Motivation, architecture, and comparison with ACP | [Design overview](docs/protocol-overview.md) |
+| Building clients, implementing agents, choosing a transport | [SDK guide](docs/guide.md) |
+| Data structures, methods, events, and error codes | [Protocol spec v0.1](spec/v0.1/protocol.md) |
+| The 8 invariants implementations must satisfy | [Invariants v0.1](spec/v0.1/invariants.md) |
+| Frame formats for each transport | [Transport bindings v0.1](spec/v0.1/transports.md) |
+| Documentation index and contributor notes | [Docs index](docs/README.md) · [AGENTS.md](AGENTS.md) |
 
 ---
 
 ## License
 
-Released under the [MIT License](LICENSE).
+[MIT License](LICENSE)
