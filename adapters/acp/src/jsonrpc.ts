@@ -189,7 +189,14 @@ export class AcpJsonRpcConnection {
         return;
       }
       for (const handler of this.notificationHandlers) {
-        handler(notif.method, notif.params);
+        try {
+          const result = handler(notif.method, notif.params) as unknown;
+          if (result && typeof (result as Promise<unknown>).catch === "function") {
+            void (result as Promise<unknown>).catch(() => undefined);
+          }
+        } catch {
+          // Isolate notification handler failures so an unexpected agent update cannot crash the host process.
+        }
       }
     }
   }

@@ -73,7 +73,24 @@ interface ManagedTurnAccumulator {
   activeMessageByAcpId: Map<string, ID>;
   activeThoughtItemId?: ID;
   activeThoughtByAcpId: Map<string, ID>;
+  activeToolByAcpId: Map<string, ID>;
   sawUnstableIds: boolean;
+}
+
+function pickUniqueTurnItemId(
+  turn: { items: ReadonlyArray<{ id: string }> },
+  preferredId: string | undefined,
+  fallbackPrefix: string,
+  seq: number,
+): string {
+  if (preferredId && !turn.items.some((it) => it.id === preferredId)) {
+    return preferredId;
+  }
+  const base = preferredId ? `${fallbackPrefix}_${preferredId}` : `${fallbackPrefix}_${seq}`;
+  if (!turn.items.some((it) => it.id === base)) {
+    return base;
+  }
+  return `${base}_${seq}`;
 }
 
 interface ManagedTerminalState {
@@ -491,6 +508,7 @@ export class AcpAgentAdapter implements AapHandler {
           echoedUserAcpIds: new Set(),
           activeMessageByAcpId: new Map(),
           activeThoughtByAcpId: new Map(),
+          activeToolByAcpId: new Map(),
           sawUnstableIds: false,
         };
         st.subagentTurns.set(slotId, acc);
@@ -514,6 +532,7 @@ export class AcpAgentAdapter implements AapHandler {
         echoedUserAcpIds: new Set(),
         activeMessageByAcpId: new Map(),
         activeThoughtByAcpId: new Map(),
+        activeToolByAcpId: new Map(),
         sawUnstableIds: false,
       };
     }
@@ -736,11 +755,13 @@ export class AcpAgentAdapter implements AapHandler {
           );
         } else {
           const seq = this.engine.allocateItemSeq(st.sessionId, acc.turnId, slotId);
+          const uniqueId = pickUniqueTurnItemId(turn, targetId, `usr_${acc.turnId}`, seq);
+          acc.activeUserItemId = uniqueId;
           this.engine.upsertItem(
             st.sessionId,
             acc.turnId,
             {
-              id: targetId,
+              id: uniqueId,
               ...(update.messageId ? { stable_id: update.messageId } : {}),
               seq,
               type: "user",
@@ -785,7 +806,7 @@ export class AcpAgentAdapter implements AapHandler {
           );
         } else {
           const seq = this.engine.allocateItemSeq(st.sessionId, acc.turnId, slotId);
-          itemId = update.messageId ?? `msg_${acc.turnId}_${seq}`;
+          itemId = pickUniqueTurnItemId(turn, update.messageId, `msg_${acc.turnId}`, seq);
           if (update.messageId) acc.activeMessageByAcpId.set(update.messageId, itemId);
           acc.activeMessageItemId = itemId;
           this.engine.upsertItem(
@@ -828,7 +849,7 @@ export class AcpAgentAdapter implements AapHandler {
           );
         } else {
           const seq = this.engine.allocateItemSeq(st.sessionId, acc.turnId, slotId);
-          itemId = update.messageId ?? `thk_${acc.turnId}_${seq}`;
+          itemId = pickUniqueTurnItemId(turn, update.messageId, `thk_${acc.turnId}`, seq);
           if (update.messageId) acc.activeThoughtByAcpId.set(update.messageId, itemId);
           acc.activeThoughtItemId = itemId;
           this.engine.upsertItem(
@@ -855,14 +876,22 @@ export class AcpAgentAdapter implements AapHandler {
         acc.activeThoughtItemId = undefined;
 
         const turn = this.engine.getTurn(st.sessionId, acc.turnId, slotId)!;
-        const existing = turn.items.find((it) => it.id === update.toolCallId);
-        const seq =
-          existing?.seq ?? this.engine.allocateItemSeq(st.sessionId, acc.turnId, slotId);
-        let nextTool = mergeToolCallIntoItem(
-          existing?.type === "tool" ? existing : undefined,
-          update,
-          seq,
-        );
+        const mappedToolId = acc.activeToolByAcpId.get(update.toolCallId) ?? update.toolCallId;
+        const directExisting = turn.items.find((it) => it.id === mappedToolId);
+        const existingTool = directExisting?.type === "tool" ? directExisting : undefined;
+        let toolItemId = mappedToolId;
+        let seq: number;
+        if (existingTool) {
+          seq = existingTool.seq;
+        } else {
+          seq = this.engine.allocateItemSeq(st.sessionId, acc.turnId, slotId);
+          toolItemId = pickUniqueTurnItemId(turn, update.toolCallId, `tool_${acc.turnId}`, seq);
+          acc.activeToolByAcpId.set(update.toolCallId, toolItemId);
+        }
+        let nextTool = {
+          ...mergeToolCallIntoItem(existingTool, update, seq),
+          id: toolItemId,
+        };
 
         // Link any referenced ACP terminalId to this toolCall so `terminal_update` streams into `ToolItem.output`
         const linkedTermIds: string[] = [];
@@ -882,7 +911,7 @@ export class AcpAgentAdapter implements AapHandler {
             term = { chunks: [] };
             st.terminals.set(tid, term);
           }
-          term.toolCallId = update.toolCallId;
+          term.toolCallId = toolItemId;
           term.turnId = acc.turnId;
           term.slotId = slotId;
           if (nextTool.output === undefined) {
@@ -1523,6 +1552,7 @@ export class AcpAgentAdapter implements AapHandler {
       echoedUserAcpIds: new Set(),
       activeMessageByAcpId: new Map(),
       activeThoughtByAcpId: new Map(),
+      activeToolByAcpId: new Map(),
       sawUnstableIds: false,
     };
     this.setRunningState(st, true);

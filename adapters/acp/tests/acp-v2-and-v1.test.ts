@@ -1063,3 +1063,98 @@ test("ACP v1 Multi-Turn Cold Replay without messageId & usage_update + prompt us
 
   await adapter.close();
 });
+
+test("ACP shared messageId across thinking + message + tool disambiguates item.id and isolates notification failures", async () => {
+  const { adapterConn, mockAgentConn } = createDuplexJsonRpcPair();
+  const sharedId = "msg_011CgGq91eugmrthebjzAygu";
+
+  mockAgentConn.onRequest(async (method, rawParams) => {
+    const params = (rawParams ?? {}) as Record<string, unknown>;
+    switch (method) {
+      case "initialize":
+        return {
+          protocolVersion: 1,
+          agentInfo: { name: "mock-codex-acp", version: "1.0.0" },
+          agentCapabilities: {
+            loadSession: true,
+            sessionCapabilities: { list: {}, load: {} },
+          },
+        };
+      case "session/list":
+        return {
+          sessions: [{ sessionId: "shared_id_sess", cwd: os.tmpdir(), title: "Shared ID Replay" }],
+        };
+      case "session/load": {
+        const sid = String(params.sessionId);
+        mockAgentConn.notify("session/update", {
+          sessionId: sid,
+          update: { sessionUpdate: "user_message_chunk", messageId: "usr_1", content: { type: "text", text: "Hi" } },
+        });
+        mockAgentConn.notify("session/update", {
+          sessionId: sid,
+          update: { sessionUpdate: "agent_thought_chunk", messageId: sharedId, content: { type: "text", text: "Step 1. " } },
+        });
+        mockAgentConn.notify("session/update", {
+          sessionId: sid,
+          update: { sessionUpdate: "agent_thought_chunk", messageId: sharedId, content: { type: "text", text: "Step 2." } },
+        });
+        mockAgentConn.notify("session/update", {
+          sessionId: sid,
+          update: { sessionUpdate: "agent_message_chunk", messageId: sharedId, content: { type: "text", text: "Hello " } },
+        });
+        mockAgentConn.notify("session/update", {
+          sessionId: sid,
+          update: { sessionUpdate: "agent_message_chunk", messageId: sharedId, content: { type: "text", text: "world!" } },
+        });
+        mockAgentConn.notify("session/update", {
+          sessionId: sid,
+          update: { sessionUpdate: "tool_call", toolCallId: sharedId, kind: "read", title: "Inspect", status: "in_progress" },
+        });
+        mockAgentConn.notify("session/update", {
+          sessionId: sid,
+          update: { sessionUpdate: "tool_call_update", toolCallId: sharedId, status: "completed" },
+        });
+        return {};
+      }
+      default:
+        return {};
+    }
+  });
+
+  // Register a throwing notification listener to confirm dispatchMessage stays isolated
+  let sawSecond = false;
+  adapterConn.onNotification(() => {
+    throw new Error("boom in listener");
+  });
+  adapterConn.onNotification((method) => {
+    if (method === "session/update") sawSecond = true;
+  });
+
+  const adapter = await AcpAgentAdapter.connect(adapterConn, { agentId: "codex-mock" });
+  await adapter.getSessions({}, {});
+  const snap = await adapter.getSnapshot({ session_id: "shared_id_sess" }, {});
+  assert.equal(sawSecond, true);
+  assert.equal(snap.load.state, "ready");
+  assert.equal(snap.turns.length, 1);
+
+  const items = snap.turns[0]!.items;
+  assert.deepEqual(
+    items.map((it) => it.type),
+    ["user", "thinking", "message", "tool"],
+  );
+  assert.equal(new Set(items.map((it) => it.id)).size, 4);
+  assert.deepEqual(
+    items.map((it) => it.seq),
+    [0, 1, 2, 3],
+  );
+  const thinking = items[1]!;
+  const message = items[2]!;
+  const tool = items[3]!;
+  assert.equal(thinking.stable_id, sharedId);
+  assert.equal(message.stable_id, sharedId);
+  if (thinking.type === "thinking") assert.equal(thinking.text, "Step 1. Step 2.");
+  if (message.type === "message") assert.deepEqual(message.parts, [{ type: "text", text: "Hello world!" }]);
+  if (tool.type === "tool") assert.equal(tool.status, "completed");
+
+  await adapter.close();
+});
