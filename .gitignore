@@ -21,3 +21,6 @@ uv.lock
 .env
 .env.*
 *.log
+
+# Pack output (vendor tarballs are committed in Agents-Anywhere, not here)
+*.tgz
