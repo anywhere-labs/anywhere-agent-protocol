@@ -511,7 +511,11 @@ export class AapSessionEngine {
     return turn ? structuredClone(turn) : undefined;
   }
 
-  upsertTurn(sessionId: ID, turn: Turn, options?: { slotId?: ID; silent?: boolean }): Turn {
+  upsertTurn(
+    sessionId: ID,
+    turn: Turn,
+    options?: { slotId?: ID; silent?: boolean; preserveUpdatedAt?: boolean },
+  ): Turn {
     const rec = this.requireRecord(sessionId);
     const slotId = options?.slotId;
 
@@ -554,7 +558,9 @@ export class AapSessionEngine {
 
     const isNewTurn = !existing;
     rec.turns.set(turn.id, normalized);
-    rec.session.updated_at = normalized.ended_at ?? normalized.started_at;
+    if (!options?.preserveUpdatedAt) {
+      rec.session.updated_at = normalized.ended_at ?? normalized.started_at;
+    }
     if (isNewTurn) {
       this.recomputeDerivedSessionFields(rec);
       this.broadcastSessionHeader(rec);

@@ -115,6 +115,7 @@ interface ManagedSessionState {
   hydrated: boolean;
   resumed: boolean;
   hydrating: HydrationTask | null;
+  hydratingUpdatedAt: string | null;
   resumingPromise: Promise<void> | null;
   everHydratedOnce: boolean;
   sawUnstableReplayIds: boolean;
@@ -369,6 +370,7 @@ export class AcpAgentAdapter implements AapHandler {
         hydrated: Boolean(meta.hydrated),
         resumed: Boolean(meta.hydrated),
         hydrating: null,
+        hydratingUpdatedAt: null,
         resumingPromise: null,
         everHydratedOnce: Boolean(meta.hydrated),
         sawUnstableReplayIds: false,
@@ -429,10 +431,15 @@ export class AcpAgentAdapter implements AapHandler {
   }
 
   private setRunningState(st: ManagedSessionState, running: boolean): void {
+    const nextStatus = running ? "running" : "idle";
+    const cur = this.engine.getSession(st.sessionId);
+    if (st.running === running && cur.status === nextStatus) {
+      return;
+    }
     st.running = running;
-    this.engine.updateSession(st.sessionId, (cur) => ({
-      ...cur,
-      status: running ? "running" : "idle",
+    this.engine.updateSession(st.sessionId, (current) => ({
+      ...current,
+      status: nextStatus,
       updated_at: new Date().toISOString(),
       capabilities: this.buildSessionCapabilities(running),
     }));
@@ -458,6 +465,8 @@ export class AcpAgentAdapter implements AapHandler {
       const abort = new AbortController();
       const createdTask: HydrationTask = { promise: Promise.resolve(), waiters: 0, abort };
       const runHydrate = async () => {
+        const preservedUpdatedAt = this.engine.getSession(sessionId).updated_at;
+        st.hydratingUpdatedAt = preservedUpdatedAt;
         this.engine.setLoadState(sessionId, { state: "loading" });
         if (st.everHydratedOnce || this.engine.getSnapshot(sessionId).turns.length > 0) {
           this.engine.resetTimelineEpoch(sessionId, []);
@@ -472,11 +481,15 @@ export class AcpAgentAdapter implements AapHandler {
           if (replayTurn) {
             const openTurn = this.engine.getTurn(sessionId, replayTurn.turnId);
             if (openTurn && openTurn.status === "running") {
-              this.engine.upsertTurn(sessionId, {
-                ...openTurn,
-                status: "completed",
-                ended_at: new Date().toISOString(),
-              });
+              this.engine.upsertTurn(
+                sessionId,
+                {
+                  ...openTurn,
+                  status: "completed",
+                  ended_at: preservedUpdatedAt,
+                },
+                { preserveUpdatedAt: true },
+              );
             }
             if (replayTurn.sawUnstableIds) {
               st.sawUnstableReplayIds = true;
@@ -484,6 +497,9 @@ export class AcpAgentAdapter implements AapHandler {
             st.activeTurn = null;
           }
           this.applySetupToSession(st, setup);
+          if (this.engine.getSession(sessionId).updated_at !== preservedUpdatedAt) {
+            this.engine.updateSession(sessionId, (cur) => ({ ...cur, updated_at: preservedUpdatedAt }));
+          }
           st.hydrated = true;
           st.resumed = resumed;
           st.everHydratedOnce = true;
@@ -508,6 +524,7 @@ export class AcpAgentAdapter implements AapHandler {
         } finally {
           if (st.hydrating === createdTask) {
             st.hydrating = null;
+            st.hydratingUpdatedAt = null;
           }
         }
       };
@@ -658,13 +675,18 @@ export class AcpAgentAdapter implements AapHandler {
     if (!st.activeTurn) {
       const seq = this.engine.allocateTurnSeq(st.sessionId);
       const turnId = `turn_${seq}`;
-      this.engine.upsertTurn(st.sessionId, {
-        id: turnId,
-        seq,
-        status: st.hydrating ? "completed" : "running",
-        started_at: new Date().toISOString(),
-        items: [],
-      });
+      const isReplay = Boolean(st.hydrating);
+      this.engine.upsertTurn(
+        st.sessionId,
+        {
+          id: turnId,
+          seq,
+          status: isReplay ? "completed" : "running",
+          started_at: isReplay && st.hydratingUpdatedAt ? st.hydratingUpdatedAt : new Date().toISOString(),
+          items: [],
+        },
+        ...(isReplay ? [{ preserveUpdatedAt: true }] : []),
+      );
       st.activeTurn = {
         turnId,
         pendingLiveUserEchoItemIds: [],
@@ -737,11 +759,15 @@ export class AcpAgentAdapter implements AapHandler {
           );
           if (hasNonUser || distinctUserMsgId) {
             if (currentTurn && currentTurn.status === "running") {
-              this.engine.upsertTurn(st.sessionId, {
-                ...currentTurn,
-                status: "completed",
-                ended_at: new Date().toISOString(),
-              });
+              this.engine.upsertTurn(
+                st.sessionId,
+                {
+                  ...currentTurn,
+                  status: "completed",
+                  ended_at: st.hydratingUpdatedAt ?? new Date().toISOString(),
+                },
+                { preserveUpdatedAt: true },
+              );
             }
             st.activeTurn = null;
           }
@@ -800,11 +826,16 @@ export class AcpAgentAdapter implements AapHandler {
         if (!slotId && st.activeTurn) {
           const openTurn = this.engine.getTurn(st.sessionId, st.activeTurn.turnId);
           if (openTurn && openTurn.status === "running") {
-            this.engine.upsertTurn(st.sessionId, {
-              ...openTurn,
-              status: "completed",
-              ended_at: new Date().toISOString(),
-            });
+            const isReplay = Boolean(st.hydrating);
+            this.engine.upsertTurn(
+              st.sessionId,
+              {
+                ...openTurn,
+                status: "completed",
+                ended_at: isReplay && st.hydratingUpdatedAt ? st.hydratingUpdatedAt : new Date().toISOString(),
+              },
+              ...(isReplay ? [{ preserveUpdatedAt: true }] : []),
+            );
           }
           if (st.activeTurn.sawUnstableIds) {
             st.sawUnstableReplayIds = true;
@@ -857,11 +888,16 @@ export class AcpAgentAdapter implements AapHandler {
           );
           if (hasNonUser || distinctUserMsgId) {
             if (currentTurn && currentTurn.status === "running") {
-              this.engine.upsertTurn(st.sessionId, {
-                ...currentTurn,
-                status: "completed",
-                ended_at: new Date().toISOString(),
-              });
+              const isReplay = Boolean(st.hydrating);
+              this.engine.upsertTurn(
+                st.sessionId,
+                {
+                  ...currentTurn,
+                  status: "completed",
+                  ended_at: isReplay && st.hydratingUpdatedAt ? st.hydratingUpdatedAt : new Date().toISOString(),
+                },
+                ...(isReplay ? [{ preserveUpdatedAt: true }] : []),
+              );
             }
             st.activeTurn = null;
           }

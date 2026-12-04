@@ -1608,3 +1608,116 @@ test("ACP v1 falls back to session/resume when session/load returns -32002 and r
 
   await adapter.close();
 });
+
+test("ACP v2 cold hydration & idle state_update preserve historical session.updated_at and parse git_patch diffs cleanly", async () => {
+  const { adapterConn, mockAgentConn } = createDuplexJsonRpcPair();
+  const historicalTs = "2026-10-09T09:05:00.000Z";
+
+  mockAgentConn.onRequest(async (method, rawParams) => {
+    const params = (rawParams ?? {}) as Record<string, unknown>;
+    switch (method) {
+      case "initialize":
+        return {
+          protocolVersion: 2,
+          info: { name: "mock-codex-v2", version: "2.13.0" },
+          capabilities: { session: { prompt: {}, options: {} } },
+          _meta: { sessionRead: { supported: true } },
+        };
+      case "session/list":
+        return {
+          sessions: [
+            {
+              sessionId: "hist_diff_sess",
+              cwd: os.tmpdir(),
+              title: "Historical Edit",
+              createdAt: "2026-10-09T09:00:00.000Z",
+              updatedAt: historicalTs,
+            },
+          ],
+        };
+      case "_session/read": {
+        const sid = String(params.sessionId);
+        mockAgentConn.notify("session/update", {
+          sessionId: sid,
+          update: { sessionUpdate: "user_message_chunk", messageId: "u1", content: { type: "text", text: "Edit README" } },
+        });
+        mockAgentConn.notify("session/update", {
+          sessionId: sid,
+          update: {
+            sessionUpdate: "tool_call_update",
+            toolCallId: "exec-diff-1",
+            kind: "edit",
+            title: "Editing files",
+            status: "completed",
+            content: [
+              {
+                type: "diff",
+                changes: [{ operation: "modify", path: "/tmp/repo/README.md" }],
+                patch: {
+                  format: "git_patch",
+                  text: [
+                    "diff --git /tmp/repo/README.md /tmp/repo/README.md",
+                    "--- /tmp/repo/README.md",
+                    "+++ /tmp/repo/README.md",
+                    "@@ -1,2 +1,2 @@",
+                    " # Title",
+                    "-Old line",
+                    "+New line",
+                  ].join("\n"),
+                },
+              },
+              {
+                type: "diff",
+                changes: [{ operation: "add", path: "/tmp/repo/EMPTY.txt" }],
+              },
+            ],
+          },
+        });
+        mockAgentConn.notify("session/update", {
+          sessionId: sid,
+          update: { sessionUpdate: "agent_message_chunk", messageId: "a1", content: { type: "text", text: "Updated." } },
+        });
+        mockAgentConn.notify("session/update", {
+          sessionId: sid,
+          update: { sessionUpdate: "replay_complete" },
+        });
+        return {};
+      }
+      case "session/options":
+        return { configOptions: [] };
+      default:
+        return {};
+    }
+  });
+
+  const adapter = await AcpAgentAdapter.connect(adapterConn, { agentId: "codex-diff" });
+  await adapter.getSessions({}, {});
+
+  const snap = await adapter.getSnapshot({ session_id: "hist_diff_sess" }, {});
+  const parsed = WatchEventSchema.parse({ type: "snapshot", snapshot: snap });
+  assert.equal(parsed.type, "snapshot");
+  assert.equal(snap.session.updated_at, historicalTs);
+
+  // Idle state_update while already idle must also keep historical updated_at unchanged!
+  mockAgentConn.notify("session/update", {
+    sessionId: "hist_diff_sess",
+    update: { sessionUpdate: "state_update", state: "idle" },
+  });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal((await adapter.getSession({ session_id: "hist_diff_sess" }, {})).session.updated_at, historicalTs);
+
+  const toolItem = snap.turns[0]?.items.find((it) => it.type === "tool");
+  assert.ok(toolItem && toolItem.type === "tool");
+  assert.equal(toolItem.diffs?.length, 2);
+  assert.deepEqual(toolItem.diffs?.[0], {
+    path: "/tmp/repo/README.md",
+    old_text: "# Title\nOld line",
+    new_text: "# Title\nNew line",
+  });
+  assert.deepEqual(toolItem.diffs?.[1], {
+    path: "/tmp/repo/EMPTY.txt",
+    new_text: "",
+  });
+
+  await adapter.close();
+});

@@ -55,9 +55,23 @@ export type AcpContentBlock =
       resource: { uri: string; mimeType?: string; text?: string; blob?: string };
     };
 
+export interface AcpDiffChangeEntry {
+  operation?: string;
+  path?: string;
+  oldPath?: string;
+}
+
 export type AcpToolCallContent =
   | { type: "content"; content: AcpContentBlock }
-  | { type: "diff"; path: string; oldText?: string | null; newText: string }
+  | {
+      type: "diff";
+      path?: string;
+      oldText?: string | null;
+      newText?: string;
+      diff?: { path?: string; oldText?: string | null; newText?: string };
+      changes?: AcpDiffChangeEntry[];
+      patch?: { format?: string; text?: string } | string;
+    }
   | { type: "terminal"; terminalId: string; output?: string };
 
 export interface AcpToolCallLocation {

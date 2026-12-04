@@ -195,6 +195,146 @@ export function acpBlockToAapPart(block: AcpContentBlock): ContentPart | null {
   }
 }
 
+function normalizePatchHeaderPath(raw: string, stripGitPrefix: boolean): string | undefined {
+  let cleaned = raw.trim();
+  if (!cleaned || cleaned === "/dev/null") return undefined;
+  // Strip optional trailing timestamp after tab (standard unified diff)
+  const tabIdx = cleaned.indexOf("\t");
+  if (tabIdx !== -1) cleaned = cleaned.slice(0, tabIdx).trim();
+  if (cleaned.startsWith('"') && cleaned.endsWith('"') && cleaned.length >= 2) {
+    cleaned = cleaned.slice(1, -1);
+  }
+  if (stripGitPrefix && (cleaned.startsWith("a/") || cleaned.startsWith("b/"))) {
+    cleaned = cleaned.slice(2);
+  }
+  return cleaned.length > 0 && cleaned !== "/dev/null" ? cleaned : undefined;
+}
+
+function parseUnifiedGitPatchToDiffs(
+  patchText: string,
+  changes?: ReadonlyArray<{ operation?: string; path?: string; oldPath?: string }>,
+): NonNullable<ToolItem["diffs"]> {
+  const out: NonNullable<ToolItem["diffs"]> = [];
+  const normalized = patchText.replace(/\r\n/g, "\n");
+  const sections = normalized.includes("diff --git ")
+    ? normalized.split(/(?=^diff --git )/m).filter((s) => s.trim().length > 0)
+    : [normalized];
+
+  for (let idx = 0; idx < sections.length; idx++) {
+    const section = sections[idx]!;
+    const lines = section.split("\n");
+    let minusPathRaw: string | undefined;
+    let plusPathRaw: string | undefined;
+    const oldLines: string[] = [];
+    const newLines: string[] = [];
+    let inHunk = false;
+    let sawHunk = false;
+
+    for (const line of lines) {
+      if (line.startsWith("--- ")) {
+        minusPathRaw = line.slice(4);
+        continue;
+      }
+      if (line.startsWith("+++ ")) {
+        plusPathRaw = line.slice(4);
+        continue;
+      }
+      if (line.startsWith("@@ ")) {
+        if (sawHunk) {
+          oldLines.push("...");
+          newLines.push("...");
+        }
+        inHunk = true;
+        sawHunk = true;
+        continue;
+      }
+      if (!inHunk) continue;
+      if (line.startsWith("\\ No newline at end of file")) continue;
+      if (line.startsWith(" ")) {
+        const content = line.slice(1);
+        oldLines.push(content);
+        newLines.push(content);
+      } else if (line.startsWith("-")) {
+        oldLines.push(line.slice(1));
+      } else if (line.startsWith("+")) {
+        newLines.push(line.slice(1));
+      }
+    }
+
+    const usesABPrefix = Boolean(
+      minusPathRaw?.trim().startsWith("a/") && plusPathRaw?.trim().startsWith("b/"),
+    );
+    const plusPath = plusPathRaw ? normalizePatchHeaderPath(plusPathRaw, usesABPrefix) : undefined;
+    const minusPath = minusPathRaw ? normalizePatchHeaderPath(minusPathRaw, usesABPrefix) : undefined;
+    const changePath = changes?.[idx]?.path ?? (sections.length === 1 ? changes?.[0]?.path : undefined);
+    const filePath = changePath || plusPath || minusPath;
+    if (!filePath) continue;
+
+    if (sawHunk) {
+      const oldText = oldLines.join("\n");
+      const newText = newLines.join("\n");
+      out.push({
+        path: filePath,
+        ...(oldText.length > 0 ? { old_text: oldText } : {}),
+        new_text: newText,
+      });
+    } else {
+      out.push({
+        path: filePath,
+        new_text: section.trim(),
+      });
+    }
+  }
+
+  return out;
+}
+
+function extractDiffsFromAcpBlock(
+  c: Extract<NonNullable<AcpToolCall["content"]>[number], { type: "diff" }>,
+): NonNullable<ToolItem["diffs"]> {
+  // 1. ACP v1 flat `{ type: "diff", path, oldText?, newText }`
+  if (typeof c.path === "string" && c.path.length > 0 && typeof c.newText === "string") {
+    return [
+      {
+        path: c.path,
+        ...(typeof c.oldText === "string" ? { old_text: c.oldText } : {}),
+        new_text: c.newText,
+      },
+    ];
+  }
+  // 2. Nested `{ type: "diff", diff: { path, oldText?, newText } }`
+  if (c.diff && typeof c.diff.path === "string" && c.diff.path.length > 0 && typeof c.diff.newText === "string") {
+    return [
+      {
+        path: c.diff.path,
+        ...(typeof c.diff.oldText === "string" ? { old_text: c.diff.oldText } : {}),
+        new_text: c.diff.newText,
+      },
+    ];
+  }
+  // 3. ACP v2 `{ type: "diff", changes?: [...], patch?: { format, text } | string }`
+  const patchText =
+    typeof c.patch === "string"
+      ? c.patch
+      : c.patch && typeof c.patch === "object" && typeof c.patch.text === "string"
+        ? c.patch.text
+        : undefined;
+  if (patchText && patchText.trim().length > 0) {
+    const parsed = parseUnifiedGitPatchToDiffs(patchText, c.changes);
+    if (parsed.length > 0) return parsed;
+  }
+  if (Array.isArray(c.changes)) {
+    const fallback: NonNullable<ToolItem["diffs"]> = [];
+    for (const ch of c.changes) {
+      if (ch && typeof ch.path === "string" && ch.path.length > 0) {
+        fallback.push({ path: ch.path, new_text: "" });
+      }
+    }
+    return fallback;
+  }
+  return [];
+}
+
 export function mergeToolCallIntoItem(
   existing: ToolItem | undefined,
   patch: AcpToolCall,
@@ -206,11 +346,11 @@ export function mergeToolCallIntoItem(
   if (Array.isArray(patch.content)) {
     for (const c of patch.content) {
       if (c.type === "diff") {
-        diffs.push({
-          path: c.path,
-          ...(c.oldText ? { old_text: c.oldText } : {}),
-          new_text: c.newText,
-        });
+        for (const d of extractDiffsFromAcpBlock(c)) {
+          if (typeof d.path === "string" && d.path.length > 0 && typeof d.new_text === "string") {
+            diffs.push(d);
+          }
+        }
       } else if (c.type === "content" && c.content.type === "text") {
         textOutputs.push(c.content.text);
       } else if (c.type === "terminal" && c.output) {
@@ -220,11 +360,13 @@ export function mergeToolCallIntoItem(
   }
 
   const locations = Array.isArray(patch.locations)
-    ? patch.locations.map((loc) => ({
-        path: loc.path,
-        ...(typeof loc.line === "number" && loc.line > 0 ? { start_line: loc.line } : {}),
-        ...(typeof loc.endLine === "number" && loc.endLine > 0 ? { end_line: loc.endLine } : {}),
-      }))
+    ? patch.locations
+        .filter((loc) => Boolean(loc && typeof loc.path === "string" && loc.path.length > 0))
+        .map((loc) => ({
+          path: loc.path,
+          ...(typeof loc.line === "number" && loc.line > 0 ? { start_line: loc.line } : {}),
+          ...(typeof loc.endLine === "number" && loc.endLine > 0 ? { end_line: loc.endLine } : {}),
+        }))
     : existing?.locations;
 
   const computedOutput =
