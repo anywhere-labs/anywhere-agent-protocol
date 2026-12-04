@@ -333,9 +333,12 @@ export type AcpSessionUpdate =
     }
   | {
       sessionUpdate: "subagent_update" | "subagent_started" | "subagent_completed";
-      subagentSessionId: string;
-      title?: string;
+      subagentSessionId?: string;
+      sessionId?: string;
+      childSessionId?: string;
+      title?: string | null;
       status?: "running" | "completed" | "failed" | "cancelled";
+      state?: { state?: string; status?: string; stopReason?: string } | null;
       toolCallId?: string;
       summary?: string;
     }

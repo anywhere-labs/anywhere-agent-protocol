@@ -1249,25 +1249,59 @@ export class AcpAgentAdapter implements AapHandler {
       case "subagent_started":
       case "subagent_update":
       case "subagent_completed": {
-        const subId = update.subagentSessionId;
+        const subId = update.subagentSessionId ?? update.sessionId ?? update.childSessionId;
+        if (!subId) break;
         this.subagentParentMap.set(subId, st.sessionId);
-        const status =
-          update.sessionUpdate === "subagent_completed"
-            ? (update.status ?? "completed")
-            : (update.status ?? "running");
+        const existingSlot = this.engine.getSnapshot(st.sessionId, 0).slots.find((s) => s.id === subId);
+        let status: "running" | "completed" | "failed" | "cancelled";
+        if (
+          update.status === "running" ||
+          update.status === "completed" ||
+          update.status === "failed" ||
+          update.status === "cancelled"
+        ) {
+          status = update.status;
+        } else if (update.state && typeof update.state === "object") {
+          const stVal = update.state.state ?? update.state.status;
+          const stopVal = update.state.stopReason;
+          if (stVal === "error" || stopVal === "error") status = "failed";
+          else if (stopVal === "cancelled") status = "cancelled";
+          else if (stVal === "idle" || stVal === "completed") status = "completed";
+          else status = "running";
+        } else if (update.sessionUpdate === "subagent_completed") {
+          status = "completed";
+        } else if (
+          existingSlot &&
+          (existingSlot.status === "running" ||
+            existingSlot.status === "completed" ||
+            existingSlot.status === "failed" ||
+            existingSlot.status === "cancelled")
+        ) {
+          status = existingSlot.status;
+        } else {
+          status = "running";
+        }
+        const title =
+          (typeof update.title === "string" && update.title.trim().length > 0 ? update.title : undefined) ??
+          existingSlot?.title ??
+          `Subagent ${subId}`;
+        const summary = update.summary ?? existingSlot?.summary;
+        const parentTurnId = st.activeTurn?.turnId ?? existingSlot?.parent_turn_id;
+        const parentItemId = update.toolCallId ?? existingSlot?.parent_item_id;
         this.engine.upsertTimelineSlot(st.sessionId, {
           id: subId,
           kind: "timeline",
           role: "subagent",
-          title: update.title ?? `Subagent ${subId}`,
+          title,
           status,
-          ...(update.summary ? { summary: update.summary } : {}),
-          ...(st.activeTurn ? { parent_turn_id: st.activeTurn.turnId } : {}),
-          ...(update.toolCallId ? { parent_item_id: update.toolCallId } : {}),
+          ...(summary ? { summary } : {}),
+          ...(parentTurnId ? { parent_turn_id: parentTurnId } : {}),
+          ...(parentItemId ? { parent_item_id: parentItemId } : {}),
           capabilities: {
             interrupt: cap(true, status === "running", status === "running" ? undefined : "not_running"),
           },
-          updated_at: new Date().toISOString(),
+          updated_at:
+            st.hydrating && st.hydratingUpdatedAt ? st.hydratingUpdatedAt : new Date().toISOString(),
         });
 
         if (status !== "running") {

@@ -1675,6 +1675,22 @@ test("ACP v2 cold hydration & idle state_update preserve historical session.upda
         });
         mockAgentConn.notify("session/update", {
           sessionId: sid,
+          update: {
+            sessionUpdate: "subagent_update",
+            sessionId: `${sid}:subagent:1`,
+            title: "Icon design review",
+          },
+        });
+        mockAgentConn.notify("session/update", {
+          sessionId: sid,
+          update: {
+            sessionUpdate: "subagent_update",
+            sessionId: `${sid}:subagent:1`,
+            state: { state: "idle", stopReason: "end_turn" },
+          },
+        });
+        mockAgentConn.notify("session/update", {
+          sessionId: sid,
           update: { sessionUpdate: "agent_message_chunk", messageId: "a1", content: { type: "text", text: "Updated." } },
         });
         mockAgentConn.notify("session/update", {
@@ -1718,6 +1734,10 @@ test("ACP v2 cold hydration & idle state_update preserve historical session.upda
     path: "/tmp/repo/EMPTY.txt",
     new_text: "",
   });
+  assert.equal(snap.slots.length, 1);
+  assert.equal(snap.slots[0]?.id, "hist_diff_sess:subagent:1");
+  assert.equal(snap.slots[0]?.title, "Icon design review");
+  assert.equal(snap.slots[0]?.status, "completed");
 
   await adapter.close();
 });
