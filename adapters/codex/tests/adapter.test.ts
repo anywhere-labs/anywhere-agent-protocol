@@ -302,3 +302,31 @@ test("forkSession calls thread/fork and returns a new session", async () => {
     await adapter.close();
   }
 });
+
+test("onExit fires when the app-server dies on its own", async () => {
+  const fake = new FakeRpc();
+  fake.willRespond("initialize", {});
+  fake.willRespond("model/list", { data: [{ id: "m" }] });
+  fake.willRespond("permissionProfile/list", { data: [] });
+  const reasons: string[] = [];
+  const adapter = await CodexAdapter.connect({ rpc: fake, defaultCwd: "/e", onExit: (r) => reasons.push(r) });
+  try {
+    fake.crash("codex app-server exited (code 1)");
+    assert.deepEqual(reasons, ["codex app-server exited (code 1)"]);
+    const agents = await adapter.getAgents({}, { signal: new AbortController().signal });
+    assert.equal(agents.agents[0]?.status, "error");
+  } finally {
+    await adapter.close();
+  }
+});
+
+test("onExit stays silent when the adapter is closed on purpose", async () => {
+  const fake = new FakeRpc();
+  fake.willRespond("initialize", {});
+  fake.willRespond("model/list", { data: [{ id: "m" }] });
+  fake.willRespond("permissionProfile/list", { data: [] });
+  const reasons: string[] = [];
+  const adapter = await CodexAdapter.connect({ rpc: fake, defaultCwd: "/e", onExit: (r) => reasons.push(r) });
+  await adapter.close();
+  assert.deepEqual(reasons, []);
+});

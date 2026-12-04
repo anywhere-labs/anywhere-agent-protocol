@@ -47,6 +47,8 @@ export interface CodexAdapterOptions {
   onStderr?: (line: string) => void;
   /** Inject an RPC connection instead of spawning `codex app-server` (used by tests). */
   rpc?: CodexRpcLike;
+  /** Called once when the `codex app-server` process dies on its own (not on `close()`). */
+  onExit?: (reason: string) => void;
 }
 
 interface SessionState {
@@ -95,7 +97,15 @@ export class CodexAdapter implements AapHandler {
       });
     this.rpc.setServerRequestHandler(this.handleServerRequest.bind(this));
     this.rpc.onNotification(this.onNotification);
-    this.rpc.onClose((reason) => this.syncAgentDescriptor(reason));
+    this.rpc.onClose((reason) => {
+      this.syncAgentDescriptor(reason);
+      if (this.closed) return;
+      try {
+        this.options.onExit?.(reason);
+      } catch {
+        // A host callback's failure must not break teardown.
+      }
+    });
     this.syncAgentDescriptor();
   }
 

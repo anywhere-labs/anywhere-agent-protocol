@@ -52,6 +52,13 @@ export class FakeRpc implements CodexRpcLike {
     this.serverRequestHandler = handler;
   }
 
+  /** The app-server process died on its own. */
+  crash(reason = "codex app-server exited (code 1)"): void {
+    if (this.isClosed) return;
+    this.isClosed = true;
+    for (const cb of [...this.closeCallbacks]) cb(reason);
+  }
+
   close(): void {
     if (this.isClosed) return;
     this.isClosed = true;
