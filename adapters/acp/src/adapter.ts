@@ -51,6 +51,7 @@ import { AcpJsonRpcConnection, JsonRpcRemoteError, type AcpReverseRequestContext
 import {
   aapPartsToAcpPrompt,
   acpBlockToAapPart,
+  acpErrorToAapError,
   buildDynamicSessionCapabilities,
   classifyAcpDomainError,
   mapAcpCommands,
@@ -102,11 +103,19 @@ interface ManagedTerminalState {
   slotId?: ID;
 }
 
+interface HydrationTask {
+  promise: Promise<void>;
+  waiters: number;
+  abort: AbortController;
+}
+
 interface ManagedSessionState {
   sessionId: ID;
   cwd: string;
   hydrated: boolean;
-  hydratingPromise: Promise<void> | null;
+  resumed: boolean;
+  hydrating: HydrationTask | null;
+  resumingPromise: Promise<void> | null;
   everHydratedOnce: boolean;
   sawUnstableReplayIds: boolean;
   running: boolean;
@@ -358,7 +367,9 @@ export class AcpAgentAdapter implements AapHandler {
         sessionId,
         cwd: meta.cwd ? tryCanonicalizeCwd(meta.cwd) : this.defaultCwd,
         hydrated: Boolean(meta.hydrated),
-        hydratingPromise: null,
+        resumed: Boolean(meta.hydrated),
+        hydrating: null,
+        resumingPromise: null,
         everHydratedOnce: Boolean(meta.hydrated),
         sawUnstableReplayIds: false,
         running: false,
@@ -430,54 +441,152 @@ export class AcpAgentAdapter implements AapHandler {
   private async ensureHydrated(sessionId: ID, signal?: AbortSignal): Promise<ManagedSessionState> {
     const st = this.managedSessions.get(sessionId) ?? this.ensureManagedSession(sessionId, {});
     if (st.hydrated) return st;
-    if (st.hydratingPromise) {
-      await st.hydratingPromise;
-      return st;
+    if (signal?.aborted) {
+      throw new AapError("cancelled", "Operation cancelled");
     }
 
-    const runHydrate = async () => {
-      this.engine.setLoadState(sessionId, { state: "loading" });
-      if (st.everHydratedOnce && st.sawUnstableReplayIds) {
-        this.engine.resetTimelineEpoch(sessionId, []);
+    if (st.hydrating && st.hydrating.abort.signal.aborted) {
+      await st.hydrating.promise;
+      if (st.hydrated) return st;
+      if (signal?.aborted) {
+        throw new AapError("cancelled", "Operation cancelled");
       }
-      st.activeTurn = null;
-      try {
-        const setup = await this.driver.hydrateSession(sessionId, st.cwd, signal);
-        // Finalize any open replay turn populated asynchronously by `session/update` notifications
-        const replayTurn = st.activeTurn as ManagedTurnAccumulator | null;
-        if (replayTurn) {
-          const openTurn = this.engine.getTurn(sessionId, replayTurn.turnId);
-          if (openTurn && openTurn.status === "running") {
-            this.engine.upsertTurn(sessionId, {
-              ...openTurn,
-              status: "completed",
-              ended_at: new Date().toISOString(),
-            });
-          }
-          if (replayTurn.sawUnstableIds) {
-            st.sawUnstableReplayIds = true;
-          }
-          st.activeTurn = null;
+    }
+
+    let task = st.hydrating;
+    if (!task) {
+      const abort = new AbortController();
+      const createdTask: HydrationTask = { promise: Promise.resolve(), waiters: 0, abort };
+      const runHydrate = async () => {
+        this.engine.setLoadState(sessionId, { state: "loading" });
+        if (st.everHydratedOnce || this.engine.getSnapshot(sessionId).turns.length > 0) {
+          this.engine.resetTimelineEpoch(sessionId, []);
+          st.subagentTurns.clear();
+          st.terminals.clear();
         }
+        st.activeTurn = null;
+        try {
+          const { setup, resumed } = await this.driver.readSession(sessionId, st.cwd, abort.signal);
+          // Finalize any open replay turn populated asynchronously by `session/update` notifications
+          const replayTurn = st.activeTurn as ManagedTurnAccumulator | null;
+          if (replayTurn) {
+            const openTurn = this.engine.getTurn(sessionId, replayTurn.turnId);
+            if (openTurn && openTurn.status === "running") {
+              this.engine.upsertTurn(sessionId, {
+                ...openTurn,
+                status: "completed",
+                ended_at: new Date().toISOString(),
+              });
+            }
+            if (replayTurn.sawUnstableIds) {
+              st.sawUnstableReplayIds = true;
+            }
+            st.activeTurn = null;
+          }
+          this.applySetupToSession(st, setup);
+          st.hydrated = true;
+          st.resumed = resumed;
+          st.everHydratedOnce = true;
+          this.engine.setLoadState(sessionId, { state: "ready" });
+        } catch (err) {
+          const domainErr = classifyAcpDomainError(err);
+          st.activeTurn = null;
+          if (abort.signal.aborted || domainErr.code === "cancelled") {
+            if (this.engine.getSnapshot(sessionId).turns.length > 0) {
+              this.engine.resetTimelineEpoch(sessionId, []);
+              st.subagentTurns.clear();
+              st.terminals.clear();
+            }
+            this.engine.setLoadState(sessionId, { state: "loading" });
+            return;
+          }
+          if (domainErr.code === "auth_required") {
+            this.authenticated = false;
+            this.syncAgentDescriptor();
+          }
+          this.engine.setLoadState(sessionId, { state: "failed", error: domainErr });
+        } finally {
+          if (st.hydrating === createdTask) {
+            st.hydrating = null;
+          }
+        }
+      };
+      st.hydrating = createdTask;
+      createdTask.promise = runHydrate();
+      task = createdTask;
+    }
+
+    const currentTask = task;
+    currentTask.waiters += 1;
+
+    if (!signal) {
+      try {
+        await currentTask.promise;
+        return st;
+      } finally {
+        currentTask.waiters = Math.max(0, currentTask.waiters - 1);
+      }
+    }
+
+    let settled = false;
+    return await new Promise<ManagedSessionState>((resolve, reject) => {
+      const cleanup = () => {
+        signal.removeEventListener("abort", onAbort);
+        if (!settled) {
+          settled = true;
+          currentTask.waiters = Math.max(0, currentTask.waiters - 1);
+        }
+      };
+      const onAbort = () => {
+        cleanup();
+        if (currentTask.waiters === 0) {
+          currentTask.abort.abort();
+        }
+        reject(new AapError("cancelled", "Operation cancelled"));
+      };
+      signal.addEventListener("abort", onAbort, { once: true });
+      currentTask.promise.then(
+        () => {
+          if (settled) return;
+          cleanup();
+          resolve(st);
+        },
+        (err) => {
+          if (settled) return;
+          cleanup();
+          reject(err);
+        },
+      );
+    });
+  }
+
+  private async ensureResumed(st: ManagedSessionState, signal?: AbortSignal): Promise<void> {
+    if (st.resumed) return;
+    if (st.resumingPromise) {
+      await st.resumingPromise;
+      return;
+    }
+    const runResume = async () => {
+      try {
+        const setup = await this.driver.attachSession(st.sessionId, st.cwd, signal);
         this.applySetupToSession(st, setup);
-        st.hydrated = true;
-        st.everHydratedOnce = true;
-        this.engine.setLoadState(sessionId, { state: "ready" });
+        st.resumed = true;
       } catch (err) {
-        const domainErr = classifyAcpDomainError(err);
-        if (domainErr.code === "auth_required") {
+        const aapErr = acpErrorToAapError(err);
+        if (aapErr.code === "unauthenticated") {
           this.authenticated = false;
           this.syncAgentDescriptor();
         }
-        this.engine.setLoadState(sessionId, { state: "failed", error: domainErr });
+        throw aapErr;
       } finally {
-        st.hydratingPromise = null;
+        if (st.resumingPromise === pending) {
+          st.resumingPromise = null;
+        }
       }
     };
-
-    st.hydratingPromise = runHydrate();
-    await st.hydratingPromise;
-    return st;
+    const pending = runResume();
+    st.resumingPromise = pending;
+    await pending;
   }
 
   // ── Inbound ACP Notifications → AAP Whole-Item Upserts ─────────────────────────────────────────
@@ -552,7 +661,7 @@ export class AcpAgentAdapter implements AapHandler {
       this.engine.upsertTurn(st.sessionId, {
         id: turnId,
         seq,
-        status: st.hydratingPromise ? "completed" : "running",
+        status: st.hydrating ? "completed" : "running",
         started_at: new Date().toISOString(),
         items: [],
       });
@@ -618,7 +727,7 @@ export class AcpAgentAdapter implements AapHandler {
   private applyUpdateToTarget(st: ManagedSessionState, update: AcpSessionUpdate, slotId?: ID): void {
     switch (update.sessionUpdate) {
       case "user_message": {
-        if (!slotId && st.hydratingPromise && st.activeTurn) {
+        if (!slotId && st.hydrating && st.activeTurn) {
           const currentTurn = this.engine.getTurn(st.sessionId, st.activeTurn.turnId);
           const hasNonUser = currentTurn?.items.some((it) => it.type !== "user");
           const distinctUserMsgId = Boolean(
@@ -711,7 +820,7 @@ export class AcpAgentAdapter implements AapHandler {
 
         // If we are in a live turn (NOT replay) and already echoed the user message on `send` or `steer`,
         // swallow the duplicate echo and attach late-bound `stable_id` if ACP provided `messageId`.
-        if (!slotId && !st.hydratingPromise && st.activeTurn) {
+        if (!slotId && !st.hydrating && st.activeTurn) {
           if (update.messageId && st.activeTurn.echoedUserAcpIds.has(update.messageId)) {
             return;
           }
@@ -1397,7 +1506,7 @@ export class AcpAgentAdapter implements AapHandler {
           this.syncAgentDescriptor();
           throw new AapError("unauthenticated", domainErr.message);
         }
-        throw AapError.fromUnknown(err);
+        throw acpErrorToAapError(err);
       }
     }
     return {
@@ -1439,7 +1548,7 @@ export class AcpAgentAdapter implements AapHandler {
         this.syncAgentDescriptor();
         throw new AapError("unauthenticated", domainErr.message);
       }
-      throw AapError.fromUnknown(err);
+      throw acpErrorToAapError(err);
     }
 
     const st = this.ensureManagedSession(sessionId, {
@@ -1554,7 +1663,10 @@ export class AcpAgentAdapter implements AapHandler {
       parts: ContentPart[];
       command?: CommandInvocation;
     },
+    signal?: AbortSignal,
   ): Promise<{ turn_id: ID; item_id: ID }> {
+    await this.ensureResumed(st, signal);
+
     const blocks = await aapPartsToAcpPrompt(input.parts, input.command, {
       inlineImageBytes: this.driver.capabilities.supportsImage,
       inlineAudioBytes: this.driver.capabilities.supportsAudio,
@@ -1642,7 +1754,7 @@ export class AcpAgentAdapter implements AapHandler {
       }
     } catch (err) {
       this.finishForegroundTurn(st, { error: classifyAcpDomainError(err) });
-      throw AapError.fromUnknown(err);
+      throw acpErrorToAapError(err);
     }
 
     return { turn_id: turnId, item_id: itemId };
@@ -1680,7 +1792,7 @@ export class AcpAgentAdapter implements AapHandler {
           this.engine.setQueued(params.session_id, [...this.engine.getQueued(params.session_id), nextQueue]);
           return { outcome: "queued", queue_id: queueId };
         }
-        const started = await this.dispatchNewForegroundTurn(st, params);
+        const started = await this.dispatchNewForegroundTurn(st, params, ctx.signal);
         return { outcome: "started", ...started };
       }
 
@@ -1689,11 +1801,16 @@ export class AcpAgentAdapter implements AapHandler {
         if (!this.driver.capabilities.supportsSteer || !st.activeTurn) {
           throw new AapError("unsupported_capability", "Agent does not support mid-turn steering");
         }
+        await this.ensureResumed(st, ctx.signal);
         const blocks = await aapPartsToAcpPrompt(params.parts, params.command, {
           inlineImageBytes: this.driver.capabilities.supportsImage,
           inlineAudioBytes: this.driver.capabilities.supportsAudio,
         });
-        await this.driver.steerPrompt(params.session_id, blocks, ctx.signal);
+        try {
+          await this.driver.steerPrompt(params.session_id, blocks, ctx.signal);
+        } catch (err) {
+          throw acpErrorToAapError(err);
+        }
         const itemSeq = this.engine.allocateItemSeq(params.session_id, st.activeTurn.turnId);
         const steerItemId = `usr_steer_${st.activeTurn.turnId}_${itemSeq}`;
         st.activeTurn.pendingLiveUserEchoItemIds.push(steerItemId);
@@ -1760,11 +1877,15 @@ export class AcpAgentAdapter implements AapHandler {
 
     await this.interrupt({ session_id: params.session_id }, ctx);
     const st = await this.ensureHydrated(params.session_id, ctx.signal);
-    const started = await this.dispatchNewForegroundTurn(st, {
-      client_msg_id: target.client_msg_id,
-      parts: target.parts,
-      command: target.command,
-    });
+    const started = await this.dispatchNewForegroundTurn(
+      st,
+      {
+        client_msg_id: target.client_msg_id,
+        parts: target.parts,
+        command: target.command,
+      },
+      ctx.signal,
+    );
     return { outcome: "started", ...started };
   }
 
@@ -1782,13 +1903,19 @@ export class AcpAgentAdapter implements AapHandler {
     ctx: CallOptions,
   ): Promise<{ selections: Selection[] }> {
     const st = await this.ensureHydrated(params.session_id, ctx.signal);
+    await this.ensureResumed(st, ctx.signal);
     for (const [selId, rawVal] of Object.entries(params.values)) {
       const currentSelections = this.engine.getSession(params.session_id).selections;
       const targetSel = currentSelections.find((s) => s.id === selId);
       if (!targetSel) {
         throw new AapError("invalid_argument", `Unknown selection ID: ${selId}`);
       }
-      const updatedSetup = await this.driver.setSelection(params.session_id, targetSel, rawVal, ctx.signal);
+      let updatedSetup: AcpSessionSetupResult | null;
+      try {
+        updatedSetup = await this.driver.setSelection(params.session_id, targetSel, rawVal, ctx.signal);
+      } catch (err) {
+        throw acpErrorToAapError(err);
+      }
       if (updatedSetup && (updatedSetup.configOptions || updatedSetup.modes || updatedSetup.availableCommands)) {
         this.applySetupToSession(st, updatedSetup);
       } else if (targetSel.ext?.["acp/source"] === "legacy_modes" && st.legacyModes) {

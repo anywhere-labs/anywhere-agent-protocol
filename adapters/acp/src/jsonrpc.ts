@@ -14,14 +14,44 @@ import type {
   JsonRpcResponse,
 } from "./acp-types.js";
 
+const GENERIC_JSONRPC_ERROR_RE = /^(internal error|invalid request|invalid params|server error)\.?$/i;
+
+function extractJsonRpcErrorDetail(data: unknown): string | undefined {
+  if (typeof data === "string") {
+    const trimmed = data.trim();
+    return trimmed.length > 0 ? trimmed : undefined;
+  }
+  if (typeof data === "object" && data !== null && !Array.isArray(data)) {
+    const rec = data as Record<string, unknown>;
+    for (const key of ["details", "message", "error"] as const) {
+      const val = rec[key];
+      if (typeof val === "string" && val.trim().length > 0) {
+        return val.trim();
+      }
+    }
+  }
+  return undefined;
+}
+
+export function formatJsonRpcErrorMessage(err: JsonRpcErrorObject): string {
+  const raw = typeof err.message === "string" ? err.message.trim() : "";
+  const detail = extractJsonRpcErrorDetail(err.data);
+  if (detail && (!raw || GENERIC_JSONRPC_ERROR_RE.test(raw))) {
+    return detail;
+  }
+  return raw || detail || `JSON-RPC error ${err.code}`;
+}
+
 export class JsonRpcRemoteError extends Error {
   readonly code: number;
+  readonly rawMessage: string;
   readonly data?: unknown;
 
   constructor(err: JsonRpcErrorObject) {
-    super(err.message);
+    super(formatJsonRpcErrorMessage(err));
     this.name = "JsonRpcRemoteError";
     this.code = err.code;
+    this.rawMessage = err.message;
     this.data = err.data;
   }
 }
@@ -224,8 +254,18 @@ export class AcpJsonRpcConnection {
     } catch (err) {
       if (!this.closed) {
         const code = err instanceof JsonRpcRemoteError ? err.code : -32603;
-        const message = err instanceof Error ? err.message : String(err);
-        this.writeJson({ jsonrpc: "2.0", id: req.id, error: { code, message } });
+        const message =
+          err instanceof JsonRpcRemoteError
+            ? err.rawMessage
+            : err instanceof Error
+              ? err.message
+              : String(err);
+        const data = err instanceof JsonRpcRemoteError ? err.data : undefined;
+        this.writeJson({
+          jsonrpc: "2.0",
+          id: req.id,
+          error: { code, message, ...(data !== undefined ? { data } : {}) },
+        });
       }
     } finally {
       this.activeInbound.delete(req.id);

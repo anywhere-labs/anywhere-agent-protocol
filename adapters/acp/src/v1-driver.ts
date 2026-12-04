@@ -8,8 +8,17 @@ import type {
   AcpV1InitializeResult,
 } from "./acp-types.js";
 import type { AcpDriverCapabilities, AcpPromptSubmission, AcpVersionDriver } from "./driver.js";
-import type { AcpJsonRpcConnection } from "./jsonrpc.js";
+import { JsonRpcRemoteError, type AcpJsonRpcConnection } from "./jsonrpc.js";
 import { mapAcpAuthMethods } from "./mapper.js";
+
+function isSessionAlreadyOpenError(err: unknown): boolean {
+  if (!(err instanceof JsonRpcRemoteError)) return false;
+  if (err.code === -32601) return true;
+  if (typeof err.data === "object" && err.data !== null && !Array.isArray(err.data)) {
+    return (err.data as Record<string, unknown>).reason === "session_already_open";
+  }
+  return false;
+}
 
 /**
  * ACP v1 Driver (`protocolVersion: 1`, side-by-side fallback).
@@ -43,6 +52,9 @@ export class AcpV1Driver implements AcpVersionDriver {
     const metaSteering = Boolean(
       (initResult._meta as Record<string, Record<string, unknown>> | undefined)?.steering?.supported,
     );
+    const metaSessionRead = Boolean(
+      (initResult._meta as Record<string, Record<string, unknown>> | undefined)?.sessionRead?.supported,
+    );
 
     this.agentInfo = initResult.agentInfo ?? { name: "acp-v1-agent", version: "1.0" };
     this.authMethods = mapAcpAuthMethods(initResult.authMethods);
@@ -54,6 +66,9 @@ export class AcpV1Driver implements AcpVersionDriver {
       supportsSteer: metaSteering,
       supportsImage: Boolean(caps?.promptCapabilities?.image),
       supportsAudio: Boolean(caps?.promptCapabilities?.audio),
+      supportsSessionRead: metaSessionRead,
+      supportsSessionOptions: caps?.sessionCapabilities?.options != null,
+      supportsResume: caps?.sessionCapabilities?.resume != null,
     };
   }
 
@@ -114,12 +129,73 @@ export class AcpV1Driver implements AcpVersionDriver {
   }
 
   async hydrateSession(sessionId: string, cwd: string, signal?: AbortSignal): Promise<AcpSessionSetupResult> {
-    const res = await this.rpc.request<AcpSessionSetupResult>(
-      "session/load",
-      { sessionId, cwd, mcpServers: [] },
-      signal,
-    );
-    return res ?? {};
+    try {
+      const res = await this.rpc.request<AcpSessionSetupResult>(
+        "session/load",
+        { sessionId, cwd, mcpServers: [] },
+        signal,
+      );
+      return res ?? {};
+    } catch (err) {
+      if (this.capabilities.supportsResume && err instanceof JsonRpcRemoteError && err.code === -32002) {
+        const res = await this.rpc.request<AcpSessionSetupResult>(
+          "session/resume",
+          { sessionId, cwd, mcpServers: [] },
+          signal,
+        );
+        return res ?? {};
+      }
+      throw err;
+    }
+  }
+
+  async readSession(
+    sessionId: string,
+    cwd: string,
+    signal?: AbortSignal,
+  ): Promise<{ setup: AcpSessionSetupResult; resumed: boolean }> {
+    if (!this.capabilities.supportsSessionRead) {
+      return { setup: await this.hydrateSession(sessionId, cwd, signal), resumed: true };
+    }
+    try {
+      await this.rpc.request(
+        "_session/read",
+        { sessionId, cwd, replayFrom: { type: "start" } },
+        signal,
+      );
+    } catch (err) {
+      if (isSessionAlreadyOpenError(err)) {
+        return { setup: await this.hydrateSession(sessionId, cwd, signal), resumed: true };
+      }
+      throw err;
+    }
+
+    let setup: AcpSessionSetupResult = {};
+    if (this.capabilities.supportsSessionOptions && !signal?.aborted) {
+      try {
+        const opts = await this.rpc.request<AcpSessionSetupResult>(
+          "session/options",
+          { sessionId, cwd },
+          signal,
+        );
+        if (opts) setup = opts;
+      } catch {
+        // Best-effort options fetch after read-only history replay.
+      }
+    }
+    return { setup, resumed: false };
+  }
+
+  async attachSession(sessionId: string, cwd: string, signal?: AbortSignal): Promise<AcpSessionSetupResult> {
+    if (this.capabilities.supportsResume) {
+      const res = await this.rpc.request<AcpSessionSetupResult>(
+        "session/resume",
+        { sessionId, cwd, mcpServers: [] },
+        signal,
+      );
+      return res ?? {};
+    }
+    return this.hydrateSession(sessionId, cwd, signal);
   }
 
   async deleteSession(sessionId: string, signal?: AbortSignal): Promise<void> {

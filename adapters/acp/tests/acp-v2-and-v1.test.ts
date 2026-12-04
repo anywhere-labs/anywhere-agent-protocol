@@ -15,7 +15,7 @@ import {
   type ClientSessionView,
 } from "@anywhere-labs/aap";
 
-import { AcpAgentAdapter, AcpJsonRpcConnection } from "../src/index.js";
+import { AcpAgentAdapter, AcpJsonRpcConnection, JsonRpcRemoteError } from "../src/index.js";
 
 function createDuplexJsonRpcPair() {
   const clientToAgent = new PassThrough();
@@ -1242,6 +1242,369 @@ test("ACP v2 state_update numeric error.code normalizes to valid DomainError for
   const reconnectSnap = await adapter.getSnapshot({ session_id: session.id }, {});
   WatchEventSchema.parse({ type: "snapshot", snapshot: reconnectSnap });
   assert.equal(reconnectSnap.turns[0]?.error?.code, "-32603");
+
+  await adapter.close();
+});
+
+test("ACP v2 read-only _session/read + session/options hydration with lazy session/resume (no duplicate replay) & error.data.details", async () => {
+  const { adapterConn, mockAgentConn } = createDuplexJsonRpcPair();
+  const seenMethods: string[] = [];
+  const resumeCalls: Record<string, unknown>[] = [];
+  let configValue = "gpt-6.2-sol";
+
+  mockAgentConn.onRequest(async (method, rawParams) => {
+    const params = (rawParams ?? {}) as Record<string, unknown>;
+    seenMethods.push(method);
+    switch (method) {
+      case "initialize":
+        return {
+          protocolVersion: 2,
+          info: { name: "mock-codex-v2", title: "Codex", version: "2.13.0" },
+          capabilities: {
+            session: {
+              prompt: {},
+              options: {},
+              delete: {},
+              title: {},
+            },
+          },
+          _meta: {
+            sessionRead: { supported: true },
+          },
+        };
+
+      case "session/list":
+        return {
+          sessions: [
+            { sessionId: "ro_ok", cwd: os.tmpdir(), title: "Healthy Read-Only" },
+            { sessionId: "ro_provider_gone", cwd: os.tmpdir(), title: "Old Provider Session" },
+            { sessionId: "ro_already_open", cwd: os.tmpdir(), title: "Already Open Session" },
+          ],
+        };
+
+      case "_session/read": {
+        const sid = String(params.sessionId);
+        if (sid === "ro_already_open") {
+          throw new JsonRpcRemoteError({
+            code: -32600,
+            message: "Invalid request",
+            data: { reason: "session_already_open", sessionId: sid },
+          });
+        }
+        mockAgentConn.notify("session/update", {
+          sessionId: sid,
+          update: { sessionUpdate: "user_message_chunk", messageId: `${sid}_u1`, content: { type: "text", text: "Hello history" } },
+        });
+        mockAgentConn.notify("session/update", {
+          sessionId: sid,
+          update: { sessionUpdate: "agent_message_chunk", messageId: `${sid}_a1`, content: { type: "text", text: "Reply history" } },
+        });
+        mockAgentConn.notify("session/update", {
+          sessionId: sid,
+          update: { sessionUpdate: "replay_complete" },
+        });
+        return {};
+      }
+
+      case "session/options":
+        return {
+          configOptions: [
+            {
+              configId: "model",
+              name: "Model",
+              category: "model",
+              type: "select",
+              currentValue: configValue,
+              options: [
+                { value: "gpt-6.2-sol", name: "6.2 Sol" },
+                { value: "gpt-6-luna", name: "6 Luna" },
+              ],
+            },
+          ],
+          availableCommands: [{ name: "compact", description: "Compact conversation" }],
+        };
+
+      case "session/resume": {
+        resumeCalls.push(params);
+        const sid = String(params.sessionId);
+        if (sid === "ro_provider_gone") {
+          throw new JsonRpcRemoteError({
+            code: -32603,
+            message: "Internal error",
+            data: {
+              details: "This chat uses model provider “OpenAI”, which is no longer configured.",
+            },
+          });
+        }
+        if (params.replayFrom) {
+          mockAgentConn.notify("session/update", {
+            sessionId: sid,
+            update: { sessionUpdate: "user_message_chunk", messageId: `${sid}_u1`, content: { type: "text", text: "Open history" } },
+          });
+          mockAgentConn.notify("session/update", {
+            sessionId: sid,
+            update: { sessionUpdate: "replay_complete" },
+          });
+        }
+        return {
+          configOptions: [
+            {
+              configId: "model",
+              name: "Model",
+              category: "model",
+              type: "select",
+              currentValue: configValue,
+              options: [
+                { value: "gpt-6.2-sol", name: "6.2 Sol" },
+                { value: "gpt-6-luna", name: "6 Luna" },
+              ],
+            },
+          ],
+        };
+      }
+
+      case "session/set_config_option":
+        configValue = String(params.value);
+        return {
+          configOptions: [
+            {
+              configId: "model",
+              name: "Model",
+              category: "model",
+              type: "select",
+              currentValue: configValue,
+              options: [
+                { value: "gpt-6.2-sol", name: "6.2 Sol" },
+                { value: "gpt-6-luna", name: "6 Luna" },
+              ],
+            },
+          ],
+        };
+
+      case "session/prompt": {
+        const sid = String(params.sessionId);
+        queueMicrotask(() => {
+          mockAgentConn.notify("session/update", {
+            sessionId: sid,
+            update: { sessionUpdate: "agent_message_chunk", messageId: "live_a2", content: { type: "text", text: "Fresh reply" } },
+          });
+          mockAgentConn.notify("session/update", {
+            sessionId: sid,
+            update: { sessionUpdate: "state_update", state: "idle", stopReason: "end_turn" },
+          });
+        });
+        return { messageId: "live_u2" };
+      }
+
+      default:
+        return {};
+    }
+  });
+
+  const adapter = await AcpAgentAdapter.connect(adapterConn, { agentId: "codex-ro" });
+  await adapter.getSessions({}, {});
+
+  // 1. Opening `ro_provider_gone` hydrates via `_session/read` without calling `session/resume`!
+  const roProviderSnap = await adapter.getSnapshot({ session_id: "ro_provider_gone" }, {});
+  assert.equal(roProviderSnap.load.state, "ready");
+  assert.equal(roProviderSnap.turns.length, 1);
+  assert.equal(roProviderSnap.session.selections[0]?.id, "model");
+  assert.equal(roProviderSnap.session.commands[0]?.name, "compact");
+  assert.equal(resumeCalls.length, 0);
+
+  // Trying to send on `ro_provider_gone` lazily calls `session/resume` without `replayFrom`, surfaces `data.details`,
+  // leaves no ghost turn, and keeps `load.state === "ready"` so the conversation stays readable!
+  await assert.rejects(
+    () =>
+      adapter.send(
+        { session_id: "ro_provider_gone", client_msg_id: "c_fail_1", parts: [{ type: "text", text: "Continue" }] },
+        {},
+      ),
+    (err: unknown) =>
+      err instanceof AapError &&
+      err.message.includes("no longer configured") &&
+      !err.message.includes("Internal error"),
+  );
+  assert.equal(resumeCalls.length, 1);
+  assert.equal("replayFrom" in resumeCalls[0]!, false);
+  const afterFailedSend = await adapter.getSnapshot({ session_id: "ro_provider_gone" }, {});
+  assert.equal(afterFailedSend.load.state, "ready");
+  assert.equal(afterFailedSend.turns.length, 1);
+
+  // 2. Opening `ro_ok` hydrates read-only; `setSelections` & `send` lazily attach once (no `replayFrom`) with zero duplicate history!
+  const roOkSnap = await adapter.getSnapshot({ session_id: "ro_ok" }, {});
+  assert.equal(roOkSnap.turns.length, 1);
+  assert.equal(resumeCalls.length, 1);
+
+  const selRes = await adapter.setSelections({ session_id: "ro_ok", values: { model: "gpt-6-luna" } }, {});
+  assert.equal(selRes.selections[0]?.value, "gpt-6-luna");
+  assert.equal(resumeCalls.length, 2);
+  assert.equal(resumeCalls[1]?.sessionId, "ro_ok");
+  assert.equal("replayFrom" in resumeCalls[1]!, false);
+
+  await adapter.send(
+    { session_id: "ro_ok", client_msg_id: "c_ok_2", parts: [{ type: "text", text: "Follow up" }] },
+    {},
+  );
+  await new Promise((r) => setTimeout(r, 20));
+  // Already resumed by setSelections, so send did NOT call session/resume again
+  assert.equal(resumeCalls.length, 2);
+  const afterOkSend = await adapter.getSnapshot({ session_id: "ro_ok" }, {});
+  assert.equal(afterOkSend.turns.length, 2);
+
+  // 3. `session_already_open` on `_session/read` seamlessly falls back to `session/resume({ replayFrom: { type: "start" } })`
+  const alreadyOpenSnap = await adapter.getSnapshot({ session_id: "ro_already_open" }, {});
+  assert.equal(alreadyOpenSnap.load.state, "ready");
+  assert.equal(alreadyOpenSnap.turns.length, 1);
+  assert.equal(seenMethods.includes("_session/read"), true);
+  assert.deepEqual(resumeCalls[2]?.replayFrom, { type: "start" });
+
+  await adapter.close();
+});
+
+test("ACP hydration isolates per-watcher AbortSignal, resets partial replay on full abort, and surfaces error.data.details on load failure", async () => {
+  const { adapterConn, mockAgentConn } = createDuplexJsonRpcPair();
+  let readAttempts = 0;
+  let releaseSecondRead: (() => void) | null = null;
+
+  mockAgentConn.onRequest(async (method, rawParams, ctx) => {
+    const params = (rawParams ?? {}) as Record<string, unknown>;
+    switch (method) {
+      case "initialize":
+        return {
+          protocolVersion: 2,
+          info: { name: "mock-cancel-v2", version: "2.0.0" },
+          capabilities: { session: { prompt: {} } },
+          _meta: { sessionRead: { supported: true } },
+        };
+      case "session/list":
+        return {
+          sessions: [
+            { sessionId: "cancel_sess", cwd: os.tmpdir(), title: "Cancel Test" },
+            { sessionId: "fail_sess", cwd: os.tmpdir(), title: "Fail Test" },
+          ],
+        };
+      case "_session/read": {
+        const sid = String(params.sessionId);
+        if (sid === "fail_sess") {
+          throw new JsonRpcRemoteError({
+            code: -32603,
+            message: "Internal error",
+            data: { details: "Rollout file is corrupted on disk" },
+          });
+        }
+        readAttempts += 1;
+        // Emit partial first turn before waiting
+        mockAgentConn.notify("session/update", {
+          sessionId: sid,
+          update: { sessionUpdate: "user_message_chunk", messageId: "u_part", content: { type: "text", text: "First" } },
+        });
+        if (readAttempts === 1) {
+          // Wait until cancelled by sole waiter aborting
+          await new Promise<void>((_, reject) => {
+            ctx.signal.addEventListener("abort", () => reject(new JsonRpcRemoteError({ code: -32800, message: "Cancelled" })), { once: true });
+          });
+          return {};
+        }
+        await new Promise<void>((resolve) => {
+          releaseSecondRead = resolve;
+        });
+        mockAgentConn.notify("session/update", {
+          sessionId: sid,
+          update: { sessionUpdate: "agent_message_chunk", messageId: "a_part", content: { type: "text", text: "Answer" } },
+        });
+        mockAgentConn.notify("session/update", {
+          sessionId: sid,
+          update: { sessionUpdate: "replay_complete" },
+        });
+        return {};
+      }
+      default:
+        return {};
+    }
+  });
+
+  const adapter = await AcpAgentAdapter.connect(adapterConn, { agentId: "cancel-v2" });
+  await adapter.getSessions({}, {});
+
+  // 1. Load failure surfaces `data.details` rather than generic "Internal error"
+  const failSnap = await adapter.getSnapshot({ session_id: "fail_sess" }, {});
+  assert.equal(failSnap.load.state, "failed");
+  assert.equal(failSnap.load.error?.message, "Rollout file is corrupted on disk");
+
+  // 2. Sole waiter aborts mid-replay -> cancels hydration, resets partial turn, does NOT poison load.state="failed"
+  const soleAc = new AbortController();
+  const solePromise = adapter.getSnapshot({ session_id: "cancel_sess" }, { signal: soleAc.signal });
+  await new Promise((r) => setTimeout(r, 20));
+  soleAc.abort();
+  await assert.rejects(() => solePromise, (err: unknown) => err instanceof AapError && err.code === "cancelled");
+  await new Promise((r) => setTimeout(r, 20));
+
+  // 3. Two concurrent waiters join retry; Waiter 1 aborts while Waiter 2 stays alive -> hydration completes cleanly with 1 turn (no duplicates!)
+  const w1Ac = new AbortController();
+  const w2Ac = new AbortController();
+  const w1 = adapter.getSnapshot({ session_id: "cancel_sess" }, { signal: w1Ac.signal });
+  const w2 = adapter.getSnapshot({ session_id: "cancel_sess" }, { signal: w2Ac.signal });
+  await new Promise((r) => setTimeout(r, 20));
+  w1Ac.abort();
+  await assert.rejects(() => w1, (err: unknown) => err instanceof AapError && err.code === "cancelled");
+  assert.ok(releaseSecondRead, "Expected second read attempt to still be running for waiter 2");
+  (releaseSecondRead as () => void)();
+  const w2Snap = await w2;
+  assert.equal(w2Snap.load.state, "ready");
+  assert.equal(w2Snap.turns.length, 1);
+  assert.equal(readAttempts, 2);
+
+  await adapter.close();
+});
+
+test("ACP v1 falls back to session/resume when session/load returns -32002 and resume capability is advertised", async () => {
+  const { adapterConn, mockAgentConn } = createDuplexJsonRpcPair();
+  const seenMethods: string[] = [];
+
+  mockAgentConn.onRequest(async (method, rawParams) => {
+    const params = (rawParams ?? {}) as Record<string, unknown>;
+    seenMethods.push(method);
+    switch (method) {
+      case "initialize":
+        return {
+          protocolVersion: 1,
+          agentInfo: { name: "mock-agy-v1", version: "1.5.16" },
+          agentCapabilities: {
+            loadSession: true,
+            sessionCapabilities: { list: {}, load: {}, resume: {} },
+          },
+        };
+      case "session/list":
+        return {
+          sessions: [{ sessionId: "ide_only_sess", cwd: os.tmpdir(), title: "IDE Session" }],
+        };
+      case "session/load":
+        throw new JsonRpcRemoteError({
+          code: -32002,
+          message: `Session not found: ${String(params.sessionId)}`,
+        });
+      case "session/resume":
+        return {
+          modes: {
+            currentModeId: "agent",
+            availableModes: [{ id: "agent", name: "Agent" }],
+          },
+        };
+      default:
+        return {};
+    }
+  });
+
+  const adapter = await AcpAgentAdapter.connect(adapterConn, { agentId: "agy-mock" });
+  await adapter.getSessions({}, {});
+  const snap = await adapter.getSnapshot({ session_id: "ide_only_sess" }, {});
+  assert.equal(snap.load.state, "ready");
+  assert.deepEqual(
+    seenMethods.filter((m) => m === "session/load" || m === "session/resume"),
+    ["session/load", "session/resume"],
+  );
+  assert.equal(snap.session.selections[0]?.value, "agent");
 
   await adapter.close();
 });

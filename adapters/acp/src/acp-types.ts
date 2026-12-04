@@ -150,6 +150,7 @@ export interface AcpV2InitializeResult {
       setTitle?: Record<string, unknown> | boolean;
       fork?: Record<string, unknown> | boolean;
       steering?: Record<string, unknown> | boolean;
+      options?: Record<string, unknown> | boolean;
       [k: string]: unknown;
     } | null;
     [k: string]: unknown;
@@ -172,6 +173,7 @@ export interface AcpV1InitializeResult {
       close?: Record<string, unknown> | null;
       delete?: Record<string, unknown> | null;
       fork?: Record<string, unknown> | null;
+      options?: Record<string, unknown> | null;
       [k: string]: unknown;
     } | null;
     [k: string]: unknown;

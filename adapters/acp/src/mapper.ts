@@ -3,6 +3,7 @@ import * as path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 import {
+  AapError,
   cap,
   type AuthMethod,
   type ChecklistEntry,
@@ -588,10 +589,73 @@ export function buildDynamicSessionCapabilities(flags: {
   };
 }
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+export function acpErrorToAapError(err: unknown): AapError {
+  if (err instanceof AapError) return err;
+  if (err instanceof JsonRpcRemoteError) {
+    const details = isRecord(err.data) ? err.data : undefined;
+    if (err.code === -32000) {
+      return new AapError("unauthenticated", err.message, {
+        retryable: false,
+        ...(details ? { details } : {}),
+        cause: err,
+      });
+    }
+    if (err.code === -32002) {
+      return new AapError("not_found", err.message, {
+        retryable: false,
+        ...(details ? { details } : {}),
+        cause: err,
+      });
+    }
+    if (err.code === -32800) {
+      return new AapError("cancelled", err.message, {
+        retryable: false,
+        ...(details ? { details } : {}),
+        cause: err,
+      });
+    }
+    if (details?.reason === "thread_active_writer") {
+      return new AapError("busy", err.message, {
+        retryable: true,
+        details,
+        cause: err,
+      });
+    }
+    return new AapError("internal", err.message, {
+      retryable: true,
+      ...(details ? { details } : {}),
+      cause: err,
+    });
+  }
+  return AapError.fromUnknown(err);
+}
+
 export function classifyAcpDomainError(err: unknown): DomainError {
+  if (err instanceof AapError) {
+    if (err.code === "cancelled") {
+      return { code: "cancelled", message: err.message, retryable: true };
+    }
+    if (err.code === "unauthenticated") {
+      return { code: "auth_required", message: err.message, retryable: false };
+    }
+    if (err.code === "not_found") {
+      return { code: "not_found", message: err.message, retryable: false };
+    }
+    return { code: err.code, message: err.message, retryable: err.retryable };
+  }
   if (err instanceof JsonRpcRemoteError) {
     if (err.code === -32000) {
       return { code: "auth_required", message: err.message, retryable: false };
+    }
+    if (err.code === -32002) {
+      return { code: "not_found", message: err.message, retryable: false };
+    }
+    if (err.code === -32800) {
+      return { code: "cancelled", message: err.message, retryable: true };
     }
     const lower = err.message.toLowerCase();
     if (lower.includes("rate limit") || lower.includes("429")) {

@@ -15,6 +15,9 @@ export interface AcpDriverCapabilities {
   supportsSteer: boolean;
   supportsImage: boolean;
   supportsAudio: boolean;
+  supportsSessionRead: boolean;
+  supportsSessionOptions: boolean;
+  supportsResume: boolean;
 }
 
 export type AcpPromptSubmission =
@@ -48,6 +51,12 @@ export interface AcpVersionDriver {
   ): Promise<{ sessions: AcpSessionListEntry[]; nextCursor?: string }>;
   newSession(cwd: string, signal?: AbortSignal): Promise<{ sessionId: string; setup: AcpSessionSetupResult }>;
   hydrateSession(sessionId: string, cwd: string, signal?: AbortSignal): Promise<AcpSessionSetupResult>;
+  readSession(
+    sessionId: string,
+    cwd: string,
+    signal?: AbortSignal,
+  ): Promise<{ setup: AcpSessionSetupResult; resumed: boolean }>;
+  attachSession(sessionId: string, cwd: string, signal?: AbortSignal): Promise<AcpSessionSetupResult>;
   deleteSession(sessionId: string, signal?: AbortSignal): Promise<void>;
   renameSession(sessionId: string, title: string, signal?: AbortSignal): Promise<void>;
   forkSession(sessionId: string, cwd: string, signal?: AbortSignal): Promise<{ sessionId: string; setup: AcpSessionSetupResult }>;

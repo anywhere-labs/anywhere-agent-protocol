@@ -8,11 +8,20 @@ import type {
   AcpV2InitializeResult,
 } from "./acp-types.js";
 import type { AcpDriverCapabilities, AcpPromptSubmission, AcpVersionDriver } from "./driver.js";
-import type { AcpJsonRpcConnection } from "./jsonrpc.js";
+import { JsonRpcRemoteError, type AcpJsonRpcConnection } from "./jsonrpc.js";
 import { mapAcpAuthMethods } from "./mapper.js";
 
 function isPresentCapability(val: unknown): boolean {
   return val !== undefined && val !== null && val !== false;
+}
+
+function isSessionAlreadyOpenError(err: unknown): boolean {
+  if (!(err instanceof JsonRpcRemoteError)) return false;
+  if (err.code === -32601) return true;
+  if (typeof err.data === "object" && err.data !== null && !Array.isArray(err.data)) {
+    return (err.data as Record<string, unknown>).reason === "session_already_open";
+  }
+  return false;
 }
 
 /**
@@ -45,6 +54,9 @@ export class AcpV2Driver implements AcpVersionDriver {
     const metaSteering = Boolean(
       (initResult._meta as Record<string, Record<string, unknown>> | undefined)?.steering?.supported,
     );
+    const metaSessionRead = Boolean(
+      (initResult._meta as Record<string, Record<string, unknown>> | undefined)?.sessionRead?.supported,
+    );
 
     this.agentInfo = initResult.info ?? initResult.agentInfo ?? { name: "acp-v2-agent", version: "2.0" };
     this.authMethods = mapAcpAuthMethods(initResult.authMethods);
@@ -56,6 +68,9 @@ export class AcpV2Driver implements AcpVersionDriver {
       supportsSteer: isPresentCapability(sessionCaps.steering) || metaSteering,
       supportsImage: isPresentCapability(promptCaps.image),
       supportsAudio: isPresentCapability(promptCaps.audio),
+      supportsSessionRead: metaSessionRead,
+      supportsSessionOptions: isPresentCapability(sessionCaps.options),
+      supportsResume: true,
     };
   }
 
@@ -125,6 +140,60 @@ export class AcpV2Driver implements AcpVersionDriver {
         cwd,
         mcpServers: [],
         replayFrom: { type: "start" },
+      },
+      signal,
+    );
+    return res ?? {};
+  }
+
+  async readSession(
+    sessionId: string,
+    cwd: string,
+    signal?: AbortSignal,
+  ): Promise<{ setup: AcpSessionSetupResult; resumed: boolean }> {
+    if (!this.capabilities.supportsSessionRead) {
+      return { setup: await this.hydrateSession(sessionId, cwd, signal), resumed: true };
+    }
+    try {
+      await this.rpc.request(
+        "_session/read",
+        {
+          sessionId,
+          cwd,
+          replayFrom: { type: "start" },
+        },
+        signal,
+      );
+    } catch (err) {
+      if (isSessionAlreadyOpenError(err)) {
+        return { setup: await this.hydrateSession(sessionId, cwd, signal), resumed: true };
+      }
+      throw err;
+    }
+
+    let setup: AcpSessionSetupResult = {};
+    if (this.capabilities.supportsSessionOptions && !signal?.aborted) {
+      try {
+        const opts = await this.rpc.request<AcpSessionSetupResult>(
+          "session/options",
+          { sessionId, cwd },
+          signal,
+        );
+        if (opts) setup = opts;
+      } catch {
+        // Session options are best-effort on read-only history inspection; history replay already succeeded.
+      }
+    }
+    return { setup, resumed: false };
+  }
+
+  async attachSession(sessionId: string, cwd: string, signal?: AbortSignal): Promise<AcpSessionSetupResult> {
+    const res = await this.rpc.request<AcpSessionSetupResult>(
+      "session/resume",
+      {
+        sessionId,
+        cwd,
+        mcpServers: [],
       },
       signal,
     );
