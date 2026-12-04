@@ -1,0 +1,2596 @@
+import { randomUUID } from "node:crypto";
+import { existsSync, realpathSync } from "node:fs";
+import os from "node:os";
+import * as path from "node:path";
+
+import {
+  AAP_PROTOCOL_VERSION,
+  AapError,
+  AapSessionEngine,
+  cap,
+  type AapHandler,
+  type AgentDescriptor,
+  type AgentsWatchEvent,
+  type AuthenticateResult,
+  type CallOptions,
+  type Command,
+  type CommandInvocation,
+  type ContentPart,
+  type CreateSessionRequest,
+  type CreateSessionResponse,
+  type ID,
+  type InspectContextRequest,
+  type InspectContextResponse,
+  type QueuedMessage,
+  type RunSessionActionResponse,
+  type Selection,
+  type SelectionValue,
+  type SendResult,
+  type Session,
+  type SessionsWatchEvent,
+  type SlotSnapshot,
+  type SlotWatchEvent,
+  type Snapshot,
+  type TimelineSlice,
+  type Turn,
+  type UsageSummary,
+  type WatchEvent,
+} from "@anywhere-labs/aap";
+
+import { createProcessAgyCliRunner, groupAgyModelFamilies, type AgyCliRunner } from "./cli-runner.js";
+import { JsonRpcRemoteError, type AgyReverseRequestContext } from "./jsonrpc.js";
+import {
+  DEFAULT_AGY_COMMANDS,
+  aapPartsToAgyPrompt,
+  agyBlockToAapPart,
+  agyErrorToAapError,
+  buildAgyCapabilities,
+  buildAgySessionActions,
+  buildPreSessionSelections,
+  classifyAgyDomainError,
+  extractBelongsToAppDataDir,
+  mapAgyAuthMethods,
+  mapAgyCommands,
+  mapAgyPlanEntries,
+  mapElicitationToInteraction,
+  mapLiveSelections,
+  mapPermissionRequestToInteraction,
+  mergeAgyToolCallIntoItem,
+} from "./mapper.js";
+import {
+  DEFAULT_PRIMARY_APP_DATA_DIR,
+  DEFAULT_SECONDARY_APP_DATA_DIR,
+  deleteIdleConversationFiles,
+  hasPrecompactBackupSync,
+  inferSessionAppDataDir,
+  readAnnotationSync,
+  readBrainSlots,
+  readStoreIndex,
+  readTranscriptFile,
+  watchDirectoriesDebounced,
+  writeAnnotationPatch,
+  type DiscoveredSubagentRef,
+} from "./store.js";
+import type {
+  AgyAvailableCommand,
+  AgyContentBlock,
+  AgyCustomAgentEntry,
+  AgyElicitationParams,
+  AgyInitializeResult,
+  AgyModelFamily,
+  AgyPlanEntry,
+  AgyPromptResult,
+  AgyPromptUsage,
+  AgyRequestPermissionParams,
+  AgySessionConfigOption,
+  AgySessionListEntry,
+  AgySessionModeState,
+  AgySessionSetupResult,
+  AgySessionUpdatePayload,
+  AgyToolCall,
+} from "./types.js";
+import { AgyWorkerPool, DEFAULT_AGY_CLIENT_INFO, type AgyWorkerInstance, type AgyWorkerSpawner } from "./worker-pool.js";
+
+// @@SECTION imports-extra (filled by later edits)
+
+export interface AgyAdapterOptions {
+  agentId?: string;
+  agentTitle?: string;
+  agyCommand?: string;
+  acpArgs?: readonly string[];
+  defaultCwd?: string;
+  geminiDir?: string;
+  primaryAppDataDir?: string;
+  secondaryAppDataDirs?: readonly string[];
+  env?: NodeJS.ProcessEnv;
+  clientInfo?: { name: string; version: string };
+  cliRunner?: AgyCliRunner;
+  spawner?: AgyWorkerSpawner;
+  initTimeoutMs?: number;
+  catalogCacheTtlMs?: number;
+  onStderr?: (line: string) => void;
+}
+
+function tryCanonicalizeCwd(cwd: string): string {
+  try {
+    return realpathSync(cwd);
+  } catch {
+    return cwd;
+  }
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+interface ManagedTurnAccumulator {
+  turnId: ID;
+  slotId?: ID;
+  activeUserItemId?: ID;
+  /** Live sends echoed this user message back as `user_message_chunk`; swallow the echo, bind stable_id. */
+  pendingLiveUserEchoItemIds: ID[];
+  echoedUserMessageIds: Set<string>;
+  activeMessageItemId?: ID;
+  activeMessageByNativeId: Map<string, ID>;
+  activeThoughtItemId?: ID;
+  activeThoughtByNativeId: Map<string, ID>;
+  activeToolByToolCallId: Map<string, ID>;
+}
+
+interface PendingReverseInteraction {
+  sessionId: ID;
+  kind: "permission" | "elicitation";
+  resolveRpc: (result: unknown) => void;
+}
+
+interface ManagedSessionState {
+  sessionId: ID;
+  appDataDir: string;
+  agentPersona?: string;
+  cwd: string;
+  title: string;
+  createdAt: string;
+  hydrated: boolean;
+  resumed: boolean;
+  everHydratedOnce: boolean;
+  /** History came from `transcript.jsonl` because `session/load` was unavailable (busy / foreign app). */
+  transcriptFallback: boolean;
+  hydrating: Promise<void> | null;
+  /** Set while `session/load` replays history so chunks build completed turns with preserved timestamps. */
+  replaying: boolean;
+  hydratingUpdatedAt: string | null;
+  running: boolean;
+  /** Turn ids of in-flight `session/prompt` calls (a replaced turn stays tracked until its promise settles). */
+  activePrompts: Set<ID>;
+  configOptions: AgySessionConfigOption[];
+  legacyModes: AgySessionModeState | null;
+  commands: Command[];
+  activeTurn: ManagedTurnAccumulator | null;
+  subagentTurns: Map<ID, ManagedTurnAccumulator>;
+  slotWatchers: number;
+  slotWatchStop: (() => void) | null;
+}
+
+interface CreateSessionMeta {
+  appDataDir: string;
+  cwd?: string;
+  title?: string;
+  createdAt?: string;
+  updatedAt?: string;
+  hydrated?: boolean;
+  agentPersona?: string;
+}
+
+interface DispatchSendInput {
+  session_id: ID;
+  client_msg_id: string;
+  parts: ContentPart[];
+  command?: CommandInvocation;
+}
+
+function encodeSessionsCursor(offset: number): string {
+  return Buffer.from(`o:${offset}`, "utf8").toString("base64url");
+}
+
+function decodeSessionsCursor(cursor: string | undefined): number {
+  if (!cursor) return 0;
+  try {
+    const match = /^o:(\d+)$/u.exec(Buffer.from(cursor, "base64url").toString("utf8"));
+    if (!match) throw new Error("malformed");
+    return Number.parseInt(match[1]!, 10);
+  } catch {
+    throw new AapError("invalid_argument", `Invalid sessions cursor: ${cursor}`);
+  }
+}
+
+function awaitWithAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return promise;
+  if (signal.aborted) return Promise.reject(new AapError("cancelled", "Operation cancelled"));
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(new AapError("cancelled", "Operation cancelled"));
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (value) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(value);
+      },
+      (error) => {
+        signal.removeEventListener("abort", onAbort);
+        reject(error);
+      },
+    );
+  });
+}
+
+function isUnsupportedMethod(err: unknown): boolean {
+  return err instanceof JsonRpcRemoteError && err.code === -32601;
+}
+
+function nativeMessageId(update: unknown): string | undefined {
+  if (!isRecord(update)) return undefined;
+  const value = update.messageId;
+  return typeof value === "string" && value.length > 0 ? value : undefined;
+}
+
+function pickUniqueTurnItemId(
+  turn: { items: ReadonlyArray<{ id: string }> },
+  preferredId: string | undefined,
+  fallbackPrefix: string,
+  seq: number,
+): string {
+  if (preferredId && !turn.items.some((item) => item.id === preferredId)) return preferredId;
+  const base = preferredId ? `${fallbackPrefix}_${preferredId}` : `${fallbackPrefix}_${seq}`;
+  if (!turn.items.some((item) => item.id === base)) return base;
+  return `${base}_${seq}`;
+}
+
+/**
+ * Native AAP v0.1 adapter for Antigravity (`agy acp`): dual app-data-dir workers, annotation-backed
+ * rename, CLI-backed conversation management and a transcript.jsonl hydration fallback.
+ */
+export class AgyAgentAdapter implements AapHandler {
+  readonly engine = new AapSessionEngine();
+  readonly geminiDir: string;
+  readonly primaryAppDataDir: string;
+  protected readonly secondaryAppDataDirs: readonly string[];
+  protected readonly agentId: string;
+  protected readonly agentTitle: string;
+  protected readonly defaultCwd: string;
+  protected readonly cli: AgyCliRunner;
+  protected readonly pool: AgyWorkerPool;
+  protected readonly catalogCacheTtlMs: number;
+  protected init: AgyInitializeResult = { protocolVersion: 1 };
+  protected authenticated = true;
+  protected accountLabel?: string;
+  protected fatalError?: string;
+
+  protected readonly managedSessions = new Map<ID, ManagedSessionState>();
+  protected readonly subagentParentMap = new Map<ID, ID>();
+  protected readonly pendingInteractions = new Map<ID, PendingReverseInteraction>();
+  protected readonly archivedIds = new Set<ID>();
+  protected readonly deletedIds = new Set<ID>();
+  protected readonly childIds = new Set<ID>();
+  protected readonly listedIds = new Set<ID>();
+  protected readonly createRequestCache = new Map<string, CreateSessionResponse>();
+  protected catalogModels: { at: number; families: AgyModelFamily[] } | null = null;
+  protected catalogAgents: { at: number; agents: AgyCustomAgentEntry[] } | null = null;
+  protected refreshing: Promise<void> | null = null;
+
+  protected constructor(protected readonly options: AgyAdapterOptions) {
+    this.agentId = options.agentId ?? "antigravity";
+    this.agentTitle = options.agentTitle ?? "Antigravity";
+    this.defaultCwd = tryCanonicalizeCwd(options.defaultCwd ?? process.cwd());
+    this.geminiDir = options.geminiDir ?? path.join(os.homedir(), ".gemini");
+    this.primaryAppDataDir = options.primaryAppDataDir ?? DEFAULT_PRIMARY_APP_DATA_DIR;
+    this.secondaryAppDataDirs =
+      options.secondaryAppDataDirs ?? (options.primaryAppDataDir ? [] : [DEFAULT_SECONDARY_APP_DATA_DIR]);
+    this.catalogCacheTtlMs = options.catalogCacheTtlMs ?? 60_000;
+    const agyCommand = options.agyCommand ?? process.env.AGY_BIN ?? "agy";
+    this.cli = options.cliRunner ?? createProcessAgyCliRunner(agyCommand, { env: options.env });
+    this.pool = new AgyWorkerPool({
+      agyCommand,
+      acpArgs: options.acpArgs,
+      primaryAppDataDir: this.primaryAppDataDir,
+      geminiDirFlag: options.geminiDir,
+      defaultCwd: this.defaultCwd,
+      env: options.env,
+      clientInfo: options.clientInfo ?? DEFAULT_AGY_CLIENT_INFO,
+      onStderr: options.onStderr,
+      spawner: options.spawner,
+      initTimeoutMs: options.initTimeoutMs,
+      onNotification: (worker, method, params) => this.handleWorkerNotification(worker, method, params),
+      onRequest: (worker, method, params, ctx) => this.handleReverseRequest(worker, method, params, ctx),
+      onPrimaryExit: (reason) => this.handlePrimaryExit(reason),
+    });
+    this.syncAgentDescriptor();
+  }
+
+  static async connect(options: AgyAdapterOptions = {}): Promise<AgyAgentAdapter> {
+    const adapter = new AgyAgentAdapter(options);
+    await adapter.start();
+    return adapter;
+  }
+
+  protected async start(): Promise<void> {
+    const primary = await this.pool.ensureWorker();
+    this.init = primary.init;
+    const tier = primary.init.agentCapabilities?._meta?.antigravity?.tier;
+    if (tier && typeof tier === "object" && typeof tier.name === "string" && tier.name.trim()) {
+      this.accountLabel = tier.name.trim();
+    }
+    this.fatalError = undefined;
+    this.syncAgentDescriptor();
+  }
+
+  async close(): Promise<void> {
+    await this.pool.close();
+  }
+
+  protected handlePrimaryExit(reason: string): void {
+    this.fatalError = reason;
+    this.syncAgentDescriptor();
+  }
+
+  protected syncAgentDescriptor(): void {
+    const failed = this.fatalError !== undefined;
+    const desc: AgentDescriptor = {
+      id: this.agentId,
+      title: this.agentTitle,
+      ...(this.init.agentInfo?.version ? { version: this.init.agentInfo.version } : {}),
+      protocol_version: AAP_PROTOCOL_VERSION,
+      status: failed ? "error" : this.authenticated ? "ready" : "unauthenticated",
+      ...(failed ? { error_message: this.fatalError } : {}),
+      auth: {
+        status: this.authenticated ? "authenticated" : "unauthenticated",
+        ...(this.accountLabel ? { account_label: this.accountLabel } : {}),
+        methods: mapAgyAuthMethods(this.init.authMethods),
+      },
+      capabilities: {
+        create_session: cap(true, this.authenticated && !failed, failed ? "agent_error" : this.authenticated ? undefined : "unauthenticated"),
+        get_sessions: cap(true, true),
+        watch_sessions: cap(true, true),
+        inspect_context: cap(true, true),
+      },
+      ext: {
+        "agy/acp_protocol_version": this.init.protocolVersion,
+        "agy/primary_app_data_dir": this.primaryAppDataDir,
+        "agy/app_data_dirs": [this.primaryAppDataDir, ...this.secondaryAppDataDirs],
+      },
+    };
+    this.engine.upsertAgent(desc);
+  }
+
+  protected async loadCatalog(
+    signal?: AbortSignal,
+  ): Promise<{ families: AgyModelFamily[]; agents: AgyCustomAgentEntry[] }> {
+    const now = Date.now();
+    if (!this.catalogModels || now - this.catalogModels.at > this.catalogCacheTtlMs) {
+      try {
+        const models = await this.cli.listModels(signal);
+        this.catalogModels = { at: now, families: groupAgyModelFamilies(models) };
+      } catch (err) {
+        if (err instanceof AapError && err.code === "cancelled") throw err;
+        if (!this.catalogModels) this.catalogModels = { at: now, families: [] };
+      }
+    }
+    if (!this.catalogAgents || now - this.catalogAgents.at > this.catalogCacheTtlMs) {
+      try {
+        this.catalogAgents = { at: now, agents: await this.cli.listAgents(signal) };
+      } catch (err) {
+        if (err instanceof AapError && err.code === "cancelled") throw err;
+        if (!this.catalogAgents) this.catalogAgents = { at: now, agents: [] };
+      }
+    }
+    return { families: this.catalogModels?.families ?? [], agents: this.catalogAgents?.agents ?? [] };
+  }
+
+  protected cachedAgents(): AgyCustomAgentEntry[] {
+    return this.catalogAgents?.agents ?? [];
+  }
+
+  /** RPC helper: maps agy JSON-RPC errors to AAP errors and notices auth loss. */
+  protected async rpcRequest<T>(
+    worker: AgyWorkerInstance,
+    method: string,
+    params: unknown,
+    signal?: AbortSignal,
+  ): Promise<T> {
+    try {
+      return await worker.rpc.request<T>(method, params, signal);
+    } catch (err) {
+      const mapped = agyErrorToAapError(err);
+      if (mapped.code === "unauthenticated") {
+        this.authenticated = false;
+        this.syncAgentDescriptor();
+      }
+      throw mapped;
+    }
+  }
+  protected buildSessionCapabilities(st: { running: boolean }) {
+    const prompt = this.init.agentCapabilities?.promptCapabilities;
+    return buildAgyCapabilities({
+      running: st.running,
+      supportsImage: Boolean(prompt?.image),
+      supportsAudio: Boolean(prompt?.audio),
+      supportsFork: this.init.agentCapabilities?.sessionCapabilities?.fork != null,
+    });
+  }
+
+  protected buildSessionActions(st: ManagedSessionState) {
+    return buildAgySessionActions({
+      running: st.running,
+      isPrimaryCliDir: st.appDataDir === this.primaryAppDataDir,
+      hasPrecompactBackup: hasPrecompactBackupSync(this.geminiDir, st.appDataDir, st.sessionId),
+    });
+  }
+
+  protected agentRef() {
+    return {
+      id: this.agentId,
+      title: this.agentTitle,
+      ...(this.init.agentInfo?.version ? { version: this.init.agentInfo.version } : {}),
+    };
+  }
+
+  protected buildSessionObject(st: ManagedSessionState, updatedAt: string): Session {
+    return {
+      id: st.sessionId,
+      agent: this.agentRef(),
+      native_session_id: st.sessionId,
+      title: st.title,
+      cwd: st.cwd,
+      status: st.running ? "running" : "idle",
+      created_at: st.createdAt,
+      updated_at: updatedAt,
+      capabilities: this.buildSessionCapabilities(st),
+      selections: mapLiveSelections(st.configOptions, st.legacyModes, this.cachedAgents(), st.agentPersona),
+      commands: st.commands.length > 0 ? st.commands : [...DEFAULT_AGY_COMMANDS],
+      actions: this.buildSessionActions(st),
+      ext: {
+        "agy/app_data_dir": st.appDataDir,
+        ...(st.agentPersona ? { "agy/agent_persona": st.agentPersona } : {}),
+        ...(st.transcriptFallback ? { "agy/hydrated_from": "transcript" } : {}),
+      },
+    };
+  }
+
+  protected ensureManagedSession(sessionId: ID, meta: CreateSessionMeta): ManagedSessionState {
+    const existing = this.managedSessions.get(sessionId);
+    if (existing) {
+      let changed = false;
+      if (meta.title && meta.title.trim() && meta.title !== existing.title) {
+        existing.title = meta.title;
+        changed = true;
+      }
+      if (meta.updatedAt && this.engine.hasSession(sessionId)) {
+        const current = this.engine.getSession(sessionId).updated_at;
+        if (meta.updatedAt > current) changed = true;
+      }
+      if (changed) this.persistSessionHeader(existing, meta.updatedAt);
+      return existing;
+    }
+
+    const now = new Date().toISOString();
+    const st: ManagedSessionState = {
+      sessionId,
+      appDataDir: meta.appDataDir,
+      ...(meta.agentPersona ? { agentPersona: meta.agentPersona } : {}),
+      cwd: meta.cwd ? tryCanonicalizeCwd(meta.cwd) : this.defaultCwd,
+      title: meta.title?.trim() ? meta.title.trim() : "Untitled session",
+      createdAt: meta.createdAt ?? meta.updatedAt ?? now,
+      hydrated: Boolean(meta.hydrated),
+      resumed: Boolean(meta.hydrated),
+      everHydratedOnce: Boolean(meta.hydrated),
+      transcriptFallback: false,
+      hydrating: null,
+      replaying: false,
+      hydratingUpdatedAt: null,
+      running: false,
+      activePrompts: new Set(),
+      configOptions: [],
+      legacyModes: null,
+      commands: [...DEFAULT_AGY_COMMANDS],
+      activeTurn: null,
+      subagentTurns: new Map(),
+      slotWatchers: 0,
+      slotWatchStop: null,
+    };
+    this.managedSessions.set(sessionId, st);
+    this.engine.registerSession(this.buildSessionObject(st, meta.updatedAt ?? now), {
+      epoch: `ep_${sessionId}_1`,
+      load: st.hydrated ? { state: "ready" } : { state: "loading" },
+    });
+    return st;
+  }
+
+  /**
+   * Re-publishes mutable session header fields (status, capabilities, selections, commands, actions).
+   * Never call per streamed chunk: it clones the whole session.
+   */
+  protected persistSessionHeader(
+    st: ManagedSessionState,
+    updatedAt?: string,
+    status?: "idle" | "running" | "error",
+  ): void {
+    if (!this.engine.hasSession(st.sessionId)) return;
+    const now = new Date().toISOString();
+    this.engine.updateSession(st.sessionId, (cur) => {
+      const nextUpdatedAt = status
+        ? (updatedAt ?? now)
+        : updatedAt && updatedAt > cur.updated_at
+          ? updatedAt
+          : cur.updated_at;
+      return {
+        ...cur,
+        title: st.title,
+        status: status ?? cur.status,
+        updated_at: nextUpdatedAt,
+        capabilities: this.buildSessionCapabilities(st),
+        selections: mapLiveSelections(st.configOptions, st.legacyModes, this.cachedAgents(), st.agentPersona),
+        commands: st.commands.length > 0 ? st.commands : cur.commands,
+        actions: this.buildSessionActions(st),
+        ext: {
+          ...(cur.ext ?? {}),
+          "agy/app_data_dir": st.appDataDir,
+          ...(st.agentPersona ? { "agy/agent_persona": st.agentPersona } : {}),
+          ...(st.transcriptFallback ? { "agy/hydrated_from": "transcript" } : {}),
+        },
+      };
+    });
+  }
+
+  // ── Local store index & session listing ───────────────────────────────────────────────────────
+
+  protected appDataDirs(): string[] {
+    return [this.primaryAppDataDir, ...this.secondaryAppDataDirs];
+  }
+
+  protected readIndex() {
+    return readStoreIndex(this.geminiDir, this.appDataDirs());
+  }
+
+  async refreshSessionIndex(signal?: AbortSignal): Promise<void> {
+    if (this.refreshing) return this.refreshing;
+    const promise = this.doRefreshSessionIndex(signal).finally(() => {
+      if (this.refreshing === promise) this.refreshing = null;
+    });
+    this.refreshing = promise;
+    return promise;
+  }
+
+  protected async doRefreshSessionIndex(signal?: AbortSignal): Promise<void> {
+    const index = this.readIndex();
+    const seen = new Set<string>();
+
+    for (const id of index.parentByChild.keys()) this.childIds.add(id);
+    for (const [id, summary] of index.summaries) {
+      if (summary.parentConversationId || summary.nestingDepth > 0) {
+        this.childIds.add(id);
+        continue;
+      }
+      seen.add(id);
+      if (summary.archived) this.archivedIds.add(id);
+      else this.archivedIds.delete(id);
+      if (this.archivedIds.has(id) || this.deletedIds.has(id)) continue;
+      this.ensureManagedSession(id, {
+        appDataDir: summary.appDataDir,
+        ...(summary.cwd ? { cwd: summary.cwd } : {}),
+        ...(summary.title?.trim() ? { title: summary.title } : {}),
+        ...(summary.updatedAt ? { updatedAt: summary.updatedAt } : {}),
+      });
+      this.listedIds.add(id);
+    }
+
+    // Merge server-side `session/list` (covers conversations not yet flushed into SQLite).
+    try {
+      const worker = await this.pool.ensureWorker();
+      let cursor: string | undefined;
+      for (let page = 0; page < 10; page++) {
+        const res = await worker.rpc.request<{ sessions?: AgySessionListEntry[]; nextCursor?: string }>(
+          "session/list",
+          cursor ? { cursor } : {},
+          signal,
+        );
+        for (const entry of res?.sessions ?? []) {
+          const id = entry.sessionId;
+          if (!id) continue;
+          seen.add(id);
+          if (this.childIds.has(id) || this.archivedIds.has(id) || this.deletedIds.has(id)) continue;
+          const summary = index.summaries.get(id);
+          const title = summary?.title?.trim()
+            ? summary.title
+            : typeof entry.title === "string" && entry.title.trim()
+              ? entry.title.trim()
+              : undefined;
+          const updatedAt = entry.updatedAt ?? summary?.updatedAt;
+          this.ensureManagedSession(id, {
+            appDataDir: summary?.appDataDir ?? this.primaryAppDataDir,
+            ...(entry.cwd ?? summary?.cwd ? { cwd: entry.cwd ?? summary?.cwd } : {}),
+            ...(title ? { title } : {}),
+            ...(updatedAt ? { updatedAt } : {}),
+          });
+          this.listedIds.add(id);
+        }
+        if (!res?.nextCursor) break;
+        cursor = res.nextCursor;
+      }
+    } catch (err) {
+      if (err instanceof AapError && err.code === "cancelled") throw err;
+      const mapped = agyErrorToAapError(err);
+      if (mapped.code === "unauthenticated") {
+        this.authenticated = false;
+        this.syncAgentDescriptor();
+      }
+      // Listing must still work from the local index when the worker is unavailable or signed out.
+    }
+
+    if (signal?.aborted) return;
+    for (const id of [...this.listedIds]) {
+      if (seen.has(id)) continue;
+      const st = this.managedSessions.get(id);
+      if (st?.running) continue;
+      this.removeManagedSession(id);
+    }
+  }
+
+  protected removeManagedSession(sessionId: ID): void {
+    const st = this.managedSessions.get(sessionId);
+    if (st) this.disposeSlotWatcher(st);
+    this.managedSessions.delete(sessionId);
+    this.listedIds.delete(sessionId);
+    if (this.engine.hasSession(sessionId)) this.engine.deleteSession(sessionId);
+  }
+
+  protected isListedAndVisible(sessionId: ID): boolean {
+    return (
+      this.listedIds.has(sessionId) &&
+      !this.childIds.has(sessionId) &&
+      !this.archivedIds.has(sessionId) &&
+      !this.deletedIds.has(sessionId)
+    );
+  }
+
+  // ── Brain slots (documents, task logs, subagent timelines) ────────────────────────────────────
+
+  protected async attachBrainSlots(st: ManagedSessionState, signal?: AbortSignal): Promise<void> {
+    if (signal?.aborted || !this.engine.hasSession(st.sessionId)) return;
+    const index = this.readIndex();
+    const childIds = index.childrenByParent.get(st.sessionId) ?? new Set<string>();
+    const subagentMeta = new Map<string, DiscoveredSubagentRef>();
+    const parentTranscript = await readTranscriptFile(this.geminiDir, st.appDataDir, st.sessionId);
+    if (parentTranscript) {
+      for (const ref of parentTranscript.subagents) {
+        subagentMeta.set(ref.childSessionId, ref);
+        this.subagentParentMap.set(ref.childSessionId, st.sessionId);
+      }
+    }
+    const slots = await readBrainSlots(this.geminiDir, st.appDataDir, st.sessionId, childIds, subagentMeta);
+    if (signal?.aborted) return;
+
+    const existing = new Set(this.engine.getSnapshot(st.sessionId, 0).slots.map((s) => s.id));
+
+    for (const doc of slots.documents) {
+      this.engine.upsertDocumentSlot(st.sessionId, doc.summary, doc.mimeType, doc.content);
+      if (!existing.has(doc.summary.id)) {
+        this.ensureSlotRef(st, doc.summary.id, doc.summary.title, doc.summary.role);
+      }
+    }
+    for (const log of slots.logs) {
+      this.engine.upsertLogSlot(st.sessionId, log.summary, log.text, { truncated: log.truncated });
+      if (!existing.has(log.summary.id)) {
+        this.ensureSlotRef(st, log.summary.id, log.summary.title, log.summary.role);
+      }
+    }
+    for (const sub of slots.subagents) {
+      // Replayed live subagent updates own the slot; re-importing transcript turns would duplicate seq.
+      if (existing.has(sub.summary.id)) continue;
+      this.engine.upsertTimelineSlot(st.sessionId, sub.summary);
+      for (const turn of sub.turns) {
+        this.engine.upsertTurn(st.sessionId, turn, { slotId: sub.summary.id, silent: true });
+      }
+      this.ensureSlotRef(st, sub.summary.id, sub.summary.title, sub.summary.role);
+    }
+  }
+
+  /** Adds a `slot_ref` item to the latest parent turn so slot materialization is visible in the timeline. */
+  protected ensureSlotRef(st: ManagedSessionState, slotId: ID, title: string, role?: string): void {
+    const turns = this.engine.getTurns(st.sessionId);
+    const last = turns[turns.length - 1];
+    if (!last) return;
+    const refId = `slotref_${slotId}_${last.id}`;
+    if (last.items.some((item) => item.id === refId)) return;
+    const seq = this.engine.allocateItemSeq(st.sessionId, last.id);
+    this.engine.upsertItem(st.sessionId, last.id, {
+      id: refId,
+      seq,
+      type: "slot_ref",
+      slot_id: slotId,
+      title,
+      ...(role ? { role } : {}),
+    });
+  }
+
+  protected startSlotWatcher(st: ManagedSessionState): void {
+    st.slotWatchers += 1;
+    if (st.slotWatchStop) return;
+    const base = path.join(this.geminiDir, st.appDataDir, "brain", st.sessionId);
+    st.slotWatchStop = watchDirectoriesDebounced(
+      [base, path.join(base, ".system_generated"), path.join(base, ".system_generated", "tasks")],
+      () => {
+        if (this.managedSessions.get(st.sessionId) === st) {
+          void this.attachBrainSlots(st).catch(() => undefined);
+        }
+      },
+    );
+  }
+
+  protected stopSlotWatcher(st: ManagedSessionState | undefined): void {
+    if (!st) return;
+    st.slotWatchers = Math.max(0, st.slotWatchers - 1);
+    if (st.slotWatchers === 0) this.disposeSlotWatcher(st);
+  }
+
+  protected disposeSlotWatcher(st: ManagedSessionState): void {
+    st.slotWatchers = 0;
+    st.slotWatchStop?.();
+    st.slotWatchStop = null;
+  }
+
+  protected startStoreWatcher(): () => void {
+    const targets: string[] = [];
+    for (const appDir of this.appDataDirs()) {
+      const base = path.join(this.geminiDir, appDir);
+      targets.push(path.join(base, "annotations"), path.join(base, "conversations"), path.join(base, "conversation_summaries.db"));
+    }
+    return watchDirectoriesDebounced(targets, () => {
+      void this.refreshSessionIndex().catch(() => undefined);
+    });
+  }
+  // @@SECTION worker-notifications-and-reverse-requests
+  // ── Inbound ACP updates → AAP turns/items/slots ──────────────────────────────────────────────
+
+  protected applyUpdateToTarget(
+    st: ManagedSessionState,
+    update: AgySessionUpdatePayload,
+    slotId?: ID,
+  ): void {
+    // `AgySessionUpdatePayload` has an open catch-all member, so TypeScript cannot narrow on the
+    // discriminator; read through an untyped record and validate each field explicitly instead.
+    const raw = update as unknown as Record<string, unknown>;
+    const kind = typeof raw.sessionUpdate === "string" ? raw.sessionUpdate : "";
+    switch (kind) {
+      case "user_message": {
+        const content = raw.content;
+        if (Array.isArray(content)) {
+          for (const block of content) {
+            this.handleUserChunk(st, block as AgyContentBlock, undefined, slotId);
+          }
+        }
+        break;
+      }
+      case "user_message_chunk":
+        this.handleUserChunk(st, raw.content as AgyContentBlock, raw, slotId);
+        break;
+      case "agent_message_chunk": {
+        const part = agyBlockToAapPart(raw.content as AgyContentBlock);
+        if (!part) break;
+        const nativeId = nativeMessageId(raw);
+        const acc = this.ensureTurnAccumulator(st, slotId);
+        this.upsertMessageChunk(st, acc, slotId, nativeId, part);
+        break;
+      }
+      case "agent_thought_chunk": {
+        const content = raw.content as AgyContentBlock | undefined;
+        if (!content || content.type !== "text") break;
+        const nativeId = nativeMessageId(raw);
+        const acc = this.ensureTurnAccumulator(st, slotId);
+        this.upsertThinkingChunk(st, acc, slotId, nativeId, content.text);
+        break;
+      }
+      case "tool_call":
+      case "tool_call_update": {
+        const acc = this.ensureTurnAccumulator(st, slotId);
+        this.upsertToolCall(st, acc, slotId, raw as unknown as AgyToolCall);
+        break;
+      }
+      case "plan": {
+        const planSlotId = "plan_default";
+        this.engine.upsertChecklistSlot(
+          st.sessionId,
+          {
+            id: planSlotId,
+            kind: "checklist",
+            role: "plan",
+            title: "Execution Plan",
+            status: "ready",
+            updated_at: new Date().toISOString(),
+          },
+          mapAgyPlanEntries(raw.entries as AgyPlanEntry[] | undefined),
+        );
+        if (!slotId && st.activeTurn) {
+          this.ensureSlotRef(st, planSlotId, "Execution Plan", "plan");
+        }
+        break;
+      }
+      case "config_option_update": {
+        const configOptions = raw.configOptions;
+        if (Array.isArray(configOptions)) {
+          st.configOptions = configOptions as AgySessionConfigOption[];
+          this.persistSessionHeader(st);
+        }
+        break;
+      }
+      case "current_mode_update": {
+        if (st.legacyModes && typeof raw.currentModeId === "string") {
+          st.legacyModes = { ...st.legacyModes, currentModeId: raw.currentModeId };
+          this.persistSessionHeader(st);
+        }
+        break;
+      }
+      case "available_commands_update": {
+        const commands = Array.isArray(raw.availableCommands)
+          ? (raw.availableCommands as AgyAvailableCommand[])
+          : [];
+        st.commands = mapAgyCommands(commands);
+        this.persistSessionHeader(st);
+        break;
+      }
+      case "usage_update": {
+        this.applyUsageToSession(st.sessionId, {
+          ...(typeof raw.used === "number" ? { context_used_tokens: Math.max(0, Math.trunc(raw.used)) } : {}),
+          ...(typeof raw.size === "number" && raw.size > 0
+            ? { context_limit_tokens: Math.trunc(raw.size) }
+            : {}),
+        });
+        break;
+      }
+      case "session_info_update": {
+        if (typeof raw.title === "string" && raw.title.trim()) {
+          st.title = raw.title.trim();
+          this.persistSessionHeader(st);
+        }
+        break;
+      }
+      case "subagent_update":
+      case "subagent_started":
+      case "subagent_completed": {
+        this.handleSubagentUpdate(st, raw, kind);
+        break;
+      }
+      default:
+        break;
+    }
+  }
+
+  protected handleUserChunk(
+    st: ManagedSessionState,
+    block: AgyContentBlock,
+    raw: unknown,
+    slotId?: ID,
+  ): void {
+    const part = agyBlockToAapPart(block);
+    if (!part) return;
+    const nativeId = nativeMessageId(raw);
+    if (!slotId) {
+      if (this.swallowLiveEcho(st, nativeId)) return;
+      const current = st.activeTurn;
+      if (current) this.splitTurnIfNeeded(st, current, nativeId);
+    }
+    const acc = this.ensureTurnAccumulator(st, slotId);
+    this.upsertUserChunk(st, acc, slotId, nativeId, part);
+  }
+
+  /** Live sends already laid down the user bubble; drop the echoed `user_message_chunk`. */
+  protected swallowLiveEcho(st: ManagedSessionState, nativeId: string | undefined): boolean {
+    const acc = st.activeTurn;
+    if (!acc || st.replaying) return false;
+    if (nativeId && acc.echoedUserMessageIds.has(nativeId)) return true;
+    if (acc.pendingLiveUserEchoItemIds.length === 0) return false;
+    const echoId = acc.pendingLiveUserEchoItemIds[0]!;
+    const turn = this.engine.getTurn(st.sessionId, acc.turnId);
+    const item = turn?.items.find((it) => it.id === echoId);
+    if (!item || item.type !== "user") return false;
+    if (nativeId) {
+      acc.pendingLiveUserEchoItemIds.shift();
+      acc.echoedUserMessageIds.add(nativeId);
+      if (!item.stable_id) {
+        this.engine.upsertItem(st.sessionId, acc.turnId, { ...item, stable_id: nativeId });
+      }
+    }
+    return true;
+  }
+
+  /** A user message after assistant output starts a new turn (replay history or another client typed). */
+  protected splitTurnIfNeeded(
+    st: ManagedSessionState,
+    acc: ManagedTurnAccumulator,
+    nativeId: string | undefined,
+  ): void {
+    if (st.activeTurn !== acc) return;
+    const turn = this.engine.getTurn(st.sessionId, acc.turnId);
+    if (!turn) return;
+    const hasNonUser = turn.items.some((it) => it.type !== "user");
+    const distinct = Boolean(nativeId && acc.activeUserItemId && nativeId !== acc.activeUserItemId);
+    if (!hasNonUser && !distinct) return;
+    const endedAt = new Date().toISOString();
+    if (turn.status === "running") {
+      this.engine.upsertTurn(
+        st.sessionId,
+        { ...turn, status: "completed", ended_at: endedAt },
+        st.replaying ? { preserveUpdatedAt: true } : undefined,
+      );
+    }
+    st.activeTurn = null;
+  }
+
+  protected upsertUserChunk(
+    st: ManagedSessionState,
+    acc: ManagedTurnAccumulator,
+    slotId: ID | undefined,
+    nativeId: string | undefined,
+    part: ContentPart,
+  ): void {
+    const turn = this.requireTurn(st, acc, slotId);
+    const targetId = nativeId ?? acc.activeUserItemId ?? `usr_${acc.turnId}`;
+    const existing = turn.items.find((it) => it.id === targetId);
+    if (existing && existing.type === "user") {
+      acc.activeUserItemId = targetId;
+      this.engine.upsertItem(
+        st.sessionId,
+        acc.turnId,
+        {
+          ...existing,
+          ...(nativeId ? { stable_id: nativeId } : {}),
+          parts: this.mergeParts(existing.parts, part),
+        },
+        { slotId },
+      );
+      return;
+    }
+    const seq = this.engine.allocateItemSeq(st.sessionId, acc.turnId, slotId);
+    const itemId = pickUniqueTurnItemId(turn, targetId, `usr_${acc.turnId}`, seq);
+    acc.activeUserItemId = itemId;
+    this.engine.upsertItem(
+      st.sessionId,
+      acc.turnId,
+      {
+        id: itemId,
+        ...(nativeId ? { stable_id: nativeId } : {}),
+        seq,
+        type: "user",
+        parts: [part],
+      },
+      { slotId },
+    );
+  }
+
+  protected upsertMessageChunk(
+    st: ManagedSessionState,
+    acc: ManagedTurnAccumulator,
+    slotId: ID | undefined,
+    nativeId: string | undefined,
+    part: ContentPart,
+  ): void {
+    const turn = this.requireTurn(st, acc, slotId);
+    let itemId = nativeId ? acc.activeMessageByNativeId.get(nativeId) : acc.activeMessageItemId;
+    const existing = itemId ? turn.items.find((it) => it.id === itemId) : undefined;
+    if (existing && existing.type === "message") {
+      this.engine.upsertItem(
+        st.sessionId,
+        acc.turnId,
+        {
+          ...existing,
+          ...(nativeId ? { stable_id: nativeId } : {}),
+          parts: this.mergeParts(existing.parts, part),
+        },
+        { slotId },
+      );
+      return;
+    }
+    const seq = this.engine.allocateItemSeq(st.sessionId, acc.turnId, slotId);
+    itemId = pickUniqueTurnItemId(turn, nativeId, `msg_${acc.turnId}`, seq);
+    if (nativeId) acc.activeMessageByNativeId.set(nativeId, itemId);
+    acc.activeMessageItemId = itemId;
+    this.engine.upsertItem(
+      st.sessionId,
+      acc.turnId,
+      {
+        id: itemId,
+        ...(nativeId ? { stable_id: nativeId } : {}),
+        seq,
+        type: "message",
+        parts: [part],
+      },
+      { slotId },
+    );
+  }
+
+  protected upsertThinkingChunk(
+    st: ManagedSessionState,
+    acc: ManagedTurnAccumulator,
+    slotId: ID | undefined,
+    nativeId: string | undefined,
+    text: string,
+  ): void {
+    const turn = this.requireTurn(st, acc, slotId);
+    let itemId = nativeId ? acc.activeThoughtByNativeId.get(nativeId) : acc.activeThoughtItemId;
+    const existing = itemId ? turn.items.find((it) => it.id === itemId) : undefined;
+    if (existing && existing.type === "thinking") {
+      this.engine.upsertItem(
+        st.sessionId,
+        acc.turnId,
+        {
+          ...existing,
+          ...(nativeId ? { stable_id: nativeId } : {}),
+          text: existing.text + text,
+        },
+        { slotId },
+      );
+      return;
+    }
+    const seq = this.engine.allocateItemSeq(st.sessionId, acc.turnId, slotId);
+    itemId = pickUniqueTurnItemId(turn, nativeId, `thk_${acc.turnId}`, seq);
+    if (nativeId) acc.activeThoughtByNativeId.set(nativeId, itemId);
+    acc.activeThoughtItemId = itemId;
+    this.engine.upsertItem(
+      st.sessionId,
+      acc.turnId,
+      {
+        id: itemId,
+        ...(nativeId ? { stable_id: nativeId } : {}),
+        seq,
+        type: "thinking",
+        text,
+      },
+      { slotId },
+    );
+  }
+
+  protected upsertToolCall(
+    st: ManagedSessionState,
+    acc: ManagedTurnAccumulator,
+    slotId: ID | undefined,
+    patch: AgyToolCall,
+  ): void {
+    if (!patch || typeof patch.toolCallId !== "string" || patch.toolCallId.length === 0) return;
+    acc.activeMessageItemId = undefined;
+    acc.activeThoughtItemId = undefined;
+    const turn = this.requireTurn(st, acc, slotId);
+    const mappedId = acc.activeToolByToolCallId.get(patch.toolCallId) ?? patch.toolCallId;
+    const existing = turn.items.find((it) => it.id === mappedId);
+    const existingTool = existing?.type === "tool" ? existing : undefined;
+    let seq: number;
+    let itemId = mappedId;
+    if (existingTool) {
+      seq = existingTool.seq;
+    } else {
+      seq = this.engine.allocateItemSeq(st.sessionId, acc.turnId, slotId);
+      itemId = pickUniqueTurnItemId(turn, patch.toolCallId, `tool_${acc.turnId}`, seq);
+      acc.activeToolByToolCallId.set(patch.toolCallId, itemId);
+    }
+    const item = mergeAgyToolCallIntoItem(existingTool, patch, seq);
+    this.engine.upsertItem(st.sessionId, acc.turnId, { ...item, id: itemId }, { slotId });
+  }
+
+  protected handleSubagentUpdate(
+    st: ManagedSessionState,
+    raw: Record<string, unknown>,
+    kind: string,
+  ): void {
+    const subId =
+      (typeof raw.subagentId === "string" ? raw.subagentId : undefined) ??
+      (typeof raw.sessionId === "string" && raw.sessionId !== st.sessionId ? raw.sessionId : undefined) ??
+      (typeof raw.childSessionId === "string" ? raw.childSessionId : undefined);
+    if (!subId || subId === st.sessionId) return;
+
+    this.subagentParentMap.set(subId, st.sessionId);
+    const stateObj = isRecord(raw.state) ? raw.state : undefined;
+    const stateStatus = stateObj && typeof stateObj.status === "string" ? stateObj.status : undefined;
+    const explicitStatus = typeof raw.status === "string" ? raw.status : undefined;
+    const summary =
+      typeof raw.summary === "string"
+        ? raw.summary
+        : stateObj && typeof stateObj.summary === "string"
+          ? stateObj.summary
+          : undefined;
+
+    let status: "running" | "completed" | "failed" | "cancelled" = "running";
+    if (kind === "subagent_completed" || explicitStatus === "completed" || stateStatus === "completed" || stateStatus === "idle") {
+      status = "completed";
+    } else if (explicitStatus === "failed" || stateStatus === "failed" || stateStatus === "error") {
+      status = "failed";
+    } else if (explicitStatus === "cancelled" || stateStatus === "cancelled") {
+      status = "cancelled";
+    }
+
+    const slotId = this.slotIdForChild(subId);
+    const existing = this.engine.getSnapshot(st.sessionId, 0).slots.find((s) => s.id === slotId);
+    const title =
+      typeof raw.title === "string" && raw.title.trim()
+        ? raw.title.trim()
+        : existing?.title ?? `Subagent ${subId.slice(0, 8)}`;
+    const parentTurnId = st.activeTurn?.turnId ?? existing?.parent_turn_id;
+    const parentItemId = typeof raw.toolCallId === "string" ? raw.toolCallId : existing?.parent_item_id;
+
+    this.engine.upsertTimelineSlot(st.sessionId, {
+      id: slotId,
+      kind: "timeline",
+      role: typeof raw.role === "string" && raw.role ? raw.role : (existing?.role ?? "subagent"),
+      title,
+      status,
+      ...(summary ? { summary } : {}),
+      ...(parentTurnId ? { parent_turn_id: parentTurnId } : {}),
+      ...(parentItemId ? { parent_item_id: parentItemId } : {}),
+      updated_at: new Date().toISOString(),
+    });
+    this.ensureSlotRef(st, slotId, title, "subagent");
+
+    if (status !== "running") {
+      const subAcc = st.subagentTurns.get(slotId);
+      if (subAcc) {
+        const subTurn = this.engine.getTurn(st.sessionId, subAcc.turnId, slotId);
+        if (subTurn && subTurn.status === "running") {
+          this.engine.upsertTurn(
+            st.sessionId,
+            {
+              ...subTurn,
+              status: status === "completed" ? "completed" : status === "cancelled" ? "interrupted" : "error",
+              ended_at: new Date().toISOString(),
+            },
+            { slotId },
+          );
+        }
+        st.subagentTurns.delete(slotId);
+      }
+    }
+  }
+
+  protected ensureTurnAccumulator(st: ManagedSessionState, slotId?: ID): ManagedTurnAccumulator {
+    if (slotId) {
+      let acc = st.subagentTurns.get(slotId);
+      if (!acc) {
+        const nowIso = new Date().toISOString();
+        if (!this.engine.getSnapshot(st.sessionId, 0).slots.some((s) => s.id === slotId)) {
+          this.engine.upsertTimelineSlot(st.sessionId, {
+            id: slotId,
+            kind: "timeline",
+            role: "subagent",
+            title: `Subagent ${String(slotId).replace(/^subagent:/u, "").slice(0, 8)}`,
+            status: "running",
+            updated_at: nowIso,
+          });
+        }
+        const seq = this.engine.allocateTurnSeq(st.sessionId, slotId);
+        const turnId = `turn_${seq}`;
+        this.engine.upsertTurn(
+          st.sessionId,
+          {
+            id: turnId,
+            seq,
+            status: st.replaying ? "completed" : "running",
+            started_at: nowIso,
+            items: [],
+          },
+          { slotId, ...(st.replaying ? { preserveUpdatedAt: true } : {}) },
+        );
+        acc = this.newAccumulator(turnId, slotId);
+        st.subagentTurns.set(slotId, acc);
+      }
+      return acc;
+    }
+
+    if (!st.activeTurn) {
+      const seq = this.engine.allocateTurnSeq(st.sessionId);
+      const turnId = `turn_${seq}`;
+      const startedAt = st.replaying
+        ? (st.hydratingUpdatedAt ?? new Date().toISOString())
+        : new Date().toISOString();
+      this.engine.upsertTurn(
+        st.sessionId,
+        {
+          id: turnId,
+          seq,
+          status: st.replaying ? "completed" : "running",
+          started_at: startedAt,
+          items: [],
+        },
+        st.replaying ? { preserveUpdatedAt: true } : undefined,
+      );
+      st.activeTurn = this.newAccumulator(turnId);
+    }
+    return st.activeTurn;
+  }
+
+  protected newAccumulator(turnId: ID, slotId?: ID): ManagedTurnAccumulator {
+    return {
+      turnId,
+      ...(slotId ? { slotId } : {}),
+      pendingLiveUserEchoItemIds: [],
+      echoedUserMessageIds: new Set(),
+      activeMessageByNativeId: new Map(),
+      activeThoughtByNativeId: new Map(),
+      activeToolByToolCallId: new Map(),
+    };
+  }
+
+  protected requireTurn(
+    st: ManagedSessionState,
+    acc: ManagedTurnAccumulator,
+    slotId: ID | undefined,
+  ): Turn {
+    const turn = this.engine.getTurn(st.sessionId, acc.turnId, slotId);
+    if (!turn) {
+      throw new AapError("internal", `Turn ${acc.turnId} is missing from session ${st.sessionId}`);
+    }
+    return turn;
+  }
+
+  protected mergeParts(existing: ContentPart[], part: ContentPart): ContentPart[] {
+    const merged = [...existing];
+    const last = merged[merged.length - 1];
+    if (last?.type === "text" && part.type === "text") {
+      merged[merged.length - 1] = { type: "text", text: last.text + part.text };
+    } else {
+      merged.push(part);
+    }
+    return merged;
+  }
+
+  protected applyUsageToSession(sessionId: ID, patch: Partial<UsageSummary>): void {
+    if (Object.keys(patch).length === 0 || !this.engine.hasSession(sessionId)) return;
+    this.engine.updateSession(sessionId, (cur) => ({
+      ...cur,
+      usage: { ...(cur.usage ?? {}), ...patch },
+    }));
+  }
+
+  protected applyPromptUsage(sessionId: ID, usage: AgyPromptUsage | undefined): void {
+    if (!usage) return;
+    const patch: Partial<UsageSummary> = {};
+    if (typeof usage.inputTokens === "number" && usage.inputTokens >= 0) {
+      patch.input_tokens = Math.trunc(usage.inputTokens);
+    }
+    if (typeof usage.outputTokens === "number" && usage.outputTokens >= 0) {
+      patch.output_tokens = Math.trunc(usage.outputTokens);
+    }
+    this.applyUsageToSession(sessionId, patch);
+  }
+
+  protected cancelPendingInteractions(sessionId: ID): void {
+    for (const pending of [...this.pendingInteractions.values()]) {
+      if (pending.sessionId !== sessionId) continue;
+      pending.resolveRpc(
+        pending.kind === "permission" ? { outcome: { outcome: "cancelled" } } : { action: "cancel" },
+      );
+    }
+  }
+  // ── Hydration (session/load replay with transcript fallback) ──────────────────────────────────
+
+  protected async ensureHydrated(sessionId: ID, signal?: AbortSignal): Promise<ManagedSessionState> {
+    if (this.deletedIds.has(sessionId)) {
+      throw new AapError("not_found", `Session not found: ${sessionId}`);
+    }
+    let st = this.managedSessions.get(sessionId);
+    if (!st) {
+      const index = this.readIndex();
+      const summary = index.summaries.get(sessionId);
+      const inferred =
+        summary?.appDataDir ?? inferSessionAppDataDir(this.geminiDir, sessionId, this.appDataDirs());
+      if (!summary && !inferred) throw new AapError("not_found", `Session not found: ${sessionId}`);
+      st = this.ensureManagedSession(sessionId, {
+        appDataDir: summary?.appDataDir ?? inferred!,
+        ...(summary?.cwd ? { cwd: summary.cwd } : {}),
+        ...(summary?.title?.trim() ? { title: summary.title } : {}),
+        ...(summary?.updatedAt ? { updatedAt: summary.updatedAt } : {}),
+      });
+    }
+    const target = st;
+    if (target.hydrated) return target;
+    if (!target.hydrating) {
+      const task = this.performHydration(target).finally(() => {
+        target.hydrating = null;
+      });
+      target.hydrating = task;
+    }
+    await awaitWithAbort(target.hydrating, signal);
+    return target;
+  }
+
+  protected async performHydration(st: ManagedSessionState): Promise<void> {
+    const sessionId = st.sessionId;
+    const preservedUpdatedAt = this.engine.getSession(sessionId).updated_at;
+    st.replaying = true;
+    st.hydratingUpdatedAt = preservedUpdatedAt;
+    this.engine.setLoadState(sessionId, { state: "loading" });
+    this.engine.resetTimelineEpoch(sessionId, []);
+    st.activeTurn = null;
+    st.subagentTurns.clear();
+
+    try {
+      const loaded = await this.loadNative(st);
+      this.finalizeReplayTurn(st, preservedUpdatedAt);
+      this.applySetup(st, loaded);
+      this.engine.updateSession(sessionId, (cur) => ({
+        ...cur,
+        updated_at: cur.updated_at > preservedUpdatedAt ? cur.updated_at : preservedUpdatedAt,
+      }));
+      st.hydrated = true;
+      st.resumed = true;
+      st.everHydratedOnce = true;
+      st.transcriptFallback = false;
+      this.engine.setLoadState(sessionId, { state: "ready" });
+      await this.attachBrainSlots(st).catch(() => undefined);
+      this.persistSessionHeader(st);
+    } catch (err) {
+      const mapped = agyErrorToAapError(err);
+      if (mapped.code === "unauthenticated") {
+        this.authenticated = false;
+        this.syncAgentDescriptor();
+      }
+      const parsed = await this.readTranscriptFallback(st);
+      if (!parsed) {
+        st.hydrated = false;
+        this.engine.setLoadState(sessionId, { state: "failed", error: classifyAgyDomainError(err) });
+        throw mapped;
+      }
+      // Antigravity is holding the conversation (Desktop/IDE) or offline: render the on-disk transcript.
+      st.transcriptFallback = true;
+      st.hydrated = true;
+      st.resumed = false;
+      st.everHydratedOnce = true;
+      for (const ref of parsed.subagents) {
+        this.subagentParentMap.set(ref.childSessionId, sessionId);
+      }
+      this.engine.resetTimelineEpoch(sessionId, parsed.turns, `ep_${sessionId}_transcript`);
+      this.engine.setLoadState(sessionId, { state: "ready" });
+      await this.attachBrainSlots(st).catch(() => undefined);
+      this.persistSessionHeader(st);
+    } finally {
+      st.replaying = false;
+      st.hydratingUpdatedAt = null;
+    }
+  }
+
+  protected finalizeReplayTurn(st: ManagedSessionState, preservedUpdatedAt: string): void {
+    const acc = st.activeTurn;
+    if (!acc) return;
+    const turn = this.engine.getTurn(st.sessionId, acc.turnId);
+    if (turn && turn.status === "running") {
+      this.engine.upsertTurn(
+        st.sessionId,
+        { ...turn, status: "completed", ended_at: preservedUpdatedAt },
+        { preserveUpdatedAt: true },
+      );
+    }
+    st.activeTurn = null;
+  }
+
+  protected async loadNative(st: ManagedSessionState): Promise<AgySessionSetupResult> {
+    const params = { sessionId: st.sessionId, cwd: st.cwd, mcpServers: [] };
+    const worker = await this.pool.ensureWorker(st.appDataDir, st.agentPersona);
+    try {
+      const loaded = await worker.rpc.request<AgySessionSetupResult>(
+        "session/load",
+        params,
+        AbortSignal.timeout(180_000),
+      );
+      worker.openSessions.add(st.sessionId);
+      return loaded ?? {};
+    } catch (err) {
+      const other =
+        extractBelongsToAppDataDir(err) ??
+        inferSessionAppDataDir(this.geminiDir, st.sessionId, this.appDataDirs());
+      if (!other || other === st.appDataDir) throw err;
+      st.appDataDir = other;
+      const moved = await this.pool.ensureWorker(other, st.agentPersona);
+      const loaded = await moved.rpc.request<AgySessionSetupResult>(
+        "session/load",
+        params,
+        AbortSignal.timeout(180_000),
+      );
+      moved.openSessions.add(st.sessionId);
+      return loaded ?? {};
+    }
+  }
+
+  protected applySetup(st: ManagedSessionState, res: AgySessionSetupResult): void {
+    if (typeof res.cwd === "string" && res.cwd.trim()) st.cwd = tryCanonicalizeCwd(res.cwd);
+
+    const annotation = readAnnotationSync(this.geminiDir, st.appDataDir, st.sessionId);
+    if (annotation?.title?.trim()) st.title = annotation.title.trim();
+    else if (typeof res.title === "string" && res.title.trim() && st.title === "Untitled session") {
+      st.title = res.title.trim();
+    }
+
+    if (res.configOptions && res.configOptions.length > 0) st.configOptions = [...res.configOptions];
+    if (res.modes) st.legacyModes = res.modes;
+    if (res.availableCommands && res.availableCommands.length > 0) {
+      st.commands = mapAgyCommands(res.availableCommands);
+    }
+
+    // Older builds expose `models` without `configOptions`; synthesize the model picker.
+    const hasModelOption = st.configOptions.some((opt) => (opt.configId ?? opt.id) === "model");
+    const models = res.models?.availableModels ?? [];
+    if (!hasModelOption && models.length > 0) {
+      st.configOptions = [
+        {
+          id: "model",
+          name: "Model",
+          category: "model",
+          type: "select",
+          ...(res.models?.currentModelId ? { currentValue: res.models.currentModelId } : {}),
+          options: models.map((m) => ({ value: m.modelId, name: m.name })),
+        },
+        ...st.configOptions,
+      ];
+    }
+
+    const tier = res._meta?.antigravity?.tier;
+    if (tier?.name?.trim()) {
+      this.accountLabel = tier.name.trim();
+      this.syncAgentDescriptor();
+    }
+
+    this.persistSessionHeader(st);
+  }
+
+  protected async readTranscriptFallback(st: ManagedSessionState) {
+    let parsed = await readTranscriptFile(this.geminiDir, st.appDataDir, st.sessionId);
+    if (!parsed) {
+      const inferred = inferSessionAppDataDir(this.geminiDir, st.sessionId, this.appDataDirs());
+      if (inferred && inferred !== st.appDataDir) {
+        st.appDataDir = inferred;
+        parsed = await readTranscriptFile(this.geminiDir, st.appDataDir, st.sessionId);
+      }
+    }
+    return parsed;
+  }
+
+  /** Drops the in-memory/worker copy so the next read reloads from disk (after `conversations compact --undo`). */
+  protected async resetSessionRuntime(st: ManagedSessionState): Promise<void> {
+    await this.pool.closeSessionOnAllWorkers(st.sessionId);
+    st.hydrated = false;
+    st.resumed = false;
+    st.everHydratedOnce = false;
+    st.transcriptFallback = false;
+    st.activeTurn = null;
+    st.subagentTurns.clear();
+    st.running = false;
+    st.activePrompts.clear();
+    this.engine.resetTimelineEpoch(st.sessionId, []);
+    this.engine.setLoadState(st.sessionId, { state: "loading" });
+    this.persistSessionHeader(st, undefined, "idle");
+  }
+  // ── AapHandler: agents ───────────────────────────────────────────────────────────────────────
+
+  async getAgents(_params: Record<string, never>, _ctx: CallOptions): Promise<{ agents: AgentDescriptor[] }> {
+    return { agents: this.engine.getAgents() };
+  }
+
+  watchAgents(_params: Record<string, never>, ctx: CallOptions): AsyncIterable<AgentsWatchEvent> {
+    return this.engine.watchAgents(ctx.signal);
+  }
+
+  async authenticate(
+    params: { agent?: string; method_id: string; input?: Record<string, string> },
+    ctx: CallOptions,
+  ): Promise<AuthenticateResult> {
+    const methodId = params.method_id.trim();
+    if (!methodId) throw new AapError("invalid_argument", "method_id is required");
+    const methods = this.init.authMethods ?? [];
+    const method = methods.find((m) => (m.methodId ?? m.id) === methodId);
+    if (!method && methodId !== "logout") {
+      throw new AapError("not_found", `Unknown auth method: ${methodId}`);
+    }
+    const worker = await this.pool.ensureWorker();
+
+    if (methodId === "logout") {
+      if (this.init.agentCapabilities?.auth?.logout == null) {
+        throw new AapError("unsupported_capability", "This Antigravity build does not support sign-out over ACP");
+      }
+      await this.rpcRequest(worker, "auth/logout", {}, ctx.signal);
+      this.authenticated = false;
+      this.syncAgentDescriptor();
+      return { status: "pending_external", instructions: "Signed out of Antigravity." };
+    }
+
+    if (method!.type === "terminal" || methodId === "terminal-login") {
+      const hint = method!.args?.length ? `agy acp ${method!.args.join(" ")}` : "agy acp --login";
+      return { status: "pending_external", instructions: `Run \`${hint}\` in a terminal, then retry.` };
+    }
+
+    const payload: Record<string, unknown> = { methodId };
+    if (methodId === "gemini-api-key") {
+      const key = params.input?.api_key ?? params.input?.key;
+      if (!key?.trim()) throw new AapError("invalid_argument", "api_key is required for gemini-api-key");
+      payload.apiKey = key.trim();
+    }
+
+    let result: unknown;
+    try {
+      result = await worker.rpc.request<unknown>("authenticate", payload, ctx.signal);
+    } catch (err) {
+      if (isUnsupportedMethod(err)) {
+        throw new AapError("unsupported_capability", `Antigravity does not accept auth method ${methodId} over ACP`, {
+          cause: err,
+        });
+      }
+      throw agyErrorToAapError(err);
+    }
+
+    if (isRecord(result)) {
+      if (typeof result.url === "string") return { status: "pending_external", url: result.url };
+      const userCode =
+        typeof result.userCode === "string"
+          ? result.userCode
+          : typeof result.user_code === "string"
+            ? result.user_code
+            : undefined;
+      if (userCode) {
+        return {
+          status: "pending_external",
+          user_code: userCode,
+          ...(typeof result.verificationUri === "string" ? { url: result.verificationUri } : {}),
+        };
+      }
+      if (result.authenticated === false) {
+        return {
+          status: "pending_external",
+          instructions: "Antigravity did not confirm these credentials; check them and retry.",
+        };
+      }
+    }
+
+    this.authenticated = true;
+    this.syncAgentDescriptor();
+    return {
+      status: "authenticated",
+      ...(this.accountLabel ? { account_label: this.accountLabel } : {}),
+    };
+  }
+
+  async inspectContext(params: InspectContextRequest, ctx: CallOptions): Promise<InspectContextResponse> {
+    const catalog = await this.loadCatalog(ctx.signal);
+    const cwd = tryCanonicalizeCwd(params.cwd ?? this.defaultCwd);
+    return {
+      agent: this.agentRef(),
+      cwd,
+      capabilities: this.buildSessionCapabilities({ running: false }),
+      selections: buildPreSessionSelections(catalog.families, catalog.agents, params.draft_selections ?? {}),
+      commands: [...DEFAULT_AGY_COMMANDS],
+    };
+  }
+
+  // ── AapHandler: session listing & lifecycle ──────────────────────────────────────────────────
+
+  async getSessions(
+    params: { agent?: string; cwd?: string; cursor?: string; limit?: number },
+    ctx: CallOptions,
+  ): Promise<{ sessions: Session[]; next_cursor?: string }> {
+    if (params.agent && params.agent !== this.agentId) return { sessions: [] };
+    await this.refreshSessionIndex(ctx.signal);
+    let sessions = this.engine
+      .listSessions(params.agent ? { agent: params.agent } : {})
+      .filter((session) => this.isListedAndVisible(session.id));
+    if (params.cwd) {
+      const cwd = tryCanonicalizeCwd(params.cwd);
+      sessions = sessions.filter((session) => session.cwd === cwd);
+    }
+    const limit = Math.min(Math.max(params.limit ?? 100, 1), 500);
+    const offset = decodeSessionsCursor(params.cursor);
+    const page = sessions.slice(offset, offset + limit);
+    const nextOffset = offset + limit;
+    return {
+      sessions: page,
+      ...(nextOffset < sessions.length ? { next_cursor: encodeSessionsCursor(nextOffset) } : {}),
+    };
+  }
+
+  async *watchSessions(
+    params: { agent?: string; cwd?: string },
+    ctx: CallOptions,
+  ): AsyncIterable<SessionsWatchEvent> {
+    await this.refreshSessionIndex(ctx.signal).catch((err: unknown) => {
+      if (err instanceof AapError && err.code === "cancelled") throw err;
+    });
+    const stop = this.startStoreWatcher();
+    try {
+      yield* this.engine.watchSessions(params.agent ? { agent: params.agent } : {}, ctx.signal);
+    } finally {
+      stop();
+    }
+  }
+
+  async getSession(params: { session_id: ID }, ctx: CallOptions): Promise<{ session: Session }> {
+    const st = await this.ensureHydrated(params.session_id, ctx.signal);
+    return { session: this.engine.getSession(st.sessionId) };
+  }
+
+  async createSession(params: CreateSessionRequest, ctx: CallOptions): Promise<CreateSessionResponse> {
+    if (params.agent && params.agent !== this.agentId) {
+      throw new AapError("invalid_argument", `Unknown agent: ${params.agent}`);
+    }
+    const requestId = params.client_request_id?.trim();
+    if (requestId) {
+      const cached = this.createRequestCache.get(requestId);
+      if (cached) return cached;
+    }
+
+    const cwd = tryCanonicalizeCwd(params.cwd ?? this.defaultCwd);
+    if (!existsSync(cwd)) {
+      throw new AapError("invalid_argument", `Working directory does not exist: ${cwd}`);
+    }
+    const selections = params.selections ?? {};
+    const agentPersona =
+      typeof selections.agent === "string" && selections.agent.trim() ? selections.agent.trim() : undefined;
+    const appDataDir = this.primaryAppDataDir;
+
+    const worker = await this.pool.ensureWorker(appDataDir, agentPersona);
+    const setup = await this.rpcRequest<AgySessionSetupResult>(
+      worker,
+      "session/new",
+      { cwd, mcpServers: [] },
+      ctx.signal,
+    );
+    const sessionId = typeof setup?.sessionId === "string" && setup.sessionId.trim() ? setup.sessionId.trim() : undefined;
+    if (!sessionId) throw new AapError("internal", "agy acp session/new returned no sessionId");
+    worker.openSessions.add(sessionId);
+
+    this.deletedIds.delete(sessionId);
+    const st = this.ensureManagedSession(sessionId, {
+      appDataDir,
+      cwd,
+      ...(params.title?.trim() ? { title: params.title.trim() } : {}),
+      ...(agentPersona ? { agentPersona } : {}),
+      hydrated: true,
+    });
+    if (setup.configOptions && setup.configOptions.length > 0) st.configOptions = [...setup.configOptions];
+    if (setup.modes) st.legacyModes = setup.modes;
+    if (setup.availableCommands && setup.availableCommands.length > 0) {
+      st.commands = mapAgyCommands(setup.availableCommands);
+    }
+    this.listedIds.add(sessionId);
+
+    const selectionValues: Record<string, SelectionValue> = {};
+    for (const [id, value] of Object.entries(selections)) {
+      if (id === "agent") continue;
+      selectionValues[id] = value;
+    }
+    if (Object.keys(selectionValues).length > 0) {
+      await this.applySelectionMap(st, selectionValues, ctx.signal);
+    }
+
+    if (params.title?.trim()) {
+      await writeAnnotationPatch(this.geminiDir, appDataDir, sessionId, { title: params.title.trim() });
+    }
+    this.persistSessionHeader(st);
+
+    let sendResult: SendResult | undefined;
+    if (params.initial_send) {
+      sendResult = await this.send(
+        {
+          session_id: sessionId,
+          client_msg_id: params.initial_send.client_msg_id,
+          parts: params.initial_send.parts,
+          ...(params.initial_send.command ? { command: params.initial_send.command } : {}),
+          ...(params.initial_send.delivery ? { delivery: params.initial_send.delivery } : {}),
+        },
+        ctx,
+      );
+    }
+
+    const response: CreateSessionResponse = {
+      session: this.engine.getSession(sessionId),
+      ...(sendResult ? { send_result: sendResult } : {}),
+    };
+    if (requestId) {
+      this.createRequestCache.set(requestId, response);
+      if (this.createRequestCache.size > 128) {
+        const oldest = this.createRequestCache.keys().next().value;
+        if (oldest !== undefined) this.createRequestCache.delete(oldest);
+      }
+    }
+    return response;
+  }
+
+  async renameSession(
+    params: { session_id: ID; title: string },
+    _ctx: CallOptions,
+  ): Promise<{ session: Session }> {
+    const title = params.title.trim();
+    if (!title) throw new AapError("invalid_argument", "title must not be empty");
+    const st = await this.stateFromIndex(params.session_id);
+    await writeAnnotationPatch(this.geminiDir, st.appDataDir, st.sessionId, { title });
+    st.title = title;
+    this.persistSessionHeader(st, new Date().toISOString());
+    return { session: this.engine.getSession(st.sessionId) };
+  }
+
+  async deleteSession(params: { session_id: ID }, ctx: CallOptions): Promise<{ ok: true }> {
+    const st = await this.stateFromIndex(params.session_id);
+    if (st.running) throw new AapError("busy", "Session has a running turn; interrupt it first");
+
+    const index = this.readIndex();
+    const childIds = [...(index.childrenByParent.get(st.sessionId) ?? [])];
+    for (const id of [st.sessionId, ...childIds]) {
+      await this.pool.closeSessionOnAllWorkers(id).catch(() => undefined);
+    }
+
+    try {
+      await this.cli.cleanConversation(st.sessionId, ctx.signal);
+    } catch (err) {
+      if (err instanceof AapError && err.code === "not_found") {
+        // Some Antigravity builds only expose on-disk files to third parties; delete them directly.
+        await deleteIdleConversationFiles(this.geminiDir, st.appDataDir, st.sessionId, childIds);
+      } else {
+        throw err;
+      }
+    }
+
+    this.deletedIds.add(st.sessionId);
+    for (const childId of childIds) {
+      this.deletedIds.add(childId);
+      this.removeManagedSession(childId);
+    }
+    this.removeManagedSession(st.sessionId);
+    return { ok: true };
+  }
+
+  async forkSession(
+    params: { session_id: ID; upto_turn_id?: ID; title?: string },
+    ctx: CallOptions,
+  ): Promise<{ session: Session }> {
+    if (params.upto_turn_id) {
+      throw new AapError(
+        "unsupported_capability",
+        "Antigravity can only fork a conversation at the latest turn, not at an arbitrary turn",
+      );
+    }
+    const st = await this.ensureHydrated(params.session_id, ctx.signal);
+    if (st.running) throw new AapError("busy", "Cannot fork while a turn is running");
+    const worker = await this.pool.ensureWorker(st.appDataDir, st.agentPersona);
+    const res = await this.rpcRequest<{ sessionId?: string }>(
+      worker,
+      "session/fork",
+      { sessionId: st.sessionId, cwd: st.cwd },
+      ctx.signal,
+    );
+    const newId = typeof res?.sessionId === "string" ? res.sessionId.trim() : "";
+    if (!newId) throw new AapError("internal", "agy acp session/fork returned no sessionId");
+    worker.openSessions.add(newId);
+
+    const title = params.title?.trim() || `${st.title} (fork)`;
+    await writeAnnotationPatch(this.geminiDir, st.appDataDir, newId, { title });
+    this.deletedIds.delete(newId);
+    this.ensureManagedSession(newId, {
+      appDataDir: st.appDataDir,
+      cwd: st.cwd,
+      title,
+      ...(st.agentPersona ? { agentPersona: st.agentPersona } : {}),
+    });
+    this.listedIds.add(newId);
+    const forked = await this.ensureHydrated(newId, ctx.signal);
+    return { session: this.engine.getSession(forked.sessionId) };
+  }
+
+  async rewindSession(
+    _params: { session_id: ID; after_turn_id: ID | null; mode?: "conversation" | "files" | "both" },
+    _ctx: CallOptions,
+  ): Promise<{ epoch: string }> {
+    throw new AapError("unsupported_capability", "Antigravity does not expose conversation rewind over ACP");
+  }
+
+  async runSessionAction(
+    params: { session_id: ID; action_id: string; input?: string },
+    ctx: CallOptions,
+  ): Promise<RunSessionActionResponse> {
+    const st = await this.ensureHydrated(params.session_id, ctx.signal);
+    switch (params.action_id) {
+      case "compact_context": {
+        if (st.running) throw new AapError("busy", "Wait for the running turn to finish before compacting");
+        await this.startTurn(
+          st,
+          {
+            session_id: st.sessionId,
+            client_msg_id: `act_${randomUUID()}`,
+            parts: [],
+            command: {
+              id: "compact",
+              name: "compact",
+              ...(params.input?.trim() ? { args: params.input.trim() } : {}),
+            },
+          },
+          ctx.signal,
+        );
+        return {};
+      }
+      case "compact_db": {
+        if (st.running) throw new AapError("busy", "Wait for the running turn to finish");
+        this.assertPrimaryAppDataDir(st, "Database compaction");
+        const { notice } = await this.cli.compactConversationDb(st.sessionId, "compact", ctx.signal);
+        this.persistSessionHeader(st);
+        return { notice };
+      }
+      case "undo_compact_db": {
+        if (st.running) throw new AapError("busy", "Wait for the running turn to finish");
+        this.assertPrimaryAppDataDir(st, "Restoring a pre-compact backup");
+        const { notice } = await this.cli.compactConversationDb(st.sessionId, "undo", ctx.signal);
+        await this.resetSessionRuntime(st);
+        return { notice, session: this.engine.getSession(st.sessionId) };
+      }
+      case "delete_compact_backup": {
+        if (st.running) throw new AapError("busy", "Wait for the running turn to finish");
+        this.assertPrimaryAppDataDir(st, "Deleting a pre-compact backup");
+        const { notice } = await this.cli.compactConversationDb(st.sessionId, "delete-backups", ctx.signal);
+        this.persistSessionHeader(st);
+        return { notice };
+      }
+      case "archive": {
+        await writeAnnotationPatch(this.geminiDir, st.appDataDir, st.sessionId, { archived: true });
+        this.archivedIds.add(st.sessionId);
+        this.removeManagedSession(st.sessionId);
+        return { deleted: true, notice: "Conversation archived" };
+      }
+      default:
+        throw new AapError("invalid_argument", `Unknown session action: ${params.action_id}`);
+    }
+  }
+
+  protected async stateFromIndex(sessionId: ID): Promise<ManagedSessionState> {
+    if (this.deletedIds.has(sessionId)) {
+      throw new AapError("not_found", `Session not found: ${sessionId}`);
+    }
+    const existing = this.managedSessions.get(sessionId);
+    if (existing) return existing;
+    const index = this.readIndex();
+    const summary = index.summaries.get(sessionId);
+    const inferred = summary?.appDataDir ?? inferSessionAppDataDir(this.geminiDir, sessionId, this.appDataDirs());
+    if (!summary && !inferred) throw new AapError("not_found", `Session not found: ${sessionId}`);
+    return this.ensureManagedSession(sessionId, {
+      appDataDir: summary?.appDataDir ?? inferred!,
+      ...(summary?.cwd ? { cwd: summary.cwd } : {}),
+      ...(summary?.title?.trim() ? { title: summary.title } : {}),
+      ...(summary?.updatedAt ? { updatedAt: summary.updatedAt } : {}),
+    });
+  }
+
+  protected assertPrimaryAppDataDir(st: ManagedSessionState, operation: string): void {
+    if (st.appDataDir !== this.primaryAppDataDir) {
+      throw new AapError(
+        "invalid_argument",
+        `${operation} is only available for conversations in the CLI app data directory (${this.primaryAppDataDir})`,
+      );
+    }
+  }
+
+  // ── Selections ───────────────────────────────────────────────────────────────────────────────
+
+  protected async applySelectionMap(
+    st: ManagedSessionState,
+    values: Record<string, SelectionValue>,
+    signal: AbortSignal | undefined,
+  ): Promise<void> {
+    const live = mapLiveSelections(st.configOptions, st.legacyModes, this.cachedAgents(), st.agentPersona);
+    const known = new Map(live.map((selection) => [selection.id, selection]));
+    const entries = Object.entries(values).sort(([a], [b]) =>
+      a === "model" ? -1 : b === "model" ? 1 : 0,
+    );
+    const worker = await this.pool.ensureWorker(st.appDataDir, st.agentPersona);
+    for (const [id, value] of entries) {
+      if (id === "agent") {
+        throw new AapError("invalid_argument", "Agent persona can only be chosen when creating a session");
+      }
+      if (!known.has(id)) {
+        throw new AapError(
+          "invalid_argument",
+          `Unknown selection "${id}". Available: ${[...known.keys()].join(", ") || "(none)"}`,
+        );
+      }
+      if (Array.isArray(value)) {
+        throw new AapError("invalid_argument", `Selection "${id}" accepts a single value`);
+      }
+      const selection = known.get(id)!;
+      const optionValues = selection.options?.map((option) => option.value) ?? [];
+      if (
+        selection.kind === "single" &&
+        optionValues.length > 0 &&
+        (typeof value !== "string" || !optionValues.includes(value))
+      ) {
+        throw new AapError(
+          "invalid_argument",
+          `Unknown value for selection "${id}": ${JSON.stringify(value)}. Available: ${optionValues.join(", ")}`,
+        );
+      }
+      await this.applyOneSelection(st, worker, id, value, signal);
+    }
+    this.persistSessionHeader(st);
+  }
+
+  protected async applyOneSelection(
+    st: ManagedSessionState,
+    worker: AgyWorkerInstance,
+    id: string,
+    value: string | boolean,
+    signal: AbortSignal | undefined,
+  ): Promise<void> {
+    if (id === "model" && typeof value === "string") {
+      try {
+        await this.setConfigOption(worker, st, id, value, signal);
+      } catch (err) {
+        if (!isUnsupportedMethod(err)) throw this.selectionError(id, value, err);
+        await this.rpcRequest(worker, "session/set_model", { sessionId: st.sessionId, modelId: value }, signal);
+      }
+      return;
+    }
+    if (id === "mode" && typeof value === "string") {
+      try {
+        await this.setConfigOption(worker, st, id, value, signal);
+      } catch (err) {
+        if (!isUnsupportedMethod(err)) throw this.selectionError(id, value, err);
+        await this.rpcRequest(worker, "session/set_mode", { sessionId: st.sessionId, modeId: value }, signal);
+        if (st.legacyModes) st.legacyModes = { ...st.legacyModes, currentModeId: value };
+      }
+      return;
+    }
+    try {
+      await this.setConfigOption(worker, st, id, value, signal);
+    } catch (err) {
+      throw this.selectionError(id, value, err);
+    }
+  }
+
+  protected async setConfigOption(
+    worker: AgyWorkerInstance,
+    st: ManagedSessionState,
+    id: string,
+    value: string | boolean,
+    signal: AbortSignal | undefined,
+  ): Promise<void> {
+    const res = await worker.rpc.request<{ configOptions?: AgySessionConfigOption[] } | null>(
+      "session/set_config_option",
+      typeof value === "boolean"
+        ? { sessionId: st.sessionId, configId: id, type: "boolean", value }
+        : { sessionId: st.sessionId, configId: id, value },
+      signal,
+    );
+    if (res && Array.isArray(res.configOptions) && res.configOptions.length > 0) {
+      st.configOptions = res.configOptions;
+      return;
+    }
+    st.configOptions = st.configOptions.map((opt) =>
+      (opt.configId ?? opt.id) === id ? { ...opt, currentValue: value } : opt,
+    );
+  }
+
+  protected selectionError(id: string, value: SelectionValue, err: unknown): AapError {
+    if (err instanceof JsonRpcRemoteError) {
+      if (err.code === -32602) {
+        return new AapError(
+          "invalid_argument",
+          `Antigravity rejected selection "${id}" = ${JSON.stringify(value)}: ${err.rawMessage}`,
+          { cause: err },
+        );
+      }
+      if (err.code === -32601) {
+        return new AapError("unsupported_capability", `Antigravity does not support selection "${id}"`, {
+          cause: err,
+        });
+      }
+    }
+    return agyErrorToAapError(err);
+  }
+  // ── AapHandler: snapshot & timeline ─────────────────────────────────────────────────────────
+
+  async getSnapshot(params: { session_id: ID; max_turns?: number }, ctx: CallOptions): Promise<Snapshot> {
+    const st = await this.ensureHydrated(params.session_id, ctx.signal);
+    return this.engine.getSnapshot(st.sessionId, params.max_turns ?? 50);
+  }
+
+  async getTimeline(
+    params: { session_id: ID; slot_id?: ID; epoch?: string; before_turn_seq?: number; max_turns: number },
+    ctx: CallOptions,
+  ): Promise<TimelineSlice> {
+    const st = await this.ensureHydrated(params.session_id, ctx.signal);
+    return this.engine.getTimeline({
+      session_id: st.sessionId,
+      ...(params.slot_id !== undefined ? { slot_id: params.slot_id } : {}),
+      ...(params.epoch !== undefined ? { epoch: params.epoch } : {}),
+      ...(params.before_turn_seq !== undefined ? { before_turn_seq: params.before_turn_seq } : {}),
+      max_turns: params.max_turns,
+    });
+  }
+
+  async *watchSession(
+    params: { session_id: ID; max_turns?: number },
+    ctx: CallOptions,
+  ): AsyncIterable<WatchEvent> {
+    const st = await this.ensureHydrated(params.session_id, ctx.signal);
+    this.startSlotWatcher(st);
+    try {
+      yield* this.engine.watchSession(st.sessionId, params.max_turns ?? 50, ctx.signal);
+    } finally {
+      this.stopSlotWatcher(st);
+    }
+  }
+
+  // ── AapHandler: send, queue, interrupt ──────────────────────────────────────────────────────
+
+  async send(
+    params: {
+      session_id: ID;
+      slot_id?: ID;
+      client_msg_id: string;
+      parts: ContentPart[];
+      command?: CommandInvocation;
+      delivery?: "auto" | "steer" | "queue";
+    },
+    ctx: CallOptions,
+  ): Promise<SendResult> {
+    const st = await this.ensureHydrated(params.session_id, ctx.signal);
+    return this.engine.deduplicateSend(params.session_id, params.client_msg_id, () =>
+      this.dispatchSend(st, params, ctx.signal),
+    );
+  }
+
+  protected async dispatchSend(
+    st: ManagedSessionState,
+    params: {
+      session_id: ID;
+      slot_id?: ID;
+      client_msg_id: string;
+      parts: ContentPart[];
+      command?: CommandInvocation;
+      delivery?: "auto" | "steer" | "queue";
+    },
+    signal: AbortSignal | undefined,
+  ): Promise<SendResult> {
+    if (params.slot_id) {
+      throw new AapError("unsupported_capability", "Antigravity subagent slots do not accept input");
+    }
+    const input: DispatchSendInput = {
+      session_id: st.sessionId,
+      client_msg_id: params.client_msg_id,
+      parts: params.parts,
+      ...(params.command ? { command: params.command } : {}),
+    };
+    const delivery = params.delivery ?? "auto";
+    if (delivery === "queue") return this.enqueue(st, input);
+    if (delivery === "steer") {
+      if (!st.running) throw new AapError("invalid_argument", "Cannot steer: no active turn");
+      return this.steer(st, input, signal);
+    }
+    if (st.running) return this.steer(st, input, signal);
+    return this.startTurn(st, input, signal);
+  }
+
+  protected enqueue(st: ManagedSessionState, input: DispatchSendInput): SendResult {
+    const id = `q_${randomUUID()}`;
+    const queued: QueuedMessage[] = [
+      ...this.engine.getQueued(st.sessionId),
+      {
+        id,
+        client_msg_id: input.client_msg_id,
+        parts: input.parts,
+        ...(input.command ? { command: input.command } : {}),
+        created_at: new Date().toISOString(),
+      },
+    ];
+    this.engine.setQueued(st.sessionId, queued);
+    return { outcome: "queued", queue_id: id };
+  }
+
+  protected async steer(
+    st: ManagedSessionState,
+    input: DispatchSendInput,
+    signal: AbortSignal | undefined,
+  ): Promise<SendResult> {
+    const acc = st.activeTurn;
+    if (!acc) throw new AapError("invalid_argument", "Cannot steer: no active turn");
+    const worker = await this.pool.ensureWorker(st.appDataDir, st.agentPersona);
+    const blocks = await aapPartsToAgyPrompt(input.parts, input.command);
+    const itemId = `usr_${randomUUID()}`;
+    const seq = this.engine.allocateItemSeq(st.sessionId, acc.turnId);
+    this.engine.upsertItem(st.sessionId, acc.turnId, {
+      id: itemId,
+      seq,
+      type: "user",
+      client_msg_id: input.client_msg_id,
+      ...(input.command ? { command: input.command } : {}),
+      parts: input.parts,
+    });
+    acc.pendingLiveUserEchoItemIds.push(itemId);
+    try {
+      await this.rpcRequest(worker, "_session/steering", { sessionId: st.sessionId, prompt: blocks }, signal);
+    } catch (err) {
+      acc.pendingLiveUserEchoItemIds = acc.pendingLiveUserEchoItemIds.filter((id) => id !== itemId);
+      throw err;
+    }
+    return { outcome: "steered", turn_id: acc.turnId, item_id: itemId };
+  }
+
+  protected async startTurn(
+    st: ManagedSessionState,
+    input: DispatchSendInput,
+    _signal?: AbortSignal,
+  ): Promise<SendResult> {
+    const worker = await this.pool.ensureWorker(st.appDataDir, st.agentPersona);
+    const blocks = await aapPartsToAgyPrompt(input.parts, input.command);
+    const seq = this.engine.allocateTurnSeq(st.sessionId);
+    const turnId = `turn_${seq}`;
+    const now = new Date().toISOString();
+    this.engine.upsertTurn(st.sessionId, { id: turnId, seq, status: "running", started_at: now, items: [] });
+    const itemSeq = this.engine.allocateItemSeq(st.sessionId, turnId);
+    const userItemId = `usr_${randomUUID()}`;
+    this.engine.upsertItem(st.sessionId, turnId, {
+      id: userItemId,
+      seq: itemSeq,
+      type: "user",
+      client_msg_id: input.client_msg_id,
+      ...(input.command ? { command: input.command } : {}),
+      parts: input.parts,
+    });
+
+    const acc = this.newAccumulator(turnId);
+    acc.activeUserItemId = userItemId;
+    acc.pendingLiveUserEchoItemIds.push(userItemId);
+    st.activeTurn = acc;
+    st.activePrompts.add(turnId);
+    st.running = true;
+    this.persistSessionHeader(st, undefined, "running");
+
+    void worker.rpc.request<AgyPromptResult>("session/prompt", { sessionId: st.sessionId, prompt: blocks }).then(
+      (res) => {
+        try {
+          this.settlePrompt(st, turnId, res);
+        } catch {
+          // Never let a settled prompt tear down the notification pipeline.
+        }
+      },
+      (err: unknown) => {
+        try {
+          this.failPrompt(st, turnId, err);
+        } catch {
+          // Same: keep the session reachable even if bookkeeping fails.
+        }
+      },
+    );
+
+    return { outcome: "started", turn_id: turnId, item_id: userItemId };
+  }
+
+  protected settlePrompt(st: ManagedSessionState, turnId: ID, res: AgyPromptResult | undefined): void {
+    st.activePrompts.delete(turnId);
+    this.applyPromptUsage(st.sessionId, res?.usage);
+    if (st.activeTurn?.turnId !== turnId) return;
+    if (st.activePrompts.size > 0) return;
+    const stopReason = typeof res?.stopReason === "string" ? res.stopReason : undefined;
+    this.finishTurn(st, stopReason);
+  }
+
+  protected finishTurn(st: ManagedSessionState, stopReason?: string): void {
+    const acc = st.activeTurn;
+    st.activeTurn = null;
+    if (acc) {
+      const turn = this.engine.getTurn(st.sessionId, acc.turnId);
+      if (turn && turn.status === "running") {
+        const cancelled = stopReason === "cancelled" || stopReason === "canceled";
+        this.engine.upsertTurn(st.sessionId, {
+          ...turn,
+          status: cancelled ? "interrupted" : "completed",
+          ended_at: new Date().toISOString(),
+        });
+      }
+    }
+    st.running = false;
+    this.cancelPendingInteractions(st.sessionId);
+    this.persistSessionHeader(st, undefined, "idle");
+    void this.drainQueue(st);
+  }
+
+  protected failPrompt(st: ManagedSessionState, turnId: ID, err: unknown): void {
+    st.activePrompts.delete(turnId);
+    if (st.activeTurn?.turnId !== turnId) return;
+    const acc = st.activeTurn;
+    st.activeTurn = null;
+    const mapped = agyErrorToAapError(err);
+    if (mapped.code === "unauthenticated") {
+      this.authenticated = false;
+      this.syncAgentDescriptor();
+    }
+    if (acc) {
+      const turn = this.engine.getTurn(st.sessionId, acc.turnId);
+      if (turn) {
+        const cancelled = mapped.code === "cancelled";
+        this.engine.upsertTurn(st.sessionId, {
+          ...turn,
+          status: cancelled ? "interrupted" : "error",
+          ended_at: new Date().toISOString(),
+          ...(cancelled ? {} : { error: classifyAgyDomainError(err) }),
+        });
+      }
+    }
+    st.running = false;
+    this.cancelPendingInteractions(st.sessionId);
+    this.persistSessionHeader(st, undefined, "idle");
+    void this.drainQueue(st);
+  }
+
+  protected async drainQueue(st: ManagedSessionState): Promise<void> {
+    if (st.running) return;
+    const queued = this.engine.getQueued(st.sessionId);
+    const next = queued[0];
+    if (!next) return;
+    this.engine.setQueued(st.sessionId, queued.slice(1));
+    try {
+      await this.startTurn(
+        st,
+        {
+          session_id: st.sessionId,
+          client_msg_id: next.client_msg_id ?? next.id,
+          parts: next.parts,
+          ...(next.command ? { command: next.command } : {}),
+        },
+        undefined,
+      );
+    } catch (err) {
+      // Put the message back and surface a visible notice instead of silently dropping it.
+      this.engine.setQueued(st.sessionId, [next, ...this.engine.getQueued(st.sessionId)]);
+      const mapped = agyErrorToAapError(err);
+      const seq = this.engine.allocateTurnSeq(st.sessionId);
+      const turnId = `turn_${seq}`;
+      const now = new Date().toISOString();
+      this.engine.upsertTurn(st.sessionId, {
+        id: turnId,
+        seq,
+        status: "error",
+        started_at: now,
+        ended_at: now,
+        error: classifyAgyDomainError(err),
+        items: [],
+      });
+      const itemSeq = this.engine.allocateItemSeq(st.sessionId, turnId);
+      this.engine.upsertItem(st.sessionId, turnId, {
+        id: `notice_${turnId}`,
+        seq: itemSeq,
+        type: "notice",
+        kind: "queue_error",
+        title: "Queued message not delivered",
+        detail: mapped.message,
+      });
+      this.persistSessionHeader(st);
+    }
+  }
+
+  async cancelQueued(params: { session_id: ID; queue_id: ID }, _ctx: CallOptions): Promise<{ ok: true }> {
+    const queued = this.engine.getQueued(params.session_id);
+    const next = queued.filter((item) => item.id !== params.queue_id);
+    if (next.length === queued.length) {
+      throw new AapError("not_found", `Queued message not found: ${params.queue_id}`);
+    }
+    this.engine.setQueued(params.session_id, next);
+    return { ok: true };
+  }
+
+  async promoteQueued(
+    params: { session_id: ID; queue_id: ID; mode: "steer" | "interrupt_and_send" },
+    ctx: CallOptions,
+  ): Promise<SendResult> {
+    const st = await this.ensureHydrated(params.session_id, ctx.signal);
+    const queued = this.engine.getQueued(st.sessionId);
+    const index = queued.findIndex((item) => item.id === params.queue_id);
+    if (index === -1) throw new AapError("not_found", `Queued message not found: ${params.queue_id}`);
+    const message = queued[index]!;
+    this.engine.setQueued(
+      st.sessionId,
+      queued.filter((_, idx) => idx !== index),
+    );
+    const input: DispatchSendInput = {
+      session_id: st.sessionId,
+      client_msg_id: message.client_msg_id ?? message.id,
+      parts: message.parts,
+      ...(message.command ? { command: message.command } : {}),
+    };
+    if (params.mode === "steer") {
+      if (!st.running) return this.startTurn(st, input, ctx.signal);
+      return this.steer(st, input, ctx.signal);
+    }
+    if (st.running) await this.interruptInternal(st);
+    return this.startTurn(st, input, ctx.signal);
+  }
+
+  async interrupt(params: { session_id: ID; slot_id?: ID }, ctx: CallOptions): Promise<{ ok: true }> {
+    const st = await this.ensureHydrated(params.session_id, ctx.signal);
+    if (params.slot_id) {
+      throw new AapError(
+        "unsupported_capability",
+        "Antigravity can only interrupt the whole session, not an individual subagent slot",
+      );
+    }
+    await this.interruptInternal(st);
+    return { ok: true };
+  }
+
+  protected async interruptInternal(st: ManagedSessionState): Promise<void> {
+    const worker = await this.pool.ensureWorker(st.appDataDir, st.agentPersona);
+    if (!worker.rpc.isClosed) {
+      try {
+        worker.rpc.notify("session/cancel", { sessionId: st.sessionId });
+      } catch {
+        // Connection already gone; the prompt promise rejects on its own.
+      }
+    }
+    this.cancelPendingInteractions(st.sessionId);
+    if (st.activeTurn) {
+      const turn = this.engine.getTurn(st.sessionId, st.activeTurn.turnId);
+      if (turn && turn.status === "running") {
+        this.engine.upsertTurn(st.sessionId, {
+          ...turn,
+          status: "interrupted",
+          ended_at: new Date().toISOString(),
+        });
+      }
+      st.activeTurn = null;
+    }
+    st.activePrompts.clear();
+    st.running = false;
+    this.persistSessionHeader(st, undefined, "idle");
+  }
+
+  // ── AapHandler: selections, commands, interactions ──────────────────────────────────────────
+
+  async setSelections(
+    params: { session_id: ID; values: Record<string, SelectionValue> },
+    ctx: CallOptions,
+  ): Promise<{ selections: Selection[] }> {
+    const st = await this.ensureHydrated(params.session_id, ctx.signal);
+    await this.applySelectionMap(st, params.values, ctx.signal);
+    return { selections: this.engine.getSession(st.sessionId).selections };
+  }
+
+  async runCommand(
+    params: { session_id: ID; command_id: string; args?: string },
+    ctx: CallOptions,
+  ): Promise<{ notice?: string }> {
+    const st = await this.ensureHydrated(params.session_id, ctx.signal);
+    if (st.running) {
+      throw new AapError("busy", "A turn is running; wait for it to finish before running a command");
+    }
+    const definitions = st.commands.length > 0 ? st.commands : [...DEFAULT_AGY_COMMANDS];
+    const command = definitions.find((c) => c.id === params.command_id || c.name === params.command_id);
+    if (!command) {
+      throw new AapError(
+        "invalid_argument",
+        `Unknown command: ${params.command_id}. Available: ${definitions.map((c) => c.name).join(", ")}`,
+      );
+    }
+    if (command.execution !== "turn") {
+      throw new AapError("unsupported_capability", `Command ${command.name} is not a turn command`);
+    }
+    await this.startTurn(
+      st,
+      {
+        session_id: st.sessionId,
+        client_msg_id: `cmd_${randomUUID()}`,
+        parts: [],
+        command: {
+          id: command.id,
+          name: command.name,
+          ...(params.args?.trim() ? { args: params.args.trim() } : {}),
+        },
+      },
+      ctx.signal,
+    );
+    return {};
+  }
+
+  async interact(
+    params: { session_id: ID; interaction_id: ID; action_id: string; input?: unknown },
+    _ctx: CallOptions,
+  ): Promise<{ resolved: boolean }> {
+    const pending = this.pendingInteractions.get(params.interaction_id);
+    if (!pending) {
+      const known = this.engine.hasSession(params.session_id)
+        ? this.engine.getInteraction(params.session_id, params.interaction_id)
+        : undefined;
+      if (known) {
+        throw new AapError(
+          "internal",
+          `Interaction ${params.interaction_id} is registered but has no pending runtime request`,
+        );
+      }
+      throw new AapError("not_found", `Interaction not found: ${params.interaction_id}`);
+    }
+    if (pending.sessionId !== params.session_id) {
+      throw new AapError("invalid_argument", `Interaction ${params.interaction_id} belongs to another session`);
+    }
+
+    const interaction = this.engine.getInteraction(params.session_id, params.interaction_id);
+    let result: unknown;
+    if (pending.kind === "permission") {
+      if (interaction && !interaction.actions.some((action) => action.id === params.action_id)) {
+        throw new AapError("invalid_argument", `Unknown permission option: ${params.action_id}`);
+      }
+      result = { outcome: { outcome: "selected", optionId: params.action_id } };
+    } else {
+      const action = interaction?.actions.find((entry) => entry.id === params.action_id);
+      if (interaction && !action) {
+        throw new AapError("invalid_argument", `Unknown interaction action: ${params.action_id}`);
+      }
+      if (params.action_id === "decline") {
+        result = { action: "decline" };
+      } else if (action?.kind === "form") {
+        result = { action: "accept", content: isRecord(params.input) ? params.input : {} };
+      } else {
+        result = { action: "accept" };
+      }
+    }
+
+    // First responder wins: throws `interaction_closed` if a concurrent caller already answered.
+    this.engine.closeInteraction(params.session_id, params.interaction_id);
+    pending.resolveRpc(result);
+    return { resolved: true };
+  }
+  async getSlot(params: { session_id: ID; slot_id: ID; max_turns?: number }, ctx: CallOptions): Promise<SlotSnapshot> {
+    const st = await this.ensureHydrated(params.session_id, ctx.signal);
+    return this.engine.getSlotSnapshot(st.sessionId, params.slot_id, params.max_turns ?? 50);
+  }
+
+  async *watchSlot(
+    params: { session_id: ID; slot_id: ID; max_turns?: number },
+    ctx: CallOptions,
+  ): AsyncIterable<SlotWatchEvent> {
+    const st = await this.ensureHydrated(params.session_id, ctx.signal);
+    this.startSlotWatcher(st);
+    try {
+      yield* this.engine.watchSlot(st.sessionId, params.slot_id, params.max_turns ?? 50, ctx.signal);
+    } finally {
+      this.stopSlotWatcher(st);
+    }
+  }
+
+  protected handleWorkerNotification(_worker: AgyWorkerInstance, method: string, params: unknown): void {
+    if (method === "session/update" && isRecord(params)) {
+      const sid = typeof params.sessionId === "string" ? params.sessionId : undefined;
+      const update = params.update as AgySessionUpdatePayload | undefined;
+      if (!sid || !update || typeof update.sessionUpdate !== "string") return;
+
+      const parentId =
+        (typeof params.parentSessionId === "string" ? params.parentSessionId : undefined) ??
+        this.subagentParentMap.get(sid);
+      if (parentId && parentId !== sid) {
+        this.subagentParentMap.set(sid, parentId);
+        const parentSt = this.managedSessions.get(parentId);
+        if (parentSt) this.applyUpdateToTarget(parentSt, update, this.slotIdForChild(sid));
+        return;
+      }
+
+      const st = this.managedSessions.get(sid);
+      if (st) this.applyUpdateToTarget(st, update, undefined);
+      return;
+    }
+
+    if (method === "auth/status_update" && isRecord(params)) {
+      if (typeof params.state === "string") this.authenticated = params.state === "authenticated";
+      if (typeof params.account_label === "string") this.accountLabel = params.account_label;
+      this.syncAgentDescriptor();
+    }
+  }
+
+  protected slotIdForChild(childSessionId: string): ID {
+    return `subagent:${childSessionId}`;
+  }
+
+  protected async handleReverseRequest(
+    _worker: AgyWorkerInstance,
+    method: string,
+    params: unknown,
+    ctx: AgyReverseRequestContext,
+  ): Promise<unknown> {
+    if (method === "session/request_permission") {
+      const req = params as AgyRequestPermissionParams;
+      if (!isRecord(req) || typeof req.sessionId !== "string") {
+        throw new JsonRpcRemoteError({ code: -32602, message: "session/request_permission requires sessionId" });
+      }
+      const parentId = this.subagentParentMap.get(req.sessionId);
+      const targetSessionId = parentId ?? req.sessionId;
+      const slotId = parentId ? this.slotIdForChild(req.sessionId) : undefined;
+      const st = this.managedSessions.get(targetSessionId);
+      if (!st) return { outcome: { outcome: "cancelled" } };
+
+      const interactionId = `perm_${randomUUID()}`;
+      const interaction = mapPermissionRequestToInteraction(interactionId, req, {
+        ...(slotId ? { slotId } : {}),
+        ...(slotId
+          ? { turnId: st.subagentTurns.get(slotId)?.turnId }
+          : st.activeTurn
+            ? { turnId: st.activeTurn.turnId }
+            : {}),
+      });
+
+      return new Promise<unknown>((resolve) => {
+        const finish = (result: unknown) => {
+          if (!this.pendingInteractions.delete(interactionId)) return;
+          try {
+            this.engine.closeInteraction(targetSessionId, interactionId);
+          } catch {
+            // Already closed by another responder (e.g. adapter shutdown).
+          }
+          ctx.signal.removeEventListener("abort", onAbort);
+          resolve(result);
+        };
+        const onAbort = () => finish({ outcome: { outcome: "cancelled" } });
+        ctx.signal.addEventListener("abort", onAbort, { once: true });
+        this.pendingInteractions.set(interactionId, {
+          sessionId: targetSessionId,
+          kind: "permission",
+          resolveRpc: finish,
+        });
+        try {
+          this.engine.putInteraction(targetSessionId, interaction);
+        } catch {
+          this.pendingInteractions.delete(interactionId);
+          ctx.signal.removeEventListener("abort", onAbort);
+          resolve({ outcome: { outcome: "cancelled" } });
+        }
+      });
+    }
+
+    if (method === "elicitation/create") {
+      const req = params as AgyElicitationParams;
+      if (!isRecord(req) || typeof req.message !== "string") {
+        throw new JsonRpcRemoteError({ code: -32602, message: "elicitation/create requires a message" });
+      }
+      const fallback =
+        [...this.managedSessions.values()].find((s) => s.running)?.sessionId ??
+        [...this.managedSessions.keys()][0];
+      const rawSid = typeof req.sessionId === "string" ? req.sessionId : fallback;
+      if (!rawSid) return { action: "cancel" };
+      const parentId = this.subagentParentMap.get(rawSid);
+      const targetSessionId = parentId ?? rawSid;
+      const slotId = parentId ? this.slotIdForChild(rawSid) : undefined;
+      const st = this.managedSessions.get(targetSessionId);
+      if (!st) return { action: "cancel" };
+
+      const interactionId = req.elicitationId?.trim() || `elic_${randomUUID()}`;
+      const interaction = mapElicitationToInteraction(interactionId, req, {
+        ...(slotId ? { slotId } : {}),
+        ...(slotId
+          ? { turnId: st.subagentTurns.get(slotId)?.turnId }
+          : st.activeTurn
+            ? { turnId: st.activeTurn.turnId }
+            : {}),
+      });
+
+      return new Promise<unknown>((resolve) => {
+        const finish = (result: unknown) => {
+          if (!this.pendingInteractions.delete(interactionId)) return;
+          try {
+            this.engine.closeInteraction(targetSessionId, interactionId);
+          } catch {
+            // Already closed by another responder.
+          }
+          ctx.signal.removeEventListener("abort", onAbort);
+          resolve(result);
+        };
+        const onAbort = () => finish({ action: "cancel" });
+        ctx.signal.addEventListener("abort", onAbort, { once: true });
+        this.pendingInteractions.set(interactionId, {
+          sessionId: targetSessionId,
+          kind: "elicitation",
+          resolveRpc: finish,
+        });
+        try {
+          this.engine.putInteraction(targetSessionId, interaction);
+        } catch {
+          this.pendingInteractions.delete(interactionId);
+          ctx.signal.removeEventListener("abort", onAbort);
+          resolve({ action: "cancel" });
+        }
+      });
+    }
+
+    throw new JsonRpcRemoteError({ code: -32601, message: `Unsupported reverse request: ${method}` });
+  }
+}
+
+export default AgyAgentAdapter;

@@ -1,0 +1,563 @@
+import assert from "node:assert/strict";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import os from "node:os";
+import * as path from "node:path";
+import { afterEach, describe, it } from "node:test";
+
+import type { CallOptions, ContentPart, Snapshot } from "@anywhere-labs/aap";
+import { AapError } from "@anywhere-labs/aap";
+
+import { AgyAgentAdapter, type AgyAdapterOptions } from "../src/adapter.js";
+import type { AgyCliRunner } from "../src/cli-runner.js";
+import { DEFAULT_SECONDARY_APP_DATA_DIR } from "../src/store.js";
+import { FakeAgy, FakeRpcError } from "./fake-agy.js";
+
+const ctx: CallOptions = { signal: new AbortController().signal };
+
+const cleanups: Array<() => Promise<void> | void> = [];
+
+afterEach(async () => {
+  while (cleanups.length > 0) {
+    const cleanup = cleanups.pop()!;
+    await cleanup();
+  }
+});
+
+function textPart(text: string): ContentPart {
+  return { type: "text", text };
+}
+
+async function waitFor<T>(
+  read: () => T | Promise<T>,
+  predicate: (value: T) => boolean,
+  label = "condition",
+  timeoutMs = 2000,
+): Promise<T> {
+  const started = Date.now();
+  for (;;) {
+    const value = await read();
+    if (predicate(value)) return value;
+    if (Date.now() - started > timeoutMs) throw new Error(`Timed out waiting for ${label}`);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+}
+
+function makeCli(overrides: Partial<AgyCliRunner> = {}): AgyCliRunner {
+  return {
+    listModels: async () => [
+      { modelId: "gemini-3-pro", displayName: "Gemini 3 Pro (High)" },
+      { modelId: "claude-sonnet-5-5", displayName: "Claude Sonnet 5.5 (High)" },
+    ],
+    listAgents: async () => [],
+    cleanConversation: async (sessionId) => ({ notice: `removed ${sessionId}` }),
+    compactConversationDb: async () => ({ notice: "compacted" }),
+    readUsage: async () => ({ status: "ok" }),
+    ...overrides,
+  };
+}
+
+interface Harness {
+  adapter: AgyAgentAdapter;
+  fake: FakeAgy;
+  geminiDir: string;
+  cwd: string;
+  cliCalls: {
+    cleanConversation: string[];
+    compactConversationDb: Array<{ sessionId: string; mode: string }>;
+  };
+}
+
+async function setup(options: { adapter?: Partial<AgyAdapterOptions>; cli?: Partial<AgyCliRunner> } = {}): Promise<Harness> {
+  const root = mkdtempSync(path.join(os.tmpdir(), "agy-adapter-"));
+  const geminiDir = path.join(root, "gemini");
+  const cwd = path.join(root, "cwd");
+  mkdirSync(geminiDir, { recursive: true });
+  mkdirSync(cwd, { recursive: true });
+
+  const fake = new FakeAgy();
+  const cliCalls = {
+    cleanConversation: [] as string[],
+    compactConversationDb: [] as Array<{ sessionId: string; mode: string }>,
+  };
+  const cli = makeCli({
+    cleanConversation: async (sessionId) => {
+      cliCalls.cleanConversation.push(sessionId);
+      return { notice: `removed ${sessionId}` };
+    },
+    compactConversationDb: async (sessionId, mode) => {
+      cliCalls.compactConversationDb.push({ sessionId, mode });
+      return { notice: "compacted" };
+    },
+    ...options.cli,
+  });
+
+  const adapter = await AgyAgentAdapter.connect({
+    geminiDir,
+    defaultCwd: cwd,
+    cliRunner: cli,
+    spawner: fake.spawner,
+    initTimeoutMs: 5_000,
+    ...options.adapter,
+  });
+
+  cleanups.push(async () => {
+    await adapter.close();
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  return { adapter, fake, geminiDir, cwd, cliCalls };
+}
+
+async function createTestSession(harness: Harness, title = "Test session"): Promise<string> {
+  const response = await harness.adapter.createSession({ cwd: harness.cwd, title }, ctx);
+  return response.session.id;
+}
+void createTestSession;
+
+describe("AgyAgentAdapter — agent descriptor & workers", () => {
+  it("initializes the primary CLI worker and advertises readiness", async () => {
+    const { adapter, fake, geminiDir } = await setup();
+
+    assert.equal(fake.peers.length, 1);
+    assert.equal(fake.primary().appDataDir, "antigravity-cli");
+    const args = fake.spawnedArgs[0]!;
+    assert.equal(args[0], "acp");
+    assert.deepEqual(args.slice(1, 3), ["--gemini-dir", geminiDir]);
+
+    const { agents } = await adapter.getAgents({}, ctx);
+    assert.equal(agents.length, 1);
+    assert.equal(agents[0]!.id, "antigravity");
+    assert.equal(agents[0]!.status, "ready");
+    assert.equal(agents[0]!.version, "1.2.3-test");
+    assert.deepEqual(agents[0]!.ext?.["agy/app_data_dirs"], ["antigravity-cli", DEFAULT_SECONDARY_APP_DATA_DIR]);
+  });
+
+  it("streams an agents snapshot first", async () => {
+    const { adapter } = await setup();
+    const iterator = adapter.watchAgents({}, ctx)[Symbol.asyncIterator]();
+    const first = await iterator.next();
+    assert.equal(first.done, false);
+    assert.equal((first.value as { type: string }).type, "agents_snapshot");
+    await iterator.return?.(undefined);
+  });
+});
+
+describe("AgyAgentAdapter — session creation", () => {
+  it("maps session/new config options into selections and persists the title annotation", async () => {
+    const { adapter, fake, geminiDir, cwd } = await setup();
+    const response = await adapter.createSession(
+      { cwd, title: "Native adapter", client_request_id: "req-1" },
+      ctx,
+    );
+
+    const [newSessionParams] = fake.primary().requestsOf("session/new");
+    assert.equal(newSessionParams!.cwd, realpathSync(cwd));
+
+    const session = response.session;
+    assert.equal(session.title, "Native adapter");
+    assert.equal(session.status, "idle");
+    const model = session.selections.find((selection) => selection.id === "model");
+    assert.equal(model?.value, "gemini-3-pro");
+    assert.deepEqual(
+      model?.options?.map((option) => option.value),
+      ["gemini-3-pro", "claude-sonnet-5-5"],
+    );
+    assert.ok(session.selections.some((selection) => selection.id === "mode"));
+    assert.ok(session.commands.some((command) => command.name === "compact"));
+
+    const annotation = await import("node:fs").then((fs) =>
+      fs.readFileSync(
+        path.join(geminiDir, "antigravity-cli", "annotations", `${session.id}.pbtxt`),
+        "utf8",
+      ),
+    );
+    assert.match(annotation, /"Native adapter"/u);
+  });
+
+  it("deduplicates createSession by client_request_id", async () => {
+    const { adapter, fake, cwd } = await setup();
+    const first = await adapter.createSession({ cwd, client_request_id: "same" }, ctx);
+    const second = await adapter.createSession({ cwd, client_request_id: "same" }, ctx);
+    assert.equal(first.session.id, second.session.id);
+    assert.equal(fake.primary().requestsOf("session/new").length, 1);
+  });
+
+  it("rejects a working directory that does not exist", async () => {
+    const { adapter, cwd } = await setup();
+    await assert.rejects(
+      adapter.createSession({ cwd: path.join(cwd, "missing") }, ctx),
+      (err: unknown) => err instanceof AapError && err.code === "invalid_argument",
+    );
+  });
+
+  it("renames via annotations without prompting the model", async () => {
+    const { adapter, fake, cwd } = await setup();
+    const sessionId = (await adapter.createSession({ cwd, title: "before" }, ctx)).session.id;
+
+    const renamed = await adapter.renameSession({ session_id: sessionId, title: "after" }, ctx);
+    assert.equal(renamed.session.title, "after");
+    assert.equal(fake.primary().requestsOf("session/prompt").length, 0);
+  });
+});
+
+describe("AgyAgentAdapter — turns & streaming", () => {
+  it("streams message/thinking/tool/plan updates into one completed turn", async () => {
+    const { adapter, fake, cwd } = await setup();
+    const session = await adapter.createSession({ cwd, title: "Stream" }, ctx);
+    const sessionId = session.session.id;
+
+    let releasePrompt!: (value: unknown) => void;
+    fake.primary().promptHandler = () => new Promise((resolve) => (releasePrompt = resolve));
+
+    const sent = await adapter.send(
+      { session_id: sessionId, client_msg_id: "m1", parts: [textPart("hello")] },
+      ctx,
+    );
+    assert.equal(sent.outcome, "started");
+    assert.equal(fake.primary().requestsOf("session/prompt").length, 1);
+
+    const peer = fake.primary();
+    peer.update(sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Hi " } });
+    peer.update(sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "there" } });
+    peer.update(sessionId, {
+      sessionUpdate: "agent_thought_chunk",
+      content: { type: "text", text: "thinking..." },
+    });
+    peer.update(sessionId, {
+      sessionUpdate: "tool_call",
+      toolCallId: "tc-1",
+      title: "Read file",
+      kind: "read",
+      status: "in_progress",
+    });
+    peer.update(sessionId, {
+      sessionUpdate: "tool_call_update",
+      toolCallId: "tc-1",
+      status: "completed",
+      rawOutput: "file contents",
+    });
+    peer.update(sessionId, {
+      sessionUpdate: "plan",
+      entries: [
+        { content: "Inspect repo", status: "completed" },
+        { content: "Implement adapter", status: "in_progress" },
+      ],
+    });
+
+    releasePrompt({ stopReason: "end_turn", usage: { inputTokens: 12, outputTokens: 7 } });
+
+    const snapshot = await waitFor(
+      () => adapter.getSnapshot({ session_id: sessionId }, ctx),
+      (value: Snapshot) => value.turns[0]?.status === "completed",
+      "turn completion",
+    );
+    const turn = snapshot.turns[0]!;
+    const types = turn.items.map((item) => item.type);
+    assert.deepEqual(types, ["user", "message", "thinking", "tool", "slot_ref"]);
+
+    const message = turn.items.find((item) => item.type === "message");
+    assert.ok(message && message.type === "message");
+    assert.deepEqual(message.parts, [textPart("Hi there")]);
+
+    const tool = turn.items.find((item) => item.type === "tool");
+    assert.ok(tool && tool.type === "tool");
+    assert.equal(tool.status, "completed");
+    assert.equal(tool.title, "Read file");
+
+    assert.equal(snapshot.session.status, "idle");
+    assert.equal(snapshot.session.usage?.output_tokens, 7);
+
+    const planSlot = await adapter.getSlot({ session_id: sessionId, slot_id: "plan_default" }, ctx);
+    assert.equal(planSlot.kind, "checklist");
+    if (planSlot.kind === "checklist") {
+      assert.deepEqual(
+        planSlot.entries.map((entry) => [entry.text, entry.status]),
+        [
+          ["Inspect repo", "completed"],
+          ["Implement adapter", "in_progress"],
+        ],
+      );
+    }
+  });
+
+  it("steers a running turn through _session/steering", async () => {
+    const { adapter, fake, cwd } = await setup();
+    const sessionId = (await adapter.createSession({ cwd, title: "Steer" }, ctx)).session.id;
+
+    let release!: (value: unknown) => void;
+    fake.primary().promptHandler = () => new Promise((resolve) => (release = resolve));
+    await adapter.send({ session_id: sessionId, client_msg_id: "m1", parts: [textPart("first")] }, ctx);
+
+    const steered = await adapter.send(
+      { session_id: sessionId, client_msg_id: "m2", parts: [textPart("redirect")] },
+      ctx,
+    );
+    assert.equal(steered.outcome, "steered");
+    const steering = fake.primary().requestsOf("_session/steering");
+    assert.equal(steering.length, 1);
+    assert.deepEqual(steering[0]!.prompt, [{ type: "text", text: "redirect" }]);
+
+    release({ stopReason: "end_turn" });
+    await waitFor(
+      () => adapter.getSnapshot({ session_id: sessionId }, ctx),
+      (value: Snapshot) => value.session.status === "idle",
+      "idle after steer",
+    );
+  });
+
+  it("queues a message and drains it after the active turn settles", async () => {
+    const { adapter, fake, cwd } = await setup();
+    const sessionId = (await adapter.createSession({ cwd, title: "Queue" }, ctx)).session.id;
+
+    const gates: Array<(value: unknown) => void> = [];
+    fake.primary().promptHandler = () => new Promise<void>((resolve) => gates.push(() => resolve(undefined)));
+
+    await adapter.send({ session_id: sessionId, client_msg_id: "m1", parts: [textPart("one")] }, ctx);
+    const queued = await adapter.send(
+      { session_id: sessionId, client_msg_id: "m2", parts: [textPart("two")], delivery: "queue" },
+      ctx,
+    );
+    assert.equal(queued.outcome, "queued");
+
+    const withQueued = await adapter.getSnapshot({ session_id: sessionId }, ctx);
+    assert.equal(withQueued.queued.length, 1);
+
+    gates[0]!(undefined);
+    await waitFor(
+      () => fake.primary().requestsOf("session/prompt").length,
+      (count) => count === 2,
+      "queued prompt dispatch",
+    );
+    const drained = await adapter.getSnapshot({ session_id: sessionId }, ctx);
+    assert.equal(drained.queued.length, 0);
+    assert.equal(drained.turns.length, 2);
+
+    gates[1]!(undefined);
+    await waitFor(
+      () => adapter.getSnapshot({ session_id: sessionId }, ctx),
+      (value: Snapshot) => value.session.status === "idle" && value.turns.every((turn) => turn.status !== "running"),
+      "queue drain completion",
+    );
+  });
+
+  it("interrupts the running turn with session/cancel", async () => {
+    const { adapter, fake, cwd } = await setup();
+    const sessionId = (await adapter.createSession({ cwd, title: "Interrupt" }, ctx)).session.id;
+
+    let release!: (value: unknown) => void;
+    fake.primary().promptHandler = () => new Promise((resolve) => (release = resolve));
+    await adapter.send({ session_id: sessionId, client_msg_id: "m1", parts: [textPart("work")] }, ctx);
+
+    await adapter.interrupt({ session_id: sessionId }, ctx);
+    assert.ok(fake.primary().hasNotification("session/cancel"));
+
+    const snapshot = await adapter.getSnapshot({ session_id: sessionId }, ctx);
+    assert.equal(snapshot.session.status, "idle");
+    assert.equal(snapshot.turns[0]!.status, "interrupted");
+
+    // A late prompt resolution must not rewrite the interrupted turn.
+    release({ stopReason: "end_turn" });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    const late = await adapter.getSnapshot({ session_id: sessionId }, ctx);
+    assert.equal(late.turns[0]!.status, "interrupted");
+    assert.equal(late.turns.length, 1);
+  });
+});
+
+describe("AgyAgentAdapter — interactions", () => {
+  it("surfaces request_permission and resolves it with the chosen option", async () => {
+    const { adapter, fake, cwd } = await setup();
+    const sessionId = (await adapter.createSession({ cwd, title: "Permissions" }, ctx)).session.id;
+
+    let release!: (value: unknown) => void;
+    fake.primary().promptHandler = () => new Promise((resolve) => (release = resolve));
+    await adapter.send({ session_id: sessionId, client_msg_id: "m1", parts: [textPart("write")] }, ctx);
+
+    const reverse = fake.primary().requestFromAgent("session/request_permission", {
+      sessionId,
+      title: "Write src/adapter.ts",
+      options: [
+        { optionId: "allow-once", name: "Allow once", kind: "allow_once" },
+        { optionId: "reject-once", name: "Reject", kind: "reject_once" },
+      ],
+    });
+
+    const snapshot = await waitFor(
+      () => adapter.getSnapshot({ session_id: sessionId }, ctx),
+      (value: Snapshot) => value.interactions.length === 1,
+      "pending permission interaction",
+    );
+    const interaction = snapshot.interactions[0]!;
+    const allowAction = interaction.actions.find((action) => action.id === "allow-once");
+    assert.ok(allowAction);
+
+    const result = await adapter.interact(
+      { session_id: sessionId, interaction_id: interaction.id, action_id: allowAction.id },
+      ctx,
+    );
+    assert.equal(result.resolved, true);
+
+    const response = (await reverse) as { outcome: { outcome: string; optionId?: string } };
+    assert.deepEqual(response.outcome, { outcome: "selected", optionId: "allow-once" });
+
+    const after = await adapter.getSnapshot({ session_id: sessionId }, ctx);
+    assert.equal(after.interactions.length, 0);
+
+    release({ stopReason: "end_turn" });
+  });
+
+  it("rejects an unknown interaction action", async () => {
+    const { adapter, fake, cwd } = await setup();
+    const sessionId = (await adapter.createSession({ cwd, title: "Bad action" }, ctx)).session.id;
+    let release!: (value: unknown) => void;
+    fake.primary().promptHandler = () => new Promise((resolve) => (release = resolve));
+    await adapter.send({ session_id: sessionId, client_msg_id: "m1", parts: [textPart("x")] }, ctx);
+
+    const reverse = fake.primary().requestFromAgent("session/request_permission", {
+      sessionId,
+      options: [{ optionId: "allow-once", name: "Allow once", kind: "allow_once" }],
+    });
+
+    const snapshot = await waitFor(
+      () => adapter.getSnapshot({ session_id: sessionId }, ctx),
+      (value: Snapshot) => value.interactions.length === 1,
+      "permission interaction",
+    );
+
+    await assert.rejects(
+      adapter.interact(
+        { session_id: sessionId, interaction_id: snapshot.interactions[0]!.id, action_id: "not-an-action" },
+        ctx,
+      ),
+      (err: unknown) => err instanceof AapError && err.code === "invalid_argument",
+    );
+
+    // The request still needs an answer so the fake peer does not hang.
+    await adapter.interact(
+      {
+        session_id: sessionId,
+        interaction_id: snapshot.interactions[0]!.id,
+        action_id: "allow-once",
+      },
+      ctx,
+    );
+    await reverse;
+    release({ stopReason: "end_turn" });
+  });
+});
+
+describe("AgyAgentAdapter — selections, actions, fork", () => {
+  it("changes the model through set_config_option and rejects unknown values", async () => {
+    const { adapter, fake, cwd } = await setup();
+    const sessionId = (await adapter.createSession({ cwd, title: "Selections" }, ctx)).session.id;
+
+    const { selections } = await adapter.setSelections(
+      { session_id: sessionId, values: { model: "claude-sonnet-5-5" } },
+      ctx,
+    );
+    assert.equal(selections.find((selection) => selection.id === "model")?.value, "claude-sonnet-5-5");
+    const [optionParams] = fake.primary().requestsOf("session/set_config_option");
+    assert.deepEqual(optionParams, {
+      sessionId,
+      configId: "model",
+      value: "claude-sonnet-5-5",
+    });
+
+    await assert.rejects(
+      adapter.setSelections({ session_id: sessionId, values: { model: "no-such-model" } }, ctx),
+      (err: unknown) => err instanceof AapError && err.code === "invalid_argument",
+    );
+  });
+
+  it("falls back to session/set_model when set_config_option is unsupported", async () => {
+    const { adapter, fake, cwd } = await setup();
+    const sessionId = (await adapter.createSession({ cwd, title: "Legacy model" }, ctx)).session.id;
+    fake.primary().on("session/set_config_option", () => {
+      throw new FakeRpcError(-32601, "Method not found");
+    });
+
+    await adapter.setSelections({ session_id: sessionId, values: { model: "claude-sonnet-5-5" } }, ctx);
+    const [setModelParams] = fake.primary().requestsOf("session/set_model");
+    assert.deepEqual(setModelParams, { sessionId, modelId: "claude-sonnet-5-5" });
+  });
+
+  it("forks at the latest turn and refuses turn-level rewinds", async () => {
+    const { adapter, fake, cwd } = await setup();
+    const sessionId = (await adapter.createSession({ cwd, title: "Fork" }, ctx)).session.id;
+
+    const forked = await adapter.forkSession({ session_id: sessionId, title: "Fork branch" }, ctx);
+    assert.notEqual(forked.session.id, sessionId);
+    assert.equal(forked.session.title, "Fork branch");
+    assert.equal(fake.primary().requestsOf("session/fork").length, 1);
+
+    await assert.rejects(
+      adapter.forkSession({ session_id: sessionId, upto_turn_id: "turn_1" }, ctx),
+      (err: unknown) => err instanceof AapError && err.code === "unsupported_capability",
+    );
+    await assert.rejects(
+      adapter.rewindSession({ session_id: sessionId, after_turn_id: null }, ctx),
+      (err: unknown) => err instanceof AapError && err.code === "unsupported_capability",
+    );
+    const session = await adapter.getSession({ session_id: sessionId }, ctx);
+    assert.equal(session.session.capabilities.rewind.available, false);
+  });
+
+  it("deletes through the CLI and removes the session from listings", async () => {
+    const { adapter, cliCalls, cwd } = await setup();
+    const sessionId = (await adapter.createSession({ cwd, title: "Delete me" }, ctx)).session.id;
+
+    const result = await adapter.deleteSession({ session_id: sessionId }, ctx);
+    assert.deepEqual(result, { ok: true });
+    assert.deepEqual(cliCalls.cleanConversation, [sessionId]);
+
+    const listed = await adapter.getSessions({}, ctx);
+    assert.ok(!listed.sessions.some((session) => session.id === sessionId));
+    await assert.rejects(
+      adapter.getSession({ session_id: sessionId }, ctx),
+      (err: unknown) => err instanceof AapError && err.code === "not_found",
+    );
+  });
+});
+
+describe("AgyAgentAdapter — hydration", () => {
+  it("falls back to transcript.jsonl when session/load fails", async () => {
+    const { adapter, fake, geminiDir } = await setup();
+    fake.primary().on("session/load", () => {
+      throw new FakeRpcError(-32603, "conversation is open in Antigravity");
+    });
+
+    const sessionId = "11111111-2222-3333-4444-555555555555";
+    const appDir = path.join(geminiDir, "antigravity-cli");
+    mkdirSync(path.join(appDir, "conversations"), { recursive: true });
+    writeFileSync(path.join(appDir, "conversations", `${sessionId}.pb`), "");
+    const logDir = path.join(appDir, "brain", sessionId, ".system_generated", "logs");
+    mkdirSync(logDir, { recursive: true });
+    writeFileSync(
+      path.join(logDir, "transcript.jsonl"),
+      [
+        JSON.stringify({
+          step_index: 0,
+          type: "USER_INPUT",
+          content: "please refactor the adapter",
+          created_at: "2026-12-01T10:00:00.000Z",
+        }),
+        JSON.stringify({
+          step_index: 1,
+          type: "PLANNER_RESPONSE",
+          content: "Done: the adapter is refactored.",
+          created_at: "2026-12-01T10:00:05.000Z",
+        }),
+      ].join("\n"),
+    );
+
+    const listed = await adapter.getSessions({}, ctx);
+    assert.ok(listed.sessions.some((session) => session.id === sessionId));
+
+    const snapshot = await adapter.getSnapshot({ session_id: sessionId }, ctx);
+    assert.equal(snapshot.session.ext?.["agy/hydrated_from"], "transcript");
+    assert.equal(snapshot.turns.length, 1);
+    const items = snapshot.turns[0]!.items;
+    assert.equal(items[0]!.type, "user");
+    assert.equal(snapshot.load.state, "ready");
+  });
+});
