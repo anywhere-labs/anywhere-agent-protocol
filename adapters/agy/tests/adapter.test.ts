@@ -564,7 +564,7 @@ describe("AgyAgentAdapter — hydration", () => {
     assert.equal(snapshot.load.state, "ready");
   });
 
-  it("lists background task logs as slots without piling them onto the timeline", async () => {
+  it("lists background task logs and artifacts as slots without piling them onto the timeline", async () => {
     const { adapter, fake, geminiDir } = await setup();
     fake.primary().on("session/load", () => {
       throw new FakeRpcError(-32603, "conversation is open in Antigravity");
@@ -596,6 +596,7 @@ describe("AgyAgentAdapter — hydration", () => {
     const tasksDir = path.join(appDir, "brain", sessionId, ".system_generated", "tasks");
     mkdirSync(tasksDir, { recursive: true });
     writeFileSync(path.join(tasksDir, "task-1.log"), "command output\n");
+    writeFileSync(path.join(appDir, "brain", sessionId, "report.md"), "# Report\n\nbody\n");
 
     const snapshot = await adapter.getSnapshot({ session_id: sessionId }, ctx);
     assert.ok(
@@ -608,6 +609,17 @@ describe("AgyAgentAdapter — hydration", () => {
       ),
       false,
       "no slot_ref item points the timeline at the background log",
+    );
+    assert.ok(
+      snapshot.slots.some((slot) => slot.id === "artifact:report.md" && slot.kind === "document"),
+      "the artifact slot stays available in the slot panel",
+    );
+    assert.equal(
+      snapshot.turns.some((turn) =>
+        turn.items.some((item) => item.type === "slot_ref" && item.slot_id === "artifact:report.md"),
+      ),
+      false,
+      "no slot_ref item piles an artifact onto the latest turn",
     );
   });
 });

@@ -827,10 +827,11 @@ export class AgyAgentAdapter implements AapHandler {
     const existing = new Set(this.engine.getSnapshot(st.sessionId, 0).slots.map((s) => s.id));
 
     for (const doc of slots.documents) {
+      // Artifacts already surface through the agent's own messages (the transcript mentions each one as it is produced).
+      // A `slot_ref` per document would pile every artifact ever written onto whichever turn was latest at hydration
+      // time, reading as "运行了 artifact" in a turn that produced none of them. The slot itself is still materialized
+      // so the slot panel can list and open it.
       this.engine.upsertDocumentSlot(st.sessionId, doc.summary, doc.mimeType, doc.content);
-      if (!existing.has(doc.summary.id)) {
-        this.ensureSlotRef(st, doc.summary.id, doc.summary.title, doc.summary.role);
-      }
     }
     for (const log of slots.logs) {
       // Log slots stay available in the slot panel; attaching a `slot_ref` per background task log would flood the
