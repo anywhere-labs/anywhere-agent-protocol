@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import * as path from "node:path";
@@ -742,5 +743,51 @@ describe("AgyAgentAdapter — pre-session model catalog", () => {
       false,
       "no probe worker is needed once a real session reported the catalog",
     );
+  });
+});
+
+describe("AgyAgentAdapter — catalog disk cache", () => {
+  it("serves the last catalog after a restart without a probe or CLI call", async () => {
+    const cacheRoot = mkdtempSync(path.join(os.tmpdir(), "agy-catalog-cache-"));
+    const geminiDir = path.join(cacheRoot, "gemini");
+    mkdirSync(geminiDir, { recursive: true });
+    const digest = createHash("sha256").update(`${geminiDir}\u0000antigravity`).digest("hex").slice(0, 16);
+    const cacheFile = path.join(os.tmpdir(), `aa-agy-model-catalog-${digest}.json`);
+    writeFileSync(
+      cacheFile,
+      JSON.stringify({
+        at: new Date().toISOString(),
+        families: [
+          {
+            id: "gemini-4-neon",
+            name: "Gemini 4 Neon",
+            thoughtLevels: ["low", "medium", "high", "xhigh"],
+            defaultThoughtLevel: "medium",
+          },
+        ],
+      }),
+    );
+    cleanups.push(() => {
+      rmSync(cacheFile, { force: true });
+      rmSync(cacheRoot, { recursive: true, force: true });
+    });
+
+    let cliModelCalls = 0;
+    const { adapter, fake } = await setup({
+      adapter: { geminiDir },
+      cli: {
+        listModels: async () => {
+          cliModelCalls += 1;
+          return [];
+        },
+      },
+    });
+
+    const res = await adapter.inspectContext({}, ctx);
+    const model = res.selections.find((selection) => selection.id === "model");
+    assert.ok(model);
+    assert.deepEqual(model.options?.map((option) => option.value), ["gemini-4-neon"]);
+    assert.equal(cliModelCalls, 0);
+    assert.equal(fake.peers.some((peer) => peer.appDataDir === "antigravity-catalog-probe"), false);
   });
 });

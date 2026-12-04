@@ -1,5 +1,5 @@
-import { randomUUID } from "node:crypto";
-import { existsSync, realpathSync } from "node:fs";
+import { createHash, randomUUID } from "node:crypto";
+import { existsSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import * as path from "node:path";
 
@@ -284,6 +284,8 @@ export class AgyAgentAdapter implements AapHandler {
   protected catalogModels: { at: number; families: AgyModelFamily[] } | null = null;
   protected catalogAgents: { at: number; agents: AgyCustomAgentEntry[] } | null = null;
   protected catalogProbeInflight: Promise<AgyModelFamily[] | undefined> | null = null;
+  /** Cross-restart copy of the last known model catalog, so the first inspect after a restart needs no probe. */
+  private readonly catalogCacheFile: string;
   protected refreshing: Promise<void> | null = null;
 
   protected constructor(protected readonly options: AgyAdapterOptions) {
@@ -297,6 +299,9 @@ export class AgyAgentAdapter implements AapHandler {
     // The catalog only changes when the account gains or loses models; fetching it costs a network
     // round trip or a language-server start, so keep it for minutes, not seconds.
     this.catalogCacheTtlMs = options.catalogCacheTtlMs ?? 10 * 60_000;
+    const digest = createHash("sha256").update(`${this.geminiDir}\u0000${this.agentId}`).digest("hex").slice(0, 16);
+    this.catalogCacheFile = path.join(os.tmpdir(), `aa-agy-model-catalog-${digest}.json`);
+    this.loadCatalogCache();
     const agyCommand = options.agyCommand ?? process.env.AGY_BIN ?? "agy";
     this.cli = options.cliRunner ?? createProcessAgyCliRunner(agyCommand, { env: options.env });
     this.pool = new AgyWorkerPool({
@@ -415,11 +420,13 @@ export class AgyAgentAdapter implements AapHandler {
     const probed = await this.probeCatalogModels();
     if (probed && probed.length > 0) {
       this.catalogModels = { at: Date.now(), families: probed };
+      this.persistCatalogCache();
       return;
     }
     try {
       const models = await this.cli.listModels(signal);
       this.catalogModels = { at: Date.now(), families: groupAgyModelFamilies(models) };
+      this.persistCatalogCache();
     } catch (err) {
       if (err instanceof AapError && err.code === "cancelled") throw err;
       if (!this.catalogModels) this.catalogModels = { at: Date.now(), families: [] };
@@ -442,6 +449,36 @@ export class AgyAgentAdapter implements AapHandler {
       at: Date.now(),
       families: groupAgyModelFamilies(models.map((m) => ({ modelId: m.modelId, displayName: m.name }))),
     };
+    this.persistCatalogCache();
+  }
+
+  /**
+   * The catalog is stable for hours; a small file in the system temp dir keeps the first inspect
+   * after a connector restart instant instead of paying a language-server start again.
+   */
+  private loadCatalogCache(): void {
+    try {
+      const raw = JSON.parse(readFileSync(this.catalogCacheFile, "utf8")) as { at?: unknown; families?: unknown };
+      if (typeof raw.at !== "string" || !Array.isArray(raw.families) || raw.families.length === 0) return;
+      const at = Date.parse(raw.at);
+      // A week-old catalog may list models the account no longer has; let the probe rebuild it instead.
+      if (!Number.isFinite(at) || Date.now() - at > 7 * 24 * 60 * 60_000) return;
+      this.catalogModels = { at, families: raw.families as AgyModelFamily[] };
+    } catch {
+      // no cache yet (or unreadable): the probe will fill it
+    }
+  }
+
+  private persistCatalogCache(): void {
+    if (!this.catalogModels || this.catalogModels.families.length === 0) return;
+    try {
+      writeFileSync(
+        this.catalogCacheFile,
+        JSON.stringify({ at: new Date(this.catalogModels.at).toISOString(), families: this.catalogModels.families }),
+      );
+    } catch {
+      // best effort: a read-only temp dir must not break inspectContext
+    }
   }
 
   /**
