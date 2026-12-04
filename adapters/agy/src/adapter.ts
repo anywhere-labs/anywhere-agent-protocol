@@ -436,6 +436,7 @@ export class AgyAgentAdapter implements AapHandler {
   private async refreshCatalogAgents(signal?: AbortSignal): Promise<void> {
     try {
       this.catalogAgents = { at: Date.now(), agents: await this.cli.listAgents(signal) };
+      this.persistCatalogCache();
     } catch (err) {
       if (err instanceof AapError && err.code === "cancelled") throw err;
       if (!this.catalogAgents) this.catalogAgents = { at: Date.now(), agents: [] };
@@ -458,23 +459,44 @@ export class AgyAgentAdapter implements AapHandler {
    */
   private loadCatalogCache(): void {
     try {
-      const raw = JSON.parse(readFileSync(this.catalogCacheFile, "utf8")) as { at?: unknown; families?: unknown };
-      if (typeof raw.at !== "string" || !Array.isArray(raw.families) || raw.families.length === 0) return;
-      const at = Date.parse(raw.at);
-      // A week-old catalog may list models the account no longer has; let the probe rebuild it instead.
-      if (!Number.isFinite(at) || Date.now() - at > 7 * 24 * 60 * 60_000) return;
-      this.catalogModels = { at, families: raw.families as AgyModelFamily[] };
+      const raw = JSON.parse(readFileSync(this.catalogCacheFile, "utf8")) as {
+        at?: unknown;
+        families?: unknown;
+        agentsAt?: unknown;
+        agents?: unknown;
+      };
+      const fresh = (value: unknown) => {
+        if (typeof value !== "string") return undefined;
+        const at = Date.parse(value);
+        // A week-old catalog may list models the account no longer has; let the probe rebuild it instead.
+        return Number.isFinite(at) && Date.now() - at <= 7 * 24 * 60 * 60_000 ? at : undefined;
+      };
+      const modelsAt = fresh(raw.at);
+      if (modelsAt !== undefined && Array.isArray(raw.families) && raw.families.length > 0) {
+        this.catalogModels = { at: modelsAt, families: raw.families as AgyModelFamily[] };
+      }
+      const agentsAt = fresh(raw.agentsAt);
+      if (agentsAt !== undefined && Array.isArray(raw.agents)) {
+        this.catalogAgents = { at: agentsAt, agents: raw.agents as AgyCustomAgentEntry[] };
+      }
     } catch {
       // no cache yet (or unreadable): the probe will fill it
     }
   }
 
   private persistCatalogCache(): void {
-    if (!this.catalogModels || this.catalogModels.families.length === 0) return;
+    if (!this.catalogModels && !this.catalogAgents) return;
     try {
       writeFileSync(
         this.catalogCacheFile,
-        JSON.stringify({ at: new Date(this.catalogModels.at).toISOString(), families: this.catalogModels.families }),
+        JSON.stringify({
+          ...(this.catalogModels && this.catalogModels.families.length > 0
+            ? { at: new Date(this.catalogModels.at).toISOString(), families: this.catalogModels.families }
+            : {}),
+          ...(this.catalogAgents
+            ? { agentsAt: new Date(this.catalogAgents.at).toISOString(), agents: this.catalogAgents.agents }
+            : {}),
+        }),
       );
     } catch {
       // best effort: a read-only temp dir must not break inspectContext
