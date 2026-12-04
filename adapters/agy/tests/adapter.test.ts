@@ -561,6 +561,53 @@ describe("AgyAgentAdapter — hydration", () => {
     assert.equal(items[0]!.type, "user");
     assert.equal(snapshot.load.state, "ready");
   });
+
+  it("lists background task logs as slots without piling them onto the timeline", async () => {
+    const { adapter, fake, geminiDir } = await setup();
+    fake.primary().on("session/load", () => {
+      throw new FakeRpcError(-32603, "conversation is open in Antigravity");
+    });
+
+    const sessionId = "12121212-3434-5656-7878-909090909090";
+    const appDir = path.join(geminiDir, "antigravity-cli");
+    mkdirSync(path.join(appDir, "conversations"), { recursive: true });
+    writeFileSync(path.join(appDir, "conversations", `${sessionId}.pb`), "");
+    const logDir = path.join(appDir, "brain", sessionId, ".system_generated", "logs");
+    mkdirSync(logDir, { recursive: true });
+    writeFileSync(
+      path.join(logDir, "transcript.jsonl"),
+      [
+        JSON.stringify({
+          step_index: 0,
+          type: "USER_INPUT",
+          content: "run the tests",
+          created_at: "2026-12-01T10:00:00.000Z",
+        }),
+        JSON.stringify({
+          step_index: 1,
+          type: "PLANNER_RESPONSE",
+          content: "Done.",
+          created_at: "2026-12-01T10:00:05.000Z",
+        }),
+      ].join("\n"),
+    );
+    const tasksDir = path.join(appDir, "brain", sessionId, ".system_generated", "tasks");
+    mkdirSync(tasksDir, { recursive: true });
+    writeFileSync(path.join(tasksDir, "task-1.log"), "command output\n");
+
+    const snapshot = await adapter.getSnapshot({ session_id: sessionId }, ctx);
+    assert.ok(
+      snapshot.slots.some((slot) => slot.id === "task:task-1" && slot.kind === "log"),
+      "the log slot stays available in the slot panel",
+    );
+    assert.equal(
+      snapshot.turns.some((turn) =>
+        turn.items.some((item) => item.type === "slot_ref" && item.slot_id === "task:task-1"),
+      ),
+      false,
+      "no slot_ref item points the timeline at the background log",
+    );
+  });
 });
 
 describe("AgyAgentAdapter — conversations with no summary time", () => {

@@ -683,10 +683,9 @@ export class AgyAgentAdapter implements AapHandler {
       }
     }
     for (const log of slots.logs) {
+      // Log slots stay available in the slot panel; attaching a `slot_ref` per background task log would flood the
+      // latest turn (long sessions have hundreds of them) and read as if they all ran in that turn.
       this.engine.upsertLogSlot(st.sessionId, log.summary, log.text, { truncated: log.truncated });
-      if (!existing.has(log.summary.id)) {
-        this.ensureSlotRef(st, log.summary.id, log.summary.title, log.summary.role);
-      }
     }
     for (const sub of slots.subagents) {
       // Replayed live subagent updates own the slot; re-importing transcript turns would duplicate seq.
