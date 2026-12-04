@@ -8,6 +8,7 @@ import test from "node:test";
 import {
   AapClient,
   AapError,
+  WatchEventSchema,
   applyWatchEvent,
   connectStdio,
   serveStdio,
@@ -1155,6 +1156,92 @@ test("ACP shared messageId across thinking + message + tool disambiguates item.i
   if (thinking.type === "thinking") assert.equal(thinking.text, "Step 1. Step 2.");
   if (message.type === "message") assert.deepEqual(message.parts, [{ type: "text", text: "Hello world!" }]);
   if (tool.type === "tool") assert.equal(tool.status, "completed");
+
+  await adapter.close();
+});
+
+test("ACP v2 state_update numeric error.code normalizes to valid DomainError for WatchEventSchema", async () => {
+  const { adapterConn, mockAgentConn } = createDuplexJsonRpcPair();
+
+  mockAgentConn.onRequest(async (method, rawParams) => {
+    const params = (rawParams ?? {}) as Record<string, unknown>;
+    switch (method) {
+      case "initialize":
+        return {
+          protocolVersion: 2,
+          info: { name: "mock-codex-v2", version: "2.13.0" },
+          capabilities: { session: { prompt: {} } },
+        };
+      case "session/new":
+        return { sessionId: "v2_err_sess" };
+      case "session/prompt": {
+        const sid = String(params.sessionId);
+        queueMicrotask(() => {
+          mockAgentConn.notify("session/update", {
+            sessionId: sid,
+            update: { sessionUpdate: "state_update", state: "running" },
+          });
+          mockAgentConn.notify("session/update", {
+            sessionId: sid,
+            update: {
+              sessionUpdate: "agent_message_chunk",
+              messageId: "m_err_1",
+              content: { type: "text", text: "Model not supported" },
+            },
+          });
+          mockAgentConn.notify("session/update", {
+            sessionId: sid,
+            update: {
+              sessionUpdate: "state_update",
+              state: "idle",
+              stopReason: "error",
+              error: { code: -32603, message: "Model not supported" },
+            },
+          });
+        });
+        return { messageId: "u_err_1" };
+      }
+      default:
+        return {};
+    }
+  });
+
+  const adapter = await AcpAgentAdapter.connect(adapterConn, { agentId: "codex-v2" });
+  const { session } = await adapter.createSession({ cwd: os.tmpdir() }, {});
+
+  const ac = new AbortController();
+  const seenEvents: unknown[] = [];
+  const watchDone = (async () => {
+    for await (const ev of adapter.watchSession({ session_id: session.id }, { signal: ac.signal })) {
+      const parsed = WatchEventSchema.parse(ev);
+      seenEvents.push(parsed);
+      if (parsed.type === "turn_upsert" && parsed.turn.status === "error") {
+        ac.abort();
+      }
+    }
+  })();
+
+  await adapter.send(
+    { session_id: session.id, client_msg_id: "m_err_send", parts: [{ type: "text", text: "Hi" }] },
+    {},
+  );
+  await watchDone;
+
+  const errTurnEv = seenEvents.find(
+    (e): e is Extract<ReturnType<typeof WatchEventSchema.parse>, { type: "turn_upsert" }> =>
+      (e as { type?: string }).type === "turn_upsert" &&
+      (e as { turn?: { status?: string } }).turn?.status === "error",
+  );
+  assert.ok(errTurnEv, "Expected a turn_upsert with status=error");
+  assert.deepEqual(errTurnEv.turn.error, {
+    code: "-32603",
+    message: "Model not supported",
+    retryable: true,
+  });
+
+  const reconnectSnap = await adapter.getSnapshot({ session_id: session.id }, {});
+  WatchEventSchema.parse({ type: "snapshot", snapshot: reconnectSnap });
+  assert.equal(reconnectSnap.turns[0]?.error?.code, "-32603");
 
   await adapter.close();
 });

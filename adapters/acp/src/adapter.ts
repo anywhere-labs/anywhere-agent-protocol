@@ -153,6 +153,36 @@ function formatTerminalOutput(term: ManagedTerminalState): unknown {
   return text.length > 0 ? text : undefined;
 }
 
+function normalizeStateUpdateError(
+  raw: unknown,
+): { code: string; message: string; retryable: boolean } | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    return {
+      code: "provider_error",
+      message: trimmed.length > 0 ? trimmed : "Turn failed",
+      retryable: true,
+    };
+  }
+  if (typeof raw === "object") {
+    const rec = raw as Record<string, unknown>;
+    const rawCode = rec.code;
+    const rawMsg = rec.message;
+    const code =
+      typeof rawCode === "string" && rawCode.trim().length > 0
+        ? rawCode.trim()
+        : typeof rawCode === "number" && Number.isFinite(rawCode)
+          ? String(rawCode)
+          : "provider_error";
+    const message =
+      typeof rawMsg === "string" && rawMsg.length > 0 ? rawMsg : "Turn failed";
+    const retryable = rawCode !== -32000 && code !== "auth_required";
+    return { code, message, retryable };
+  }
+  return undefined;
+}
+
 export interface AcpAdapterOptions {
   agentId?: string;
   agentTitle?: string;
@@ -1145,15 +1175,14 @@ export class AcpAgentAdapter implements AapHandler {
         }
 
         if (rawState === "idle" || rawState === "error") {
+          const normalizedError = normalizeStateUpdateError(update.error);
           this.finishForegroundTurn(st, {
             stopReason: update.stopReason,
-            error: update.error
-              ? {
-                  code: update.error.code ?? "provider_error",
-                  message: update.error.message ?? "Turn failed",
-                  retryable: true,
-                }
-              : undefined,
+            error:
+              normalizedError ??
+              (rawState === "error" || update.stopReason === "error"
+                ? { code: "provider_error", message: "Turn failed", retryable: true }
+                : undefined),
           });
         } else if (rawState === "running" && !st.running) {
           this.setRunningState(st, true);

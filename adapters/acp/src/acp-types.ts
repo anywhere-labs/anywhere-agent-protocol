@@ -301,7 +301,7 @@ export type AcpSessionUpdate =
         costUsd?: number;
         cost?: { amount?: number; currency?: string };
       };
-      error?: { code?: string; message?: string };
+      error?: { code?: string | number | null; message?: string | null } | string | null;
     }
   | {
       sessionUpdate: "usage_update";
