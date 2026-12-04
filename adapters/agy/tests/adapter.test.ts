@@ -10,6 +10,7 @@ import { AapError } from "@anywhere-labs/aap";
 
 import { AgyAgentAdapter, type AgyAdapterOptions } from "../src/adapter.js";
 import type { AgyCliRunner } from "../src/cli-runner.js";
+import { parseAgyAgentsOutput, parseAgyModelsOutput } from "../src/cli-runner.js";
 import { DEFAULT_SECONDARY_APP_DATA_DIR, inferSessionAppDataDir } from "../src/store.js";
 import { FakeAgy, FakeRpcError } from "./fake-agy.js";
 
@@ -665,5 +666,81 @@ describe("AgyAgentAdapter — conversations with no summary time", () => {
     writeFileSync(path.join(convDir, `${sessionId}.db`), "");
 
     assert.equal(inferSessionAppDataDir(geminiDir, sessionId), "antigravity-cli");
+  });
+});
+
+describe("agy CLI text output", () => {
+  it("parses tab-separated model lines as well as space-aligned ones", () => {
+    const raw = [
+      "Fetching available models...",
+      "gemini-4-neon-high\tGemini 4 Neon (High)",
+      "gemini-4-neon-low\tGemini 4 Neon (Low)",
+      "claude-sonnet-5-5-medium   Claude Sonnet 5.5 (Medium)",
+    ].join("\n");
+
+    assert.deepEqual(parseAgyModelsOutput(raw), [
+      { modelId: "gemini-4-neon-high", displayName: "Gemini 4 Neon (High)" },
+      { modelId: "gemini-4-neon-low", displayName: "Gemini 4 Neon (Low)" },
+      { modelId: "claude-sonnet-5-5-medium", displayName: "Claude Sonnet 5.5 (Medium)" },
+    ]);
+  });
+
+  it("parses tab-separated agent lines", () => {
+    const raw = "reviewer\tCode reviewer\nplain-id\n";
+
+    assert.deepEqual(parseAgyAgentsOutput(raw), [
+      { id: "reviewer", name: "Code reviewer", description: "Code reviewer" },
+      { id: "plain-id", name: "plain-id" },
+    ]);
+  });
+});
+
+describe("AgyAgentAdapter — pre-session model catalog", () => {
+  it("reads models from a probe session instead of the CLI and caches them", async () => {
+    let cliModelCalls = 0;
+    const { adapter, fake } = await setup({
+      cli: {
+        listModels: async () => {
+          cliModelCalls += 1;
+          return [{ modelId: "from-cli", displayName: "From CLI" }];
+        },
+      },
+    });
+
+    const res = await adapter.inspectContext({}, ctx);
+    const model = res.selections.find((selection) => selection.id === "model");
+    assert.ok(model, "pre-session selections should include the model picker");
+    assert.deepEqual(
+      model.options?.map((option) => option.value),
+      ["gemini-3-pro", "claude-sonnet-5-5"],
+    );
+    assert.equal(cliModelCalls, 0, "the CLI must not be needed when the probe works");
+
+    const probe = fake.peerFor("antigravity-catalog-probe");
+    assert.equal(probe.requestsOf("session/new").length, 1);
+
+    // Cached: a second inspect must neither probe again nor spawn another worker.
+    await adapter.inspectContext({}, ctx);
+    assert.equal(probe.requestsOf("session/new").length, 1);
+    assert.equal(fake.peers.filter((peer) => peer.appDataDir === "antigravity-catalog-probe").length, 1);
+  });
+
+  it("reuses the catalog a real session reports, without a probe", async () => {
+    const { adapter, fake, cwd } = await setup();
+
+    await adapter.createSession({ cwd, title: "Real session" }, ctx);
+    const res = await adapter.inspectContext({}, ctx);
+
+    const model = res.selections.find((selection) => selection.id === "model");
+    assert.ok(model, "a real session's catalog should feed the pre-session pickers");
+    assert.deepEqual(
+      model.options?.map((option) => option.value),
+      ["gemini-3-pro", "claude-sonnet-5-5"],
+    );
+    assert.equal(
+      fake.peers.some((peer) => peer.appDataDir === "antigravity-catalog-probe"),
+      false,
+      "no probe worker is needed once a real session reported the catalog",
+    );
   });
 });

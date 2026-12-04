@@ -42,7 +42,9 @@ export function parseAgyModelsOutput(raw: string): AgyModelEntry[] {
     const trimmed = line.trim();
     if (!trimmed) continue;
     if (/^(fetching|loading|available models|usage:)/iu.test(trimmed)) continue;
-    const match = /^([A-Za-z0-9][A-Za-z0-9._:/-]{1,120})\s{2,}(.+)$/u.exec(trimmed);
+    // Current CLIs separate the slug from its display name with a single tab (`id\tName`); older
+    // column-aligned builds used runs of spaces, so accept either or parsing silently yields nothing.
+    const match = /^([A-Za-z0-9][A-Za-z0-9._:/-]{1,120})(?:\t+|\s{2,})(.+)$/u.exec(trimmed);
     if (!match) continue;
     const modelId = match[1]!.trim();
     const displayName = match[2]!.trim();
@@ -113,7 +115,7 @@ export function parseAgyAgentsOutput(raw: string): AgyCustomAgentEntry[] {
     const trimmed = line.trim();
     if (!trimmed) continue;
     if (/^(no agents|available agents|fetching|usage:|id\s+name)/iu.test(trimmed)) continue;
-    const match = /^([A-Za-z0-9][A-Za-z0-9._:/-]{0,120})(?:\s{2,}(.+))?$/u.exec(trimmed);
+    const match = /^([A-Za-z0-9][A-Za-z0-9._:/-]{0,120})(?:(?:\t+|\s{2,})(.+))?$/u.exec(trimmed);
     if (!match) continue;
     const id = match[1]!.trim();
     const rest = match[2]?.trim();

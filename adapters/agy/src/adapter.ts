@@ -93,6 +93,13 @@ import { AgyWorkerPool, DEFAULT_AGY_CLIENT_INFO, type AgyWorkerInstance, type Ag
 
 // @@SECTION imports-extra (filled by later edits)
 
+/**
+ * App data dir of the throwaway `agy acp` worker that reports the model catalog through `session/new`.
+ * It must stay separate from the user's real dirs (`antigravity-cli`, `antigravity`): a probe session
+ * in a real dir is never deleted by `session/close` and would surface as an unasked "Untitled session".
+ */
+const CATALOG_PROBE_APP_DATA_DIR = "antigravity-catalog-probe";
+
 export interface AgyAdapterOptions {
   agentId?: string;
   agentTitle?: string;
@@ -276,6 +283,7 @@ export class AgyAgentAdapter implements AapHandler {
   protected readonly createRequestCache = new Map<string, CreateSessionResponse>();
   protected catalogModels: { at: number; families: AgyModelFamily[] } | null = null;
   protected catalogAgents: { at: number; agents: AgyCustomAgentEntry[] } | null = null;
+  protected catalogProbeInflight: Promise<AgyModelFamily[] | undefined> | null = null;
   protected refreshing: Promise<void> | null = null;
 
   protected constructor(protected readonly options: AgyAdapterOptions) {
@@ -286,7 +294,9 @@ export class AgyAgentAdapter implements AapHandler {
     this.primaryAppDataDir = options.primaryAppDataDir ?? DEFAULT_PRIMARY_APP_DATA_DIR;
     this.secondaryAppDataDirs =
       options.secondaryAppDataDirs ?? (options.primaryAppDataDir ? [] : [DEFAULT_SECONDARY_APP_DATA_DIR]);
-    this.catalogCacheTtlMs = options.catalogCacheTtlMs ?? 60_000;
+    // The catalog only changes when the account gains or loses models; fetching it costs a network
+    // round trip or a language-server start, so keep it for minutes, not seconds.
+    this.catalogCacheTtlMs = options.catalogCacheTtlMs ?? 10 * 60_000;
     const agyCommand = options.agyCommand ?? process.env.AGY_BIN ?? "agy";
     this.cli = options.cliRunner ?? createProcessAgyCliRunner(agyCommand, { env: options.env });
     this.pool = new AgyWorkerPool({
@@ -370,25 +380,106 @@ export class AgyAgentAdapter implements AapHandler {
   protected async loadCatalog(
     signal?: AbortSignal,
   ): Promise<{ families: AgyModelFamily[]; agents: AgyCustomAgentEntry[] }> {
-    const now = Date.now();
-    if (!this.catalogModels || now - this.catalogModels.at > this.catalogCacheTtlMs) {
-      try {
-        const models = await this.cli.listModels(signal);
-        this.catalogModels = { at: now, families: groupAgyModelFamilies(models) };
-      } catch (err) {
-        if (err instanceof AapError && err.code === "cancelled") throw err;
-        if (!this.catalogModels) this.catalogModels = { at: now, families: [] };
-      }
+    const fresh = (at: number | undefined) => at !== undefined && Date.now() - at <= this.catalogCacheTtlMs;
+    const pending: Array<Promise<void>> = [];
+    const refreshInBackground = (refresh: () => Promise<void>) => {
+      void refresh().catch(() => undefined);
+    };
+    // Known-but-stale catalogs are served as they are and refreshed behind the caller's back; only
+    // the first-ever call has to wait. The two refreshes are independent and slow, so run them together.
+    if (fresh(this.catalogModels?.at)) {
+      // cached
+    } else if (this.catalogModels) {
+      refreshInBackground(() => this.refreshCatalogModels());
+    } else {
+      pending.push(this.refreshCatalogModels(signal));
     }
-    if (!this.catalogAgents || now - this.catalogAgents.at > this.catalogCacheTtlMs) {
-      try {
-        this.catalogAgents = { at: now, agents: await this.cli.listAgents(signal) };
-      } catch (err) {
-        if (err instanceof AapError && err.code === "cancelled") throw err;
-        if (!this.catalogAgents) this.catalogAgents = { at: now, agents: [] };
-      }
+    if (fresh(this.catalogAgents?.at)) {
+      // cached
+    } else if (this.catalogAgents) {
+      refreshInBackground(() => this.refreshCatalogAgents());
+    } else {
+      pending.push(this.refreshCatalogAgents(signal));
     }
+    await Promise.all(pending);
     return { families: this.catalogModels?.families ?? [], agents: this.catalogAgents?.agents ?? [] };
+  }
+
+  /**
+   * Models come from the agent itself: a real session (`session/new` or `session/load`) reports its
+   * catalog in `models.availableModels`, and the throwaway probe worker asks for one session on a
+   * dir of its own. The CLI (`agy models`) is the last resort — it fetches over the network on every
+   * call and its text output drifts from release to release.
+   */
+  private async refreshCatalogModels(signal?: AbortSignal): Promise<void> {
+    const probed = await this.probeCatalogModels();
+    if (probed && probed.length > 0) {
+      this.catalogModels = { at: Date.now(), families: probed };
+      return;
+    }
+    try {
+      const models = await this.cli.listModels(signal);
+      this.catalogModels = { at: Date.now(), families: groupAgyModelFamilies(models) };
+    } catch (err) {
+      if (err instanceof AapError && err.code === "cancelled") throw err;
+      if (!this.catalogModels) this.catalogModels = { at: Date.now(), families: [] };
+    }
+  }
+
+  private async refreshCatalogAgents(signal?: AbortSignal): Promise<void> {
+    try {
+      this.catalogAgents = { at: Date.now(), agents: await this.cli.listAgents(signal) };
+    } catch (err) {
+      if (err instanceof AapError && err.code === "cancelled") throw err;
+      if (!this.catalogAgents) this.catalogAgents = { at: Date.now(), agents: [] };
+    }
+  }
+
+  /** A real session reports the account's full model catalog for free; reuse it for the pre-session pickers. */
+  protected rememberModelCatalog(models: readonly { modelId: string; name: string }[]): void {
+    if (models.length === 0) return;
+    this.catalogModels = {
+      at: Date.now(),
+      families: groupAgyModelFamilies(models.map((m) => ({ modelId: m.modelId, displayName: m.name }))),
+    };
+  }
+
+  /**
+   * Starts a throwaway `agy acp` worker in {@link CATALOG_PROBE_APP_DATA_DIR}, opens one session to
+   * read its model catalog, then kills the worker: a live one holds a full language server (~260MB),
+   * too much to keep around for a model list. Concurrent callers share one probe.
+   */
+  private probeCatalogModels(): Promise<AgyModelFamily[] | undefined> {
+    if (!this.catalogProbeInflight) {
+      this.catalogProbeInflight = this.runCatalogProbe().finally(() => {
+        this.catalogProbeInflight = null;
+      });
+    }
+    return this.catalogProbeInflight;
+  }
+
+  private async runCatalogProbe(): Promise<AgyModelFamily[] | undefined> {
+    let worker: AgyWorkerInstance | null = null;
+    try {
+      worker = await this.pool.ensureWorker(CATALOG_PROBE_APP_DATA_DIR);
+      const setup = await worker.rpc.request<AgySessionSetupResult>(
+        "session/new",
+        { cwd: this.defaultCwd, mcpServers: [] },
+        AbortSignal.timeout(60_000),
+      );
+      const sessionId =
+        typeof setup?.sessionId === "string" && setup.sessionId.trim() ? setup.sessionId.trim() : undefined;
+      if (sessionId) {
+        await worker.rpc.request("session/close", { sessionId }, AbortSignal.timeout(5_000)).catch(() => undefined);
+      }
+      const models = setup?.models?.availableModels ?? [];
+      if (models.length === 0) return undefined;
+      return groupAgyModelFamilies(models.map((m) => ({ modelId: m.modelId, displayName: m.name })));
+    } catch {
+      return undefined;
+    } finally {
+      await worker?.rpc.close().catch(() => undefined);
+    }
   }
 
   protected cachedAgents(): AgyCustomAgentEntry[] {
@@ -1417,6 +1508,7 @@ export class AgyAgentAdapter implements AapHandler {
     // Older builds expose `models` without `configOptions`; synthesize the model picker.
     const hasModelOption = st.configOptions.some((opt) => (opt.configId ?? opt.id) === "model");
     const models = res.models?.availableModels ?? [];
+    this.rememberModelCatalog(models);
     if (!hasModelOption && models.length > 0) {
       st.configOptions = [
         {
@@ -1652,6 +1744,7 @@ export class AgyAgentAdapter implements AapHandler {
     });
     if (setup.configOptions && setup.configOptions.length > 0) st.configOptions = [...setup.configOptions];
     if (setup.modes) st.legacyModes = setup.modes;
+    this.rememberModelCatalog(setup.models?.availableModels ?? []);
     if (setup.availableCommands && setup.availableCommands.length > 0) {
       st.commands = mapAgyCommands(setup.availableCommands);
     }
