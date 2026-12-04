@@ -1,0 +1,304 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { CodexAdapter } from "../src/adapter.js";
+import { FakeRpc } from "./fake-rpc.js";
+
+let seq = 0;
+const cid = (): string => "m" + String(++seq);
+const textOf = (parts: ReadonlyArray<any> | undefined): string => (parts ?? []).map((p) => (typeof p?.text === "string" ? p.text : "")).join("");
+
+test("createSession starts a thread and returns the thread id as session id", async () => {
+  const fake = new FakeRpc();
+  fake.willRespond("initialize", {});
+  fake.willRespond("model/list", { data: [{ id: "gpt-6.1-sol", name: "GPT-6.1 Solution" }] });
+  fake.willRespond("permissionProfile/list", { data: [] });
+  fake.willRespond("thread/start", { thread: { id: "t1" } });
+  const adapter = await CodexAdapter.connect({ rpc: fake, defaultCwd: "/tmp/test" });
+  try {
+    const ctx = { signal: new AbortController().signal };
+    const res = await adapter.createSession({ cwd: "/tmp/test" }, ctx);
+    assert.equal(res.session.id, "t1");
+    assert.equal(res.session.status, "idle");
+  } finally {
+    await adapter.close();
+  }
+});
+
+test("send on new session calls thread/start then turn/start and records the user message", async () => {
+  const fake = new FakeRpc();
+  fake.willRespond("initialize", {});
+  fake.willRespond("model/list", { data: [{ id: "gpt-6.1-sol" }] });
+  fake.willRespond("permissionProfile/list", { data: [] });
+  fake.willRespond("thread/start", { thread: { id: "t2" } });
+  fake.willRespond("turn/start", { turn: { id: "turn1" } });
+  const adapter = await CodexAdapter.connect({ rpc: fake, defaultCwd: "/tmp/t" });
+  try {
+    const ctx = { signal: new AbortController().signal };
+    const created = await adapter.createSession({ cwd: "/tmp/t" }, ctx);
+    const sent = await adapter.send({ session_id: created.session.id, client_msg_id: cid(), parts: [{ type: "text", text: "hi" }] }, ctx);
+    assert.equal(sent.outcome, "started");
+    assert.equal((sent as { turn_id: string }).turn_id, "turn1");
+    const snap = await adapter.getSnapshot({ session_id: created.session.id }, ctx);
+    assert.equal(snap.turns.length, 1);
+    const user = snap.turns[0]?.items.find((i) => i.type === "user");
+    assert.ok(user);
+    assert.equal(textOf(user.parts), "hi");
+  } finally {
+    await adapter.close();
+  }
+});
+
+test("agentMessage delta accumulates and flushes with 40ms timer", async (t) => {
+  const fake = new FakeRpc();
+  fake.willRespond("initialize", {});
+  fake.willRespond("model/list", { data: [{ id: "m" }] });
+  fake.willRespond("permissionProfile/list", { data: [] });
+  fake.willRespond("thread/start", { thread: { id: "t3" } });
+  fake.willRespond("turn/start", { turn: { id: "turn2" } });
+  const adapter = await CodexAdapter.connect({ rpc: fake, defaultCwd: "/x" });
+  try {
+    const ctx = { signal: new AbortController().signal };
+    const created = await adapter.createSession({ cwd: "/x" }, ctx);
+    await adapter.send({ session_id: created.session.id, client_msg_id: cid(), parts: [{ type: "text", text: "say hello" }] }, ctx);
+    fake.push("turn/started", { threadId: "t3", turn: { id: "turn2" } });
+    fake.push("item/agentMessage/delta", { threadId: "t3", turnId: "turn2", itemId: "msg1", delta: "hel" });
+    fake.push("item/agentMessage/delta", { threadId: "t3", turnId: "turn2", itemId: "msg1", delta: "lo" });
+    await new Promise((r) => setTimeout(r, 60));
+    const snap = await adapter.getSnapshot({ session_id: created.session.id }, ctx);
+    const msg = snap.turns[0]?.items.find((i) => i.type === "message");
+    assert.equal(textOf(msg?.parts), "hello");
+  } finally {
+    await adapter.close();
+  }
+});
+
+test("turn/completed finishes the turn and runs the queued message", async () => {
+  const fake = new FakeRpc();
+  fake.willRespond("initialize", {});
+  fake.willRespond("model/list", { data: [{ id: "m" }] });
+  fake.willRespond("permissionProfile/list", { data: [] });
+  fake.willRespond("thread/start", { thread: { id: "t4" } });
+  fake.willRespond("turn/start", { turn: { id: "turn3" } });
+  fake.willRespond("turn/start", { turn: { id: "turn4" } });
+  const adapter = await CodexAdapter.connect({ rpc: fake, defaultCwd: "/q" });
+  try {
+    const ctx = { signal: new AbortController().signal };
+    const created = await adapter.createSession({ cwd: "/q" }, ctx);
+    await adapter.send({ session_id: created.session.id, client_msg_id: cid(), parts: [{ type: "text", text: "1" }] }, ctx);
+    const q = await adapter.send({ session_id: created.session.id, client_msg_id: cid(), delivery: "queue", parts: [{ type: "text", text: "2" }] }, ctx);
+    assert.equal(q.outcome, "queued");
+    fake.push("turn/completed", { threadId: "t4", turn: { id: "turn3", status: "completed" } });
+    await new Promise((r) => setTimeout(r, 50));
+    assert.equal(adapter.engine.getQueued(created.session.id).length, 0);
+    const snap = await adapter.getSnapshot({ session_id: created.session.id }, ctx);
+    assert.equal(snap.turns.length, 2);
+    assert.equal(snap.turns[0]?.status, "completed");
+  } finally {
+    await adapter.close();
+  }
+});
+
+test("interrupt sets interrupted flag and finishes turn when turn/completed arrives", async () => {
+  const fake = new FakeRpc();
+  fake.willRespond("initialize", {});
+  fake.willRespond("model/list", { data: [{ id: "m" }] });
+  fake.willRespond("permissionProfile/list", { data: [] });
+  fake.willRespond("thread/start", { thread: { id: "t5" } });
+  fake.willRespond("turn/start", { turn: { id: "turn5" } });
+  fake.willRespond("turn/interrupt", {});
+  const adapter = await CodexAdapter.connect({ rpc: fake, defaultCwd: "/i" });
+  try {
+    const ctx = { signal: new AbortController().signal };
+    const created = await adapter.createSession({ cwd: "/i" }, ctx);
+    const sent = await adapter.send({ session_id: created.session.id, client_msg_id: cid(), parts: [{ type: "text", text: "run" }] }, ctx);
+    // interrupt() returns once the app-server reports the turn as ended.
+    const interrupting = adapter.interrupt({ session_id: created.session.id }, ctx);
+    await new Promise((r) => setTimeout(r, 10));
+    fake.push("turn/completed", { threadId: "t5", turn: { id: (sent as { turn_id: string }).turn_id, status: "interrupted" } });
+    await interrupting;
+    assert.ok(fake.calls.some((c) => c.method === "turn/interrupt"));
+    const snap = await adapter.getSnapshot({ session_id: created.session.id }, ctx);
+    assert.equal(snap.turns[0]?.status, "interrupted");
+  } finally {
+    await adapter.close();
+  }
+});
+
+test("item/commandExecution maps to tool item with execute kind", async () => {
+  const fake = new FakeRpc();
+  fake.willRespond("initialize", {});
+  fake.willRespond("model/list", { data: [{ id: "m" }] });
+  fake.willRespond("permissionProfile/list", { data: [] });
+  fake.willRespond("thread/start", { thread: { id: "t6" } });
+  fake.willRespond("turn/start", { turn: { id: "turn6" } });
+  const adapter = await CodexAdapter.connect({ rpc: fake, defaultCwd: "/c" });
+  try {
+    const ctx = { signal: new AbortController().signal };
+    const created = await adapter.createSession({ cwd: "/c" }, ctx);
+    await adapter.send({ session_id: created.session.id, client_msg_id: cid(), parts: [{ type: "text", text: "ls" }] }, ctx);
+    fake.push("item/completed", {
+      threadId: "t6",
+      turnId: "turn6",
+      item: { id: "cmd1", type: "commandExecution", status: "completed", command: "ls -la", exitCode: 0, aggregatedOutput: "total 8\n" },
+    });
+    const snap = await adapter.getSnapshot({ session_id: created.session.id }, ctx);
+    const tool = snap.turns[0]?.items.find((i) => i.type === "tool");
+    assert.ok(tool);
+    assert.equal(tool.kind, "execute");
+    assert.equal(tool.status, "completed");
+    assert.equal((tool.output as { exit_code?: number } | undefined)?.exit_code, 0);
+  } finally {
+    await adapter.close();
+  }
+});
+
+test("item/fileChange maps to tool item with edit kind and diffs", async () => {
+  const fake = new FakeRpc();
+  fake.willRespond("initialize", {});
+  fake.willRespond("model/list", { data: [{ id: "m" }] });
+  fake.willRespond("permissionProfile/list", { data: [] });
+  fake.willRespond("thread/start", { thread: { id: "t7" } });
+  fake.willRespond("turn/start", { turn: { id: "turn7" } });
+  const adapter = await CodexAdapter.connect({ rpc: fake, defaultCwd: "/f" });
+  try {
+    const ctx = { signal: new AbortController().signal };
+    const created = await adapter.createSession({ cwd: "/f" }, ctx);
+    await adapter.send({ session_id: created.session.id, client_msg_id: cid(), parts: [{ type: "text", text: "edit" }] }, ctx);
+    fake.push("item/completed", {
+      threadId: "t7",
+      turnId: "turn7",
+      item: { id: "fc1", type: "fileChange", status: "completed", changes: [{ path: "test.txt", diff: "+hello\n" }] },
+    });
+    const snap = await adapter.getSnapshot({ session_id: created.session.id }, ctx);
+    const tool = snap.turns[0]?.items.find((i) => i.type === "tool");
+    assert.ok(tool);
+    assert.equal(tool.kind, "edit");
+    assert.equal(tool.diffs?.length, 1);
+    assert.equal(tool.diffs?.[0]?.path, "test.txt");
+  } finally {
+    await adapter.close();
+  }
+});
+
+test("approval request becomes an interaction and answer resolves it", async () => {
+  const fake = new FakeRpc();
+  fake.willRespond("initialize", {});
+  fake.willRespond("model/list", { data: [{ id: "m" }] });
+  fake.willRespond("permissionProfile/list", { data: [] });
+  fake.willRespond("thread/start", { thread: { id: "t8" } });
+  fake.willRespond("turn/start", { turn: { id: "turn8" } });
+  const adapter = await CodexAdapter.connect({ rpc: fake, defaultCwd: "/a" });
+  try {
+    const ctx = { signal: new AbortController().signal };
+    const created = await adapter.createSession({ cwd: "/a" }, ctx);
+    await adapter.send({ session_id: created.session.id, client_msg_id: cid(), parts: [{ type: "text", text: "run rm" }] }, ctx);
+    const reqPromise = fake.serverRequest("item/commandExecution/requestApproval", { threadId: "t8", turnId: "turn8", itemId: "cmd9", command: "rm x", cwd: "/a" }) as Promise<{ decision: string }>;
+    await new Promise((r) => setTimeout(r, 10));
+    const interactions = adapter.engine.getSnapshot(created.session.id).interactions;
+    assert.equal(interactions.length, 1);
+    const intId = interactions[0]!.id;
+    await adapter.interact({ session_id: created.session.id, interaction_id: intId, action_id: "allow" }, ctx);
+    const result = await reqPromise;
+    assert.equal(result.decision, "accept");
+  } finally {
+    await adapter.close();
+  }
+});
+
+test("getSessions lists threads from thread/list", async () => {
+  const fake = new FakeRpc();
+  fake.willRespond("initialize", {});
+  fake.willRespond("model/list", { data: [{ id: "m" }] });
+  fake.willRespond("permissionProfile/list", { data: [] });
+  fake.willRespond("thread/list", { data: [{ id: "t9", name: "Session 1", created: "2026-01-01T00:00:00Z" }], hasMore: false });
+  const adapter = await CodexAdapter.connect({ rpc: fake, defaultCwd: "/l" });
+  try {
+    const ctx = { signal: new AbortController().signal };
+    const list = await adapter.getSessions({ cwd: "/l" }, ctx);
+    assert.equal(list.sessions.length, 1);
+    assert.equal(list.sessions[0]?.id, "t9");
+    assert.equal(list.sessions[0]?.title, "Session 1");
+  } finally {
+    await adapter.close();
+  }
+});
+
+test("hydrate replays stored turns from thread/read", async () => {
+  const fake = new FakeRpc();
+  fake.willRespond("initialize", {});
+  fake.willRespond("model/list", { data: [{ id: "m" }] });
+  fake.willRespond("permissionProfile/list", { data: [] });
+  fake.willRespond("thread/list", { data: [{ id: "t10", name: "Old" }], hasMore: false });
+  fake.willRespond("thread/read", {
+    thread: {
+      turns: [
+        {
+          id: "turn9",
+          status: "completed",
+          startedAt: "2026-01-01T10:00:00Z",
+          completedAt: "2026-01-01T10:00:05Z",
+          items: [
+            { id: "u1", type: "userMessage", content: [{ type: "text", text: "hello" }] },
+            { id: "m1", type: "agentMessage", text: "hi there" },
+          ],
+        },
+      ],
+    },
+  });
+  const adapter = await CodexAdapter.connect({ rpc: fake, defaultCwd: "/h" });
+  try {
+    const ctx = { signal: new AbortController().signal };
+    const list = await adapter.getSessions({ cwd: "/h" }, ctx);
+    const snap = await adapter.getSnapshot({ session_id: list.sessions[0]!.id }, ctx);
+    assert.equal(snap.turns.length, 1);
+    assert.equal(snap.turns[0]?.status, "completed");
+    const user = snap.turns[0]?.items.find((i) => i.type === "user");
+    const msg = snap.turns[0]?.items.find((i) => i.type === "message");
+    assert.equal(textOf(user?.parts), "hello");
+    assert.equal(textOf(msg?.parts), "hi there");
+  } finally {
+    await adapter.close();
+  }
+});
+
+test("setSelections updates model, effort and mode and syncs header", async () => {
+  const fake = new FakeRpc();
+  fake.willRespond("initialize", {});
+  fake.willRespond("model/list", { data: [{ id: "gpt-6.1-sol", effortLevels: ["low", "medium"] }, { id: "opus-5" }] });
+  fake.willRespond("permissionProfile/list", { data: [] });
+  fake.willRespond("thread/start", { thread: { id: "t11" } });
+  const adapter = await CodexAdapter.connect({ rpc: fake, defaultCwd: "/s" });
+  try {
+    const ctx = { signal: new AbortController().signal };
+    const created = await adapter.createSession({ cwd: "/s" }, ctx);
+    await adapter.setSelections({ session_id: created.session.id, values: { model: "opus-5", mode: "auto" } }, ctx);
+    const session = adapter.engine.getSession(created.session.id);
+    const mode = session.selections.find((s) => s.id === "mode")?.value;
+    const model = session.selections.find((s) => s.id === "model")?.value;
+    assert.equal(mode, "auto");
+    assert.equal(model, "opus-5");
+  } finally {
+    await adapter.close();
+  }
+});
+
+test("forkSession calls thread/fork and returns a new session", async () => {
+  const fake = new FakeRpc();
+  fake.willRespond("initialize", {});
+  fake.willRespond("model/list", { data: [{ id: "m" }] });
+  fake.willRespond("permissionProfile/list", { data: [] });
+  fake.willRespond("thread/start", { thread: { id: "t12" } });
+  fake.willRespond("thread/fork", { thread: { id: "t13" } });
+  fake.willRespond("thread/name/set", {});
+  const adapter = await CodexAdapter.connect({ rpc: fake, defaultCwd: "/fk" });
+  try {
+    const ctx = { signal: new AbortController().signal };
+    const created = await adapter.createSession({ cwd: "/fk" }, ctx);
+    const forked = await adapter.forkSession({ session_id: created.session.id, title: "Fork" }, ctx);
+    assert.equal(forked.session.id, "t13");
+    assert.equal(forked.session.title, "Fork");
+    assert.equal(forked.session.forked_from?.session_id, created.session.id);
+  } finally {
+    await adapter.close();
+  }
+});

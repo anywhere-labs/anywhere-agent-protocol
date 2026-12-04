@@ -1,0 +1,218 @@
+import { randomUUID } from 'node:crypto';
+
+import type { ClaudeSdk } from '../src/adapter.js';
+
+export type Msg = Record<string, unknown>;
+
+class Feed<T> implements AsyncIterable<T> {
+  private readonly items: T[] = [];
+  private readonly waiters: Array<(r: IteratorResult<T>) => void> = [];
+  private closed = false;
+
+  push(value: T): void {
+    const waiter = this.waiters.shift();
+    if (waiter) waiter({ value, done: false });
+    else this.items.push(value);
+  }
+
+  close(): void {
+    this.closed = true;
+    for (const waiter of this.waiters.splice(0)) waiter({ value: undefined, done: true });
+  }
+
+  [Symbol.asyncIterator](): AsyncIterator<T> {
+    return {
+      next: () => {
+        if (this.items.length > 0) return Promise.resolve({ value: this.items.shift()!, done: false });
+        if (this.closed) return Promise.resolve({ value: undefined, done: true });
+        return new Promise((resolve) => this.waiters.push(resolve));
+      },
+    };
+  }
+}
+
+export type PromptHandler = (query: FakeQuery, user: Msg) => void | Promise<void>;
+
+/** Scripted stand-in for one `claude` process behind `query()`: records control calls and answers each prompt through a handler. */
+export class FakeQuery {
+  readonly feed = new Feed<Msg>();
+  readonly calls: string[] = [];
+  readonly prompts: Msg[] = [];
+  interrupted = false;
+  closed = false;
+  private started = false;
+
+  constructor(
+    readonly options: Record<string, unknown>,
+    prompt: unknown,
+    private readonly handler: PromptHandler,
+  ) {
+    void this.consume(prompt);
+  }
+
+  private async consume(prompt: unknown): Promise<void> {
+    if (typeof prompt === 'string' || !prompt || !(Symbol.asyncIterator in (prompt as object))) return;
+    for await (const user of prompt as AsyncIterable<Msg>) {
+      this.prompts.push(user);
+      if (!this.started) {
+        this.started = true;
+        this.emit({ type: 'system', subtype: 'init', uuid: randomUUID(), permissionMode: this.options.permissionMode ?? 'default' });
+      }
+      await this.handler(this, user);
+    }
+  }
+
+  emit(message: Msg): void {
+    this.feed.push(message);
+  }
+
+  /** An assistant text reply followed by a successful result for the prompt it answers. */
+  reply(user: Msg, text: string): void {
+    this.emit({ type: 'assistant', uuid: randomUUID(), parent_tool_use_id: null, message: { content: [{ type: 'text', text }] } });
+    this.emit({
+      type: 'result',
+      subtype: 'success',
+      uuid: randomUUID(),
+      result: text,
+      user_message_uuid: user.uuid,
+      total_cost_usd: 0.001,
+      usage: { input_tokens: 10, output_tokens: 5 },
+    });
+  }
+
+  [Symbol.asyncIterator](): AsyncIterator<Msg> {
+    return this.feed[Symbol.asyncIterator]();
+  }
+
+  async initializationResult(): Promise<Msg> {
+    return {
+      commands: [{ name: 'review', description: 'Review code', argumentHint: '[path]' }],
+      models: [
+        { value: 'default', displayName: 'Default', description: 'Recommended', supportsEffort: true, supportedEffortLevels: ['low', 'high'] },
+        { value: 'fast', displayName: 'Fast', description: 'Quick answers' },
+      ],
+      account: { email: 'tester@example.com' },
+      claude_code_version: '9.9.9',
+    };
+  }
+
+  async interrupt(): Promise<void> {
+    this.calls.push('interrupt');
+    this.interrupted = true;
+  }
+
+  async setModel(model?: string): Promise<void> {
+    this.calls.push(`setModel:${model}`);
+  }
+
+  async setPermissionMode(mode: string): Promise<void> {
+    this.calls.push(`setPermissionMode:${mode}`);
+  }
+
+  async applyFlagSettings(settings: Msg): Promise<void> {
+    this.calls.push(`applyFlagSettings:${JSON.stringify(settings)}`);
+  }
+
+  async rewindFiles(uuid: string): Promise<{ canRewind: boolean }> {
+    this.calls.push(`rewindFiles:${uuid}`);
+    return { canRewind: true };
+  }
+
+  async stopTask(taskId: string): Promise<void> {
+    this.calls.push(`stopTask:${taskId}`);
+  }
+
+  async getContextUsage(): Promise<{ totalTokens: number; maxTokens: number }> {
+    return { totalTokens: 1234, maxTokens: 200000 };
+  }
+
+  close(): void {
+    this.closed = true;
+    this.feed.close();
+  }
+}
+
+export interface StoredSession {
+  id: string;
+  cwd: string;
+  title?: string;
+  messages: Msg[];
+  modified?: number;
+}
+
+/** In-memory `ClaudeSdk`: sessions live in a map, every `query()` becomes a recorded FakeQuery. */
+export class FakeSdk {
+  readonly queries: FakeQuery[] = [];
+  readonly sessions = new Map<string, StoredSession>();
+  readonly renamed: Array<{ id: string; title: string }> = [];
+  readonly deleted: string[] = [];
+  readonly forks: Array<{ id: string; upToMessageId?: string; title?: string }> = [];
+  handler: PromptHandler = (query, user) => query.reply(user, 'ok');
+
+  addSession(session: StoredSession): void {
+    this.sessions.set(session.id, { modified: Date.now(), ...session });
+  }
+
+  last(): FakeQuery {
+    const q = this.queries[this.queries.length - 1];
+    if (!q) throw new Error('No query was started');
+    return q;
+  }
+
+  readonly api = {
+    query: (params: { prompt: unknown; options?: Record<string, unknown> }) => {
+      const q = new FakeQuery(params.options ?? {}, params.prompt, (query, user) => this.handler(query, user));
+      this.queries.push(q);
+      return q;
+    },
+    listSessions: async () =>
+      [...this.sessions.values()].map((s) => ({
+        sessionId: s.id,
+        summary: s.title ?? 'Untitled',
+        ...(s.title ? { customTitle: s.title } : {}),
+        lastModified: s.modified ?? Date.now(),
+        cwd: s.cwd,
+      })),
+    getSessionMessages: async (id: string) => this.sessions.get(id)?.messages ?? [],
+    getSessionInfo: async (id: string) => {
+      const s = this.sessions.get(id);
+      return s ? { sessionId: s.id, summary: s.title ?? 'Untitled', lastModified: s.modified ?? Date.now(), cwd: s.cwd } : undefined;
+    },
+    renameSession: async (id: string, title: string) => {
+      this.renamed.push({ id, title });
+      const s = this.sessions.get(id);
+      if (s) s.title = title;
+    },
+    deleteSession: async (id: string) => {
+      this.deleted.push(id);
+      this.sessions.delete(id);
+    },
+    forkSession: async (id: string, options?: { upToMessageId?: string; title?: string; dir?: string }) => {
+      this.forks.push({ id, ...(options?.upToMessageId ? { upToMessageId: options.upToMessageId } : {}), ...(options?.title ? { title: options.title } : {}) });
+      const src = this.sessions.get(id);
+      const sessionId = randomUUID();
+      const cut = options?.upToMessageId ? src?.messages.findIndex((m) => m.uuid === options.upToMessageId) ?? -1 : -1;
+      this.addSession({
+        id: sessionId,
+        cwd: src?.cwd ?? '/tmp',
+        ...(options?.title ? { title: options.title } : {}),
+        messages: src ? (cut >= 0 ? src.messages.slice(0, cut + 1) : [...src.messages]) : [],
+      });
+      return { sessionId };
+    },
+    listSubagents: async () => [] as string[],
+    getSubagentMessages: async () => [] as Msg[],
+  };
+
+  get sdk(): ClaudeSdk {
+    return this.api as unknown as ClaudeSdk;
+  }
+}
+
+export function userMsg(uuid: string, text: string): Msg {
+  return { type: 'user', uuid, parent_tool_use_id: null, message: { role: 'user', content: text } };
+}
+
+export function assistantMsg(uuid: string, text: string): Msg {
+  return { type: 'assistant', uuid, parent_tool_use_id: null, message: { content: [{ type: 'text', text }] } };
+}

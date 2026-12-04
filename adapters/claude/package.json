@@ -1,0 +1,36 @@
+{
+  "name": "@anywhere-labs/aap-adapter-claude",
+  "version": "0.1.0",
+  "description": "First-party native Anywhere Agent Protocol (AAP) adapter for Claude Code, driven through the Claude Agent SDK",
+  "license": "MIT",
+  "type": "module",
+  "main": "dist/src/index.js",
+  "types": "dist/src/index.d.ts",
+  "bin": {
+    "aap-adapter-claude": "./dist/src/cli.js"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/src/index.d.ts",
+      "import": "./dist/src/index.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "dist/src",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=22.5.0"
+  },
+  "sideEffects": false,
+  "scripts": {
+    "build": "node -e \"require('fs').rmSync('dist', { recursive: true, force: true })\" && tsc -p tsconfig.json",
+    "check": "tsc -p tsconfig.json --noEmit",
+    "test": "yarn build && node --no-warnings=ExperimentalWarning --test dist/tests/*.test.js"
+  },
+  "dependencies": {
+    "@anthropic-ai/claude-agent-sdk": "0.3.336",
+    "@anywhere-labs/aap": "0.1.0"
+  }
+}

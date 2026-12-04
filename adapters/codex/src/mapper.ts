@@ -1,0 +1,129 @@
+import {
+  cap,
+  type Selection,
+  type SelectionValue,
+  type SessionCapabilities,
+  type ToolItem,
+  type ToolKind,
+} from "@anywhere-labs/aap";
+
+type ModeTone = "accent" | "warning" | "danger";
+
+export const CODEX_MODES: ReadonlyArray<{ value: string; label: string; description: string; tone?: ModeTone }> = [
+  { value: "default", label: "Ask", description: "Ask before running commands or changing files" },
+  { value: "plan", label: "Plan", description: "Planning mode: read-only, no execution", tone: "accent" },
+  { value: "auto", label: "Auto", description: "Auto-approve trusted operations", tone: "warning" },
+  { value: "bypass", label: "Bypass", description: "Skip all permission checks", tone: "danger" },
+];
+
+export const EFFORT_LABELS: Record<string, string> = {
+  low: "Low",
+  medium: "Medium",
+  high: "High",
+};
+
+export interface CodexCatalog {
+  models: Array<{ id: string; displayName: string; description: string; efforts: string[]; defaultEffort: string }>;
+  profiles: Array<{ id: string; description: string | null; allowed: boolean }>;
+}
+
+export function buildCodexPreSessionSelections(
+  catalog: CodexCatalog,
+  draft: Record<string, SelectionValue> = {},
+): Selection[] {
+  const selections: Selection[] = [];
+  if (catalog.models.length > 0) {
+    const wanted = typeof draft.model === "string" ? draft.model : undefined;
+    const selected = catalog.models.find((m) => m.id === wanted) ?? catalog.models[0]!;
+    selections.push({
+      id: "model",
+      kind: "single",
+      role: "model",
+      label: "Model",
+      placement: "primary",
+      value: selected.id,
+      options: catalog.models.map((m) => ({
+        value: m.id,
+        label: m.displayName,
+        ...(m.description ? { description: m.description } : {}),
+      })),
+    });
+    if (selected.efforts.length > 0) {
+      const wantedEffort = typeof draft.effort === "string" ? draft.effort : undefined;
+      const chosen = wantedEffort && selected.efforts.includes(wantedEffort) ? wantedEffort : selected.defaultEffort;
+      selections.push({
+        id: "effort",
+        kind: "single",
+        role: "effort",
+        label: "Effort",
+        placement: "primary",
+        value: chosen,
+        options: selected.efforts.map((e) => ({ value: e, label: EFFORT_LABELS[e] ?? e })),
+      });
+    }
+  }
+  const wantedMode = typeof draft.mode === "string" ? draft.mode : undefined;
+  const mode = CODEX_MODES.some((m) => m.value === wantedMode) ? wantedMode! : "default";
+  selections.push({
+    id: "mode",
+    kind: "single",
+    role: "mode",
+    label: "Permissions",
+    placement: "primary",
+    value: mode,
+    options: CODEX_MODES.map((m) => ({
+      value: m.value,
+      label: m.label,
+      description: m.description,
+      ...(m.tone ? { tone: m.tone } : {}),
+    })),
+  });
+  return selections;
+}
+
+export function buildCodexCapabilities(flags: { running: boolean }): SessionCapabilities {
+  const busy = flags.running;
+  return {
+    send: busy ? cap(true, false, "turn_running") : cap(true, true),
+    steer: busy ? cap(true, true) : cap(true, false, "no_active_turn"),
+    queue: busy ? cap(true, true) : cap(true, false, "session_idle"),
+    interrupt: busy ? cap(true, true) : cap(true, false, "no_active_turn"),
+    rename: cap(true, true),
+    delete: busy ? cap(true, false, "turn_running") : cap(true, true),
+    fork: busy ? cap(true, false, "turn_running") : cap(true, true),
+    rewind: cap(false, false, "files_not_supported"),
+    set_selections: cap(true, true),
+    run_command: busy ? cap(true, false, "turn_running") : cap(true, true),
+    input_image: cap(true, true),
+    input_audio: cap(false),
+    input_file: cap(true, true),
+  };
+}
+
+export function toolKind(name: string): ToolKind {
+  if (name.startsWith("unified_exec") || name === "shell") return "execute";
+  if (name.startsWith("fs_")) {
+    if (name === "fs_readFile" || name === "fs_readDirectory" || name === "fs_getMetadata") return "read";
+    if (name === "fs_writeFile" || name === "fs_createDirectory" || name === "fs_copy" || name === "fs_remove") return "write";
+  }
+  if (name.startsWith("web_")) return "fetch";
+  return "other";
+}
+
+function clip(text: string, max = 120): string {
+  const one = text.replace(/\s+/gu, " ").trim();
+  return one.length > max ? `${one.slice(0, max - 1)}…` : one;
+}
+
+export function toolTitle(name: string, args: unknown): string {
+  const isRec = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
+  const a = isRec(args) ? args : {};
+  const str = (v: unknown): string | undefined => (typeof v === "string" && v.length > 0 ? v : undefined);
+  if (name === "unified_exec" || name === "shell") return clip(str(a.command) ?? "Shell");
+  if (name === "fs_readFile") return `Read ${str(a.path) ?? ""}`.trim();
+  if (name === "fs_writeFile") return `Write ${str(a.path) ?? ""}`.trim();
+  if (name === "fs_createDirectory") return `Mkdir ${str(a.path) ?? ""}`.trim();
+  if (name === "fs_remove") return `Remove ${str(a.path) ?? ""}`.trim();
+  if (name.startsWith("web_")) return clip(`Fetch ${str(a.url) ?? ""}`.trim());
+  return name;
+}

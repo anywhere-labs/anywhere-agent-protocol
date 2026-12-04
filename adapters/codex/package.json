@@ -1,0 +1,35 @@
+{
+  "name": "@anywhere-labs/aap-adapter-codex",
+  "version": "0.1.0",
+  "description": "First-party native Anywhere Agent Protocol (AAP) adapter for Codex, driven through the codex app-server JSON-RPC protocol",
+  "license": "MIT",
+  "type": "module",
+  "main": "dist/src/index.js",
+  "types": "dist/src/index.d.ts",
+  "bin": {
+    "aap-adapter-codex": "./dist/src/cli.js"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/src/index.d.ts",
+      "import": "./dist/src/index.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "dist/src",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=22.5.0"
+  },
+  "sideEffects": false,
+  "scripts": {
+    "build": "node -e \"require('fs').rmSync('dist', { recursive: true, force: true })\" && tsc -p tsconfig.json",
+    "check": "tsc -p tsconfig.json --noEmit",
+    "test": "yarn build && node --no-warnings=ExperimentalWarning --test dist/tests/*.test.js"
+  },
+  "dependencies": {
+    "@anywhere-labs/aap": "0.1.0"
+  }
+}
