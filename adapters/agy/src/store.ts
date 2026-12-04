@@ -226,6 +226,30 @@ export function hasPrecompactBackupSync(geminiDir: string, appDataDir: string, s
   }
 }
 
+/**
+ * Stable fallback time for a conversation whose summary row has no `last_modified_time` (a session that never ran a
+ * turn): the mtime of its conversation file. Unlike `now`, it does not change between listings. The file can live in
+ * another app data dir than the one the row names (summaries are copied between dirs, conversation files are not),
+ * so every known dir is searched after the row's own.
+ */
+function conversationFileMtime(
+  geminiDir: string,
+  appDataDirs: readonly string[],
+  sessionId: string,
+): string | undefined {
+  for (const appDataDir of appDataDirs) {
+    for (const ext of ["db", "pb", "sqlite"] as const) {
+      try {
+        const stat = statSync(path.join(geminiDir, appDataDir, "conversations", `${sessionId}.${ext}`));
+        return stat.mtime.toISOString();
+      } catch {
+        // not this extension
+      }
+    }
+  }
+  return undefined;
+}
+
 export interface StoreIndexSnapshot {
   summaries: Map<string, AgyStoredSummary>;
   parentByChild: Map<string, string>;
@@ -236,6 +260,7 @@ function readSingleDbSummaries(
   geminiDir: string,
   appDataDir: string,
   out: StoreIndexSnapshot,
+  searchDirs: readonly string[],
 ): void {
   const dbPath = path.join(geminiDir, appDataDir, "conversation_summaries.db");
   if (!existsSync(dbPath)) return;
@@ -294,7 +319,9 @@ function readSingleDbSummaries(
       const ann = readAnnotationSync(geminiDir, rowAppDir, sessionId);
       const rawTitle = typeof row.title === "string" && row.title.trim() ? row.title.trim() : undefined;
       const preview = typeof row.preview === "string" && row.preview.trim() ? row.preview.trim() : undefined;
-      const updatedAt = parseSqliteTimestamp(row.last_modified_time);
+      const updatedAt =
+        parseSqliteTimestamp(row.last_modified_time) ??
+        conversationFileMtime(geminiDir, [rowAppDir, ...searchDirs], sessionId);
       const cwd = parseFirstWorkspaceCwd(row.workspace_uris);
 
       const summary: AgyStoredSummary = {
@@ -344,7 +371,7 @@ export function readStoreIndex(
   };
 
   for (const dir of appDataDirs) {
-    readSingleDbSummaries(geminiDir, dir, index);
+    readSingleDbSummaries(geminiDir, dir, index, appDataDirs);
   }
 
   // Fallback discovery from annotations/ or conversations/ for conversations not yet indexed in SQLite
@@ -391,6 +418,7 @@ export function inferSessionAppDataDir(
     if (
       existsSync(path.join(base, "conversations", `${sessionId}.pb`)) ||
       existsSync(path.join(base, "conversations", `${sessionId}.sqlite`)) ||
+      existsSync(path.join(base, "conversations", `${sessionId}.db`)) ||
       existsSync(path.join(base, "brain", sessionId)) ||
       existsSync(path.join(base, "annotations", `${sessionId}.pbtxt`))
     ) {

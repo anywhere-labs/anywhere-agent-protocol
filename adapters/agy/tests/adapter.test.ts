@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import * as path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, it } from "node:test";
 
 import type { CallOptions, ContentPart, Snapshot } from "@anywhere-labs/aap";
@@ -9,7 +10,7 @@ import { AapError } from "@anywhere-labs/aap";
 
 import { AgyAgentAdapter, type AgyAdapterOptions } from "../src/adapter.js";
 import type { AgyCliRunner } from "../src/cli-runner.js";
-import { DEFAULT_SECONDARY_APP_DATA_DIR } from "../src/store.js";
+import { DEFAULT_SECONDARY_APP_DATA_DIR, inferSessionAppDataDir } from "../src/store.js";
 import { FakeAgy, FakeRpcError } from "./fake-agy.js";
 
 const ctx: CallOptions = { signal: new AbortController().signal };
@@ -559,5 +560,63 @@ describe("AgyAgentAdapter — hydration", () => {
     const items = snapshot.turns[0]!.items;
     assert.equal(items[0]!.type, "user");
     assert.equal(snapshot.load.state, "ready");
+  });
+});
+
+describe("AgyAgentAdapter — conversations with no summary time", () => {
+  it("uses the conversation file mtime instead of claiming the session was updated now", async () => {
+    const { adapter, geminiDir } = await setup();
+    const sessionId = "66666666-7777-8888-9999-aaaaaaaaaaaa";
+    const appDir = path.join(geminiDir, "antigravity-cli");
+    const convDir = path.join(appDir, "conversations");
+    mkdirSync(convDir, { recursive: true });
+
+    // A session created but never used: the summary row exists, but every time column is the Go zero value.
+    const createSummariesDb = (dir: string): void => {
+      mkdirSync(path.join(geminiDir, dir), { recursive: true });
+      const db = new DatabaseSync(path.join(geminiDir, dir, "conversation_summaries.db"));
+      db.exec(`
+        CREATE TABLE conversation_summaries (
+          conversation_id text PRIMARY KEY, title text NOT NULL DEFAULT '', preview text NOT NULL DEFAULT '',
+          step_count integer NOT NULL DEFAULT 0, last_modified_time datetime NOT NULL,
+          workspace_uris text NOT NULL, status text NOT NULL DEFAULT '', source text NOT NULL DEFAULT '',
+          project_id text NOT NULL DEFAULT '', agent_name text NOT NULL DEFAULT '',
+          parent_conversation_id text NOT NULL DEFAULT '', nesting_depth integer NOT NULL DEFAULT 0,
+          battle_id text NOT NULL DEFAULT '', winning_conversation_id text NOT NULL DEFAULT '',
+          not_fully_idle numeric NOT NULL DEFAULT false, killed numeric NOT NULL DEFAULT false,
+          last_user_input_time datetime NOT NULL, last_user_input_step_index integer NOT NULL DEFAULT -1,
+          app_data_dir text NOT NULL DEFAULT '', raw_summary blob, group_id text NOT NULL DEFAULT ''
+        );
+      `);
+      db.prepare(
+        `INSERT INTO conversation_summaries
+           (conversation_id, last_modified_time, workspace_uris, last_user_input_time, app_data_dir)
+         VALUES (?, '0001-01-01 00:00:00+00:00', '["file:///tmp"]', '0001-01-01 00:00:00+00:00', ?)`,
+      ).run(sessionId, dir);
+      db.close();
+    };
+    createSummariesDb("antigravity-cli");
+    // Antigravity copies summary rows into the other app data dir, but not the conversation file itself.
+    createSummariesDb("antigravity");
+
+    const dbFile = path.join(convDir, `${sessionId}.db`);
+    writeFileSync(dbFile, "");
+    const mtime = new Date("2026-12-01T09:00:00.000Z");
+    utimesSync(dbFile, mtime, mtime);
+
+    const listed = await adapter.getSessions({}, ctx);
+    const session = listed.sessions.find((item) => item.id === sessionId);
+    assert.ok(session, "session should be listed");
+    assert.equal(session.updated_at, mtime.toISOString());
+  });
+
+  it("infers the app data dir from a `.db` conversation file", async () => {
+    const { geminiDir } = await setup();
+    const sessionId = "bbbbbbbb-cccc-dddd-eeee-ffffffffffff";
+    const convDir = path.join(geminiDir, "antigravity-cli", "conversations");
+    mkdirSync(convDir, { recursive: true });
+    writeFileSync(path.join(convDir, `${sessionId}.db`), "");
+
+    assert.equal(inferSessionAppDataDir(geminiDir, sessionId), "antigravity-cli");
   });
 });
