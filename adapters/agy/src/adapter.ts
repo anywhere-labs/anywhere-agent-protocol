@@ -109,6 +109,8 @@ export interface AgyAdapterOptions {
   initTimeoutMs?: number;
   catalogCacheTtlMs?: number;
   onStderr?: (line: string) => void;
+  /** Called once when the primary `agy acp` worker exits on its own (not on `close()`). */
+  onExit?: (reason: string) => void;
 }
 
 function tryCanonicalizeCwd(cwd: string): string {
@@ -329,6 +331,11 @@ export class AgyAgentAdapter implements AapHandler {
   protected handlePrimaryExit(reason: string): void {
     this.fatalError = reason;
     this.syncAgentDescriptor();
+    try {
+      this.options.onExit?.(reason);
+    } catch {
+      // A listener's failure must not break worker teardown.
+    }
   }
 
   protected syncAgentDescriptor(): void {
