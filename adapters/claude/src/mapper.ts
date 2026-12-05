@@ -336,11 +336,25 @@ export function userTextToParts(content: unknown): ContentPart[] | null {
   return parts;
 }
 
+/** How Claude Code opens the summary it writes for a compacted conversation. */
+export const COMPACTION_MARKER = "This session is being continued from a previous conversation";
+
+/** The summary part of a compaction message, without Claude's boilerplate intro; `null` for anything else. */
+export function compactSummaryText(content: unknown): string | null {
+  const parts = userTextToParts(content);
+  const text = parts?.map((p) => (p.type === "text" ? p.text : "")).join("\n").trim() ?? "";
+  if (!text.startsWith(COMPACTION_MARKER)) return null;
+  const idx = text.search(/\nSummary:/u);
+  return (idx >= 0 ? text.slice(idx + 1) : text).trim();
+}
+
 export interface HistoryMessage {
   type: "user" | "assistant" | "system";
   uuid: string;
   message: unknown;
   parent_tool_use_id: string | null;
+  /** A compaction summary Claude wrote after compacting the conversation; shown as a compaction notice, not a prompt. */
+  compact?: boolean;
 }
 
 export interface BuiltHistory {
@@ -391,10 +405,24 @@ export function buildHistory(messages: readonly HistoryMessage[], at: string): B
         }
       }
       const hasToolResult = Array.isArray(content) && content.some((b) => isRec(b) && b.type === "tool_result");
-      const parts = hasToolResult ? null : userTextToParts(content);
-      if (parts) {
-        cur = open(msg.uuid, msg.uuid);
-        cur.items.push({ id: `u_${msg.uuid}`, seq: 0, type: "user", parts });
+      if (msg.compact) {
+        // The summary Claude wrote for the compacted part: a notice on the timeline, not a prompt from the user.
+        cur = open(msg.uuid);
+        const summary = compactSummaryText(content);
+        cur.items.push({
+          id: `cmp_${msg.uuid}`,
+          seq: 0,
+          type: "notice",
+          kind: "compaction",
+          title: "Context compacted",
+          ...(summary ? { detail: summary } : {}),
+        });
+      } else {
+        const parts = hasToolResult ? null : userTextToParts(content);
+        if (parts) {
+          cur = open(msg.uuid, msg.uuid);
+          cur.items.push({ id: `u_${msg.uuid}`, seq: 0, type: "user", parts });
+        }
       }
     } else if (msg.type === "assistant" && Array.isArray(content)) {
       cur ??= open(msg.uuid);

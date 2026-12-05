@@ -203,6 +203,145 @@ describe('ClaudeAgentAdapter — compaction', () => {
     const all = await h.adapter.getSessions({ cwd: h.cwd }, ctx);
     assert.equal(all.sessions.filter((s) => s.title === 'Same').length, 2);
   });
+
+  const record = (value: Record<string, unknown>): string => `${JSON.stringify(value)}\n`;
+
+  async function withConfig(): Promise<{ h: Harness; projectDir: string }> {
+    const configRoot = realpathSync(mkdtempSync(path.join(os.tmpdir(), 'claude-config-')));
+    cleanups.push(() => rmSync(configRoot, { recursive: true, force: true }));
+    const h = await setup({ claudeConfigDir: configRoot });
+    const projectDir = path.join(configRoot, 'projects', '-project');
+    mkdirSync(projectDir, { recursive: true });
+    return { h, projectDir };
+  }
+
+  it('folds a copied transcript (a resume writes the history to a new session file) into one conversation', async () => {
+    const { h, projectDir } = await withConfig();
+    const createdAt = Date.now() - 60_000;
+    h.fake.addSession({
+      id: 's-a',
+      cwd: h.cwd,
+      title: 'Copied',
+      createdAt,
+      modified: createdAt + 1_000,
+      firstPrompt: 'hello',
+      messages: [userMsg('u1', 'hello'), assistantMsg('a1', 'hi')],
+    });
+    h.fake.addSession({
+      id: 's-b',
+      cwd: h.cwd,
+      title: 'Copied',
+      createdAt: createdAt + 30_000,
+      modified: createdAt + 30_000,
+      firstPrompt: 'hello',
+      messages: [],
+    });
+    // Both files open with the same user message (same uuid): the second is a copy of the first, then continues.
+    writeFileSync(
+      path.join(projectDir, 's-a.jsonl'),
+      record({ type: 'user', uuid: 'u1', message: { role: 'user', content: 'hello' } }) +
+        record({ type: 'assistant', uuid: 'a1', parentUuid: 'u1', message: { content: [{ type: 'text', text: 'hi' }] } }),
+    );
+    writeFileSync(
+      path.join(projectDir, 's-b.jsonl'),
+      record({ type: 'user', uuid: 'u1', message: { role: 'user', content: 'hello' } }) +
+        record({ type: 'assistant', uuid: 'a1', parentUuid: 'u1', message: { content: [{ type: 'text', text: 'hi' }] } }) +
+        record({ type: 'user', uuid: 'u2', parentUuid: 'a1', message: { role: 'user', content: 'again' } }),
+    );
+    await h.adapter.getSession({ session_id: 's-a' }, ctx);
+
+    const all = await h.adapter.getSessions({ cwd: h.cwd }, ctx);
+    const copies = all.sessions.filter((s) => s.title === 'Copied');
+    assert.equal(copies.length, 1);
+    assert.equal(copies[0]!.id, 's-a');
+    assert.equal(copies[0]!.native_session_id, 's-b');
+
+    const snap = await h.adapter.getSnapshot({ session_id: 's-a' }, ctx);
+    assert.deepEqual(snap.turns.map((t) => t.id), ['u1', 'u2']);
+  });
+
+  it('keeps a fork its own conversation even though it opens with the same user message', async () => {
+    const { h, projectDir } = await withConfig();
+    const createdAt = Date.now() - 60_000;
+    for (const [id, tag, at] of [
+      ['s-src', undefined, createdAt],
+      ['s-fork', 'aa-fork', createdAt + 30_000],
+    ] as const) {
+      h.fake.addSession({
+        id,
+        cwd: h.cwd,
+        title: id === 's-fork' ? 'Forked (fork)' : 'Source',
+        createdAt: at,
+        modified: at,
+        firstPrompt: 'hello',
+        messages: [],
+        ...(tag ? { tag } : {}),
+      });
+      writeFileSync(
+        path.join(projectDir, `${id}.jsonl`),
+        record({ type: 'user', uuid: 'u1', message: { role: 'user', content: 'hello' } }) +
+          record({ type: 'assistant', uuid: 'a1', parentUuid: 'u1', message: { content: [{ type: 'text', text: 'hi' }] } }),
+      );
+    }
+    await h.adapter.getSession({ session_id: 's-src' }, ctx);
+    const all = await h.adapter.getSessions({ cwd: h.cwd }, ctx);
+    assert.equal(all.sessions.filter((s) => s.title === 'Source' || s.title === 'Forked (fork)').length, 2);
+  });
+
+  it('hydrates the part before a compaction and shows the summary as a compaction notice', async () => {
+    const { h, projectDir } = await withConfig();
+    h.fake.addSession({ id: 's-cmp', cwd: h.cwd, title: 'Compacted', firstPrompt: 'hello', messages: [] });
+    writeFileSync(
+      path.join(projectDir, 's-cmp.jsonl'),
+      record({ type: 'user', uuid: 'u1', message: { role: 'user', content: 'hello' } }) +
+        record({ type: 'assistant', uuid: 'a1', parentUuid: 'u1', message: { content: [{ type: 'text', text: 'hi' }] } }) +
+        record({ type: 'system', subtype: 'compact_boundary', uuid: 'b1', parentUuid: null, logicalParentUuid: 'a1' }) +
+        record({
+          type: 'user',
+          uuid: 's1',
+          parentUuid: 'b1',
+          isCompactSummary: true,
+          message: {
+            role: 'user',
+            content: 'This session is being continued from a previous conversation that ran out of context.\n\nSummary:\n- did things',
+          },
+        }) +
+        record({ type: 'user', uuid: 'u2', parentUuid: 's1', message: { role: 'user', content: 'again' } }) +
+        record({ type: 'assistant', uuid: 'a2', parentUuid: 'u2', message: { content: [{ type: 'text', text: 'sure' }] } }),
+    );
+    await h.adapter.getSession({ session_id: 's-cmp' }, ctx);
+
+    const snap = await h.adapter.getSnapshot({ session_id: 's-cmp' }, ctx);
+    assert.deepEqual(snap.turns.map((t) => t.id), ['u1', 's1', 'u2']);
+    const notice = snap.turns[1]!.items.find((item) => item.type === 'notice');
+    assert.ok(notice && notice.type === 'notice');
+    assert.equal(notice.kind, 'compaction');
+    assert.match(String(notice.detail), /did things/);
+    assert.ok(!snap.turns[1]!.items.some((item) => item.type === 'user'), 'the summary is not a user message');
+  });
+
+  it('fills the compaction notice with the summary instead of adding a summary message', async () => {
+    const h = await setup();
+    h.fake.handler = async (q, user) => {
+      q.emit({ type: 'system', subtype: 'compact_boundary', uuid: 'b1' });
+      q.emit({
+        type: 'user',
+        uuid: 's1',
+        isCompactSummary: true,
+        message: { role: 'user', content: 'This session is being continued from a previous conversation that ran out of context.\n\nSummary:\n- kept' },
+      });
+      q.reply(user, 'done');
+    };
+    const { session } = await h.adapter.createSession({ cwd: h.cwd, initial_send: { client_msg_id: 'c1', parts: text('compact') } }, ctx);
+    const snap = await idle(h, session.id);
+    const notices = snap.turns.flatMap((t) => t.items).filter((item) => item.type === 'notice');
+    assert.equal(notices.length, 1);
+    const notice = notices[0]!;
+    assert.ok(notice.type === 'notice');
+    assert.match(String(notice.detail), /kept/);
+    const userItems = snap.turns.flatMap((t) => t.items).filter((item) => item.type === 'user');
+    assert.ok(!userItems.some((item) => item.type === 'user' && item.parts.some((part) => part.type === 'text' && part.text.includes('continued from'))));
+  });
 });
 
 describe('ClaudeAgentAdapter — interactions', () => {

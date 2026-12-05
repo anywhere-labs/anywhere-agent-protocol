@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { realpathSync } from "node:fs";
-import { open, readdir } from "node:fs/promises";
+import { open, readFile, readdir } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
@@ -57,10 +57,12 @@ import type {
 import {
   AGENT_TOOL_NAMES,
   CLAUDE_MODES,
+  COMPACTION_MARKER,
   buildClaudeCapabilities,
   buildHistory,
   buildPreSessionSelections,
   buildToolItem,
+  compactSummaryText,
   isRec,
   partsToClaudeContent,
   todosToEntries,
@@ -76,6 +78,7 @@ export interface ClaudeSdk {
   getSessionMessages: typeof sdk.getSessionMessages;
   getSessionInfo: typeof sdk.getSessionInfo;
   renameSession: typeof sdk.renameSession;
+  tagSession: typeof sdk.tagSession;
   deleteSession: typeof sdk.deleteSession;
   forkSession: typeof sdk.forkSession;
   listSubagents: typeof sdk.listSubagents;
@@ -194,6 +197,8 @@ interface SessionState {
   live: LiveQuery | null;
   starting: Promise<LiveQuery> | null;
   turn: { id: ID; interrupted: boolean } | null;
+  /** The compaction notice the boundary already opened, so the summary that follows fills it in instead of adding another. */
+  compactionNotice?: { id: string; seq: number; target: Target };
   /** User messages handed to Claude that no `result` has answered yet. */
   outstanding: Set<string>;
   sent: Set<string>;
@@ -217,7 +222,49 @@ interface SessionState {
 
 const DEFAULT_TITLE = "New conversation";
 /** How the first user message of the session file Claude Code writes after a compaction begins. */
-const CONTINUATION_MARKER = "This session is being continued from a previous conversation";
+const CONTINUATION_MARKER = COMPACTION_MARKER;
+/** Tag this adapter puts on a session it forked, so the fork stays its own conversation instead of folding back. */
+const AA_FORK_TAG = "aa-fork";
+
+/** One line of a Claude transcript, as far as hydration and compaction folding read it. */
+interface TranscriptRecord {
+  type?: string;
+  subtype?: string;
+  uuid?: string;
+  parentUuid?: string | null;
+  logicalParentUuid?: string | null;
+  isSidechain?: boolean;
+  isCompactSummary?: boolean;
+  parent_tool_use_id?: string | null;
+  message?: unknown;
+}
+
+/**
+ * The conversation a transcript holds, oldest first. A compaction leaves a boundary whose `parentUuid` is empty and
+ * whose `logicalParentUuid` leads back into the compacted part; following both crosses compactions that
+ * `getSessionMessages` stops at, so the earlier part stays visible.
+ */
+function transcriptMessages(records: TranscriptRecord[]): TranscriptRecord[] {
+  const byUuid = new Map<string, TranscriptRecord>();
+  for (const rec of records) if (typeof rec.uuid === "string") byUuid.set(rec.uuid, rec);
+  let cur: TranscriptRecord | undefined;
+  for (let i = records.length - 1; i >= 0; i -= 1) {
+    const rec = records[i]!;
+    if ((rec.type === "user" || rec.type === "assistant") && rec.isSidechain !== true && typeof rec.uuid === "string") {
+      cur = rec;
+      break;
+    }
+  }
+  const out: TranscriptRecord[] = [];
+  const seen = new Set<string>();
+  while (cur && typeof cur.uuid === "string" && !seen.has(cur.uuid)) {
+    seen.add(cur.uuid);
+    if ((cur.type === "user" || cur.type === "assistant") && cur.isSidechain !== true) out.push(cur);
+    const next = cur.parentUuid ?? cur.logicalParentUuid;
+    cur = typeof next === "string" ? byUuid.get(next) : undefined;
+  }
+  return out.reverse();
+}
 const TODO_SLOT = "todos";
 const PLAN_SLOT = "plan";
 
@@ -258,6 +305,10 @@ export class ClaudeAgentAdapter implements AapHandler {
   private readonly continuationCache = new Map<ID, boolean>();
   /** Native ids folded into a conversation, so a client still holding the pre-compaction id lands on it. */
   private readonly chainIds = new Map<ID, ID>();
+  /** The conversation a transcript's first user message belongs to, so copied session files fold instead of listing again. */
+  private readonly familyRoot = new Map<string, ID>();
+  /** A transcript's first user message uuid (its identity across copies); a transcript's opening never changes. */
+  private readonly identityCache = new Map<ID, string | null>();
   protected readonly states = new Map<ID, SessionState>();
   protected readonly pending = new Map<ID, PendingInteraction>();
   protected listedAt = 0;
@@ -478,11 +529,25 @@ export class ClaudeAgentAdapter implements AapHandler {
               continue;
             }
           }
+          // A resume copies the conversation into another session file, which keeps every message uuid — including
+          // the first one. Two transcripts that open with the same user message are one conversation.
+          const identity = await this.transcriptIdentity(info.sessionId);
+          const forked = info.tag === AA_FORK_TAG;
+          if (identity && !forked) {
+            const root = this.familyRoot.get(identity);
+            const host = root && root !== info.sessionId ? this.states.get(root) : undefined;
+            if (host) {
+              this.foldContinuation(host, info, title);
+              continue;
+            }
+          }
           const known = this.states.get(info.sessionId);
           if (!known) {
             const st = this.newState(info.sessionId, cwd, true);
             st.seenModified = info.lastModified;
             this.engine.registerSession(this.sessionFromInfo(info, st));
+            // A fork is a conversation of its own; copies of it fold into the fork from here on.
+            if (identity && (forked || !this.familyRoot.has(identity))) this.familyRoot.set(identity, info.sessionId);
             continue;
           }
           known.exists = true;
@@ -603,6 +668,88 @@ export class ClaudeAgentAdapter implements AapHandler {
     return null;
   }
 
+  /** The whole of a stored transcript; `null` when its file is not here (another host's, or a fake SDK's). */
+  private async readTranscript(sessionId: ID): Promise<TranscriptRecord[] | null> {
+    for (const dir of await this.claudeProjects()) {
+      let text: string;
+      try {
+        text = await readFile(join(dir, `${sessionId}.jsonl`), "utf8");
+      } catch {
+        continue;
+      }
+      const records: TranscriptRecord[] = [];
+      for (const line of text.split("\n")) {
+        if (!line.trim()) continue;
+        try {
+          const rec = JSON.parse(line) as unknown;
+          if (isRec(rec)) records.push(rec as TranscriptRecord);
+        } catch {
+          // a torn last line while Claude is still writing; the next read gets it
+        }
+      }
+      return records;
+    }
+    return null;
+  }
+
+  /**
+   * The uuid of a transcript's first real user message. Copies of a conversation (a resume writes the whole history to
+   * a new session file) keep it, so it tells which transcript is the same conversation.
+   */
+  private async transcriptIdentity(sessionId: ID): Promise<string | null> {
+    const cached = this.identityCache.get(sessionId);
+    if (cached !== undefined) return cached;
+    const head = await this.readTranscriptHead(sessionId);
+    if (head === null) return null; // not readable yet: ask again on the next refresh
+    let identity: string | null = null;
+    for (const line of head.split("\n")) {
+      if (!line.trim()) continue;
+      let rec: TranscriptRecord;
+      try {
+        rec = JSON.parse(line) as TranscriptRecord;
+      } catch {
+        continue;
+      }
+      if (rec.type !== "user" || typeof rec.uuid !== "string" || rec.isSidechain === true) continue;
+      const content = isRec(rec.message) ? rec.message.content : undefined;
+      if (Array.isArray(content) && content.length > 0 && content.every((b) => isRec(b) && b.type === "tool_result")) continue;
+      identity = rec.uuid;
+      break;
+    }
+    this.identityCache.set(sessionId, identity);
+    return identity;
+  }
+
+  /**
+   * Everything the conversation said, oldest transcript first and deduplicated by message uuid: a copied transcript
+   * holds the whole history, and a compaction that started a new session file leaves the earlier part in the earlier
+   * transcript.
+   */
+  private async historyMessages(st: SessionState): Promise<HistoryMessage[]> {
+    const ids = st.chain.length > 0 ? st.chain : [st.nativeId ?? st.id];
+    const out: HistoryMessage[] = [];
+    const seen = new Set<string>();
+    for (const id of ids) {
+      const records = await this.readTranscript(id);
+      if (records === null) continue;
+      for (const rec of transcriptMessages(records)) {
+        if (typeof rec.uuid !== "string" || seen.has(rec.uuid)) continue;
+        seen.add(rec.uuid);
+        const content = isRec(rec.message) ? rec.message.content : undefined;
+        const compact = rec.isCompactSummary === true || compactSummaryText(content) !== null;
+        out.push({
+          type: rec.type === "assistant" ? "assistant" : "user",
+          uuid: rec.uuid,
+          message: rec.message,
+          parent_tool_use_id: typeof rec.parent_tool_use_id === "string" ? rec.parent_tool_use_id : null,
+          ...(compact ? { compact: true } : {}),
+        });
+      }
+    }
+    if (out.length > 0) return out;
+    return (await this.sdk.getSessionMessages(st.nativeId ?? st.id, { dir: st.cwd })) as HistoryMessage[];
+  }
+
   protected ensureHydrated(st: SessionState): Promise<void> {
     if (!st.hydration) {
       st.hydration = this.hydrate(st).catch((err: unknown) => {
@@ -616,13 +763,14 @@ export class ClaudeAgentAdapter implements AapHandler {
   protected async hydrate(st: SessionState): Promise<void> {
     if (!st.exists || st.live || st.turn) return;
     const session = this.engine.getSession(st.id);
-    const messages = (await this.sdk.getSessionMessages(st.nativeId ?? st.id, { dir: st.cwd })) as HistoryMessage[];
+    const messages = await this.historyMessages(st);
     if (st.live || st.turn) return;
     const built = buildHistory(messages, session.updated_at);
     for (const slot of this.engine.getSnapshot(st.id, 0).slots) this.engine.deleteSlot(st.id, slot.id);
     st.slots.clear();
     st.toolSlots.clear();
     st.lastUuid.clear();
+    st.compactionNotice = undefined;
     for (const turn of built.turns) {
       const last = isRec(turn.ext) && typeof turn.ext["claude/last_uuid"] === "string" ? turn.ext["claude/last_uuid"] : undefined;
       if (last) st.lastUuid.set(turn.id, last);
@@ -803,8 +951,10 @@ export class ClaudeAgentAdapter implements AapHandler {
           if (nativeId === (st.nativeId ?? st.id)) throw err;
         });
         this.continuationCache.delete(nativeId);
+        this.identityCache.delete(nativeId);
       }
     }
+    for (const [identity, root] of this.familyRoot) if (root === st.id) this.familyRoot.delete(identity);
     this.states.delete(st.id);
     this.engine.deleteSession(st.id);
     return { ok: true };
@@ -833,6 +983,8 @@ export class ClaudeAgentAdapter implements AapHandler {
       title,
       ...(upTo ? { upToMessageId: upTo } : {}),
     });
+    // A fork is a conversation the user asked for: tag it so refreshSessions keeps it apart from its source.
+    await this.sdk.tagSession(forked.sessionId, AA_FORK_TAG, { dir: st.cwd }).catch(() => undefined);
     const next = this.newState(forked.sessionId, st.cwd, true);
     next.model = st.model;
     next.effort = st.effort;
@@ -1615,18 +1767,45 @@ export class ClaudeAgentAdapter implements AapHandler {
     return this.engine.allocateItemSeq(st.id, target.turnId, target.slotId);
   }
 
-  protected notice(st: SessionState, kind: string, title: string, detail?: string): void {
+  protected notice(st: SessionState, kind: string, title: string, detail?: string): { id: string; seq: number; target: Target } {
     const wasIdle = !st.turn;
     const target = this.target(st, null);
-    this.upsert(st, target, {
+    const item: TimelineItem = {
       id: `n_${randomUUID()}`,
       seq: this.nextSeq(st, target),
       type: "notice",
       kind,
       title,
       ...(detail ? { detail } : {}),
-    });
+    };
+    this.upsert(st, target, item);
     if (wasIdle) this.finishTurn(st, "completed");
+    return { id: item.id, seq: item.seq, target };
+  }
+
+  /**
+   * The summary of a compaction fills the notice its boundary opened, so the timeline shows one compaction with its
+   * summary rather than a giant user message. Claude writes it as a prompt on the user's behalf.
+   */
+  protected fillCompaction(st: SessionState, summary: string): void {
+    const opened = st.compactionNotice;
+    st.compactionNotice = undefined;
+    if (!opened) {
+      this.notice(st, "compaction", "Context compacted", summary || undefined);
+      return;
+    }
+    this.upsert(
+      st,
+      opened.target,
+      {
+        id: opened.id,
+        seq: opened.seq,
+        type: "notice",
+        kind: "compaction",
+        title: "Context compacted",
+        ...(summary ? { detail: summary } : {}),
+      },
+    );
   }
 
   // Streaming: text and thinking grow by deltas; upserts are coalesced so a long answer is not re-sent per token.
@@ -1796,6 +1975,14 @@ export class ClaudeAgentAdapter implements AapHandler {
     const uuid = typeof m.uuid === "string" ? m.uuid : undefined;
     const body = isRec(m.message) ? m.message : {};
     const content = body.content;
+    if (!parent) {
+      // A compaction summary arrives as a user message; it belongs in the compaction notice, not on the timeline.
+      const summary = m.isCompactSummary === true ? (compactSummaryText(content) ?? "") : compactSummaryText(content);
+      if (summary !== null) {
+        this.fillCompaction(st, summary);
+        return;
+      }
+    }
     let sawToolResult = false;
     if (Array.isArray(content)) {
       for (const block of content) {
@@ -1843,7 +2030,7 @@ export class ClaudeAgentAdapter implements AapHandler {
         return;
       }
       case "compact_boundary":
-        this.notice(st, "compaction", "Context compacted");
+        st.compactionNotice = this.notice(st, "compaction", "Context compacted");
         return;
       case "local_command_output": {
         const text = typeof m.content === "string" ? m.content : "";

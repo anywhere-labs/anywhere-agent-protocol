@@ -143,6 +143,8 @@ export interface StoredSession {
   createdAt?: number;
   /** First real user prompt; Claude omits it on a session that begins with a compaction summary. */
   firstPrompt?: string;
+  /** User-set session tag, as `listSessions` reports it. */
+  tag?: string;
 }
 
 /** In-memory `ClaudeSdk`: sessions live in a map, every `query()` becomes a recorded FakeQuery. */
@@ -150,6 +152,7 @@ export class FakeSdk {
   readonly queries: FakeQuery[] = [];
   readonly sessions = new Map<string, StoredSession>();
   readonly renamed: Array<{ id: string; title: string }> = [];
+  readonly tagged: Array<{ id: string; tag: string | null }> = [];
   readonly deleted: string[] = [];
   readonly forks: Array<{ id: string; upToMessageId?: string; title?: string }> = [];
   handler: PromptHandler = (query, user) => query.reply(user, 'ok');
@@ -176,6 +179,7 @@ export class FakeSdk {
         summary: s.title ?? 'Untitled',
         ...(s.title ? { customTitle: s.title } : {}),
         ...(s.firstPrompt !== undefined ? { firstPrompt: s.firstPrompt } : {}),
+        ...(s.tag !== undefined ? { tag: s.tag } : {}),
         lastModified: s.modified ?? Date.now(),
         ...(s.createdAt !== undefined ? { createdAt: s.createdAt } : {}),
         cwd: s.cwd,
@@ -189,6 +193,11 @@ export class FakeSdk {
       this.renamed.push({ id, title });
       const s = this.sessions.get(id);
       if (s) s.title = title;
+    },
+    tagSession: async (id: string, tag: string | null) => {
+      this.tagged.push({ id, tag });
+      const s = this.sessions.get(id);
+      if (s) s.tag = tag ?? undefined;
     },
     deleteSession: async (id: string) => {
       this.deleted.push(id);
