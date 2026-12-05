@@ -62,6 +62,7 @@ import {
   DEFAULT_SECONDARY_APP_DATA_DIR,
   deleteIdleConversationFiles,
   hasPrecompactBackupSync,
+  hasSessionContentSync,
   inferSessionAppDataDir,
   readAnnotationSync,
   readBrainSlots,
@@ -99,6 +100,12 @@ import { AgyWorkerPool, DEFAULT_AGY_CLIENT_INFO, type AgyWorkerInstance, type Ag
  * in a real dir is never deleted by `session/close` and would surface as an unasked "Untitled session".
  */
 const CATALOG_PROBE_APP_DATA_DIR = "antigravity-catalog-probe";
+
+/** The first line of a conversation's preview, as a title candidate (Antigravity caps previews itself). */
+function previewTitle(preview: string | undefined): string | undefined {
+  const line = preview?.split("\n").map((part) => part.trim()).find(Boolean);
+  return line ? line.slice(0, 80) : undefined;
+}
 
 export interface AgyAdapterOptions {
   agentId?: string;
@@ -729,10 +736,24 @@ export class AgyAgentAdapter implements AapHandler {
       if (summary.archived) this.archivedIds.add(id);
       else this.archivedIds.delete(id);
       if (this.archivedIds.has(id) || this.deletedIds.has(id)) continue;
+      // A summary with no turns, no title and nothing on disk is a placeholder Antigravity never used: it would be
+      // listed as an "Untitled session" that cannot be loaded.
+      if (
+        summary.stepCount === 0 &&
+        !summary.title?.trim() &&
+        !summary.preview?.trim() &&
+        !hasSessionContentSync(this.geminiDir, [summary.appDataDir, this.primaryAppDataDir, ...this.secondaryAppDataDirs], id)
+      ) {
+        this.listedIds.delete(id);
+        continue;
+      }
+      // Antigravity often leaves a conversation untitled; its last preview ("看看 code 里有什么") names it better
+      // than "Untitled session".
+      const title = summary.title?.trim() || previewTitle(summary.preview);
       this.ensureManagedSession(id, {
         appDataDir: summary.appDataDir,
         ...(summary.cwd ? { cwd: summary.cwd } : {}),
-        ...(summary.title?.trim() ? { title: summary.title } : {}),
+        ...(title ? { title } : {}),
         ...(summary.updatedAt ? { updatedAt: summary.updatedAt } : {}),
       });
       this.listedIds.add(id);
@@ -754,11 +775,22 @@ export class AgyAgentAdapter implements AapHandler {
           seen.add(id);
           if (this.childIds.has(id) || this.archivedIds.has(id) || this.deletedIds.has(id)) continue;
           const summary = index.summaries.get(id);
+          // The server lists the same placeholders the summary rows hold; drop them here too.
+          if (
+            summary &&
+            summary.stepCount === 0 &&
+            !summary.title?.trim() &&
+            !summary.preview?.trim() &&
+            !hasSessionContentSync(this.geminiDir, [summary.appDataDir, this.primaryAppDataDir, ...this.secondaryAppDataDirs], id) &&
+            !this.engine.hasSession(id)
+          ) {
+            continue;
+          }
           const title = summary?.title?.trim()
             ? summary.title
             : typeof entry.title === "string" && entry.title.trim()
               ? entry.title.trim()
-              : undefined;
+              : previewTitle(summary?.preview);
           const updatedAt = entry.updatedAt ?? summary?.updatedAt;
           this.ensureManagedSession(id, {
             appDataDir: summary?.appDataDir ?? this.primaryAppDataDir,

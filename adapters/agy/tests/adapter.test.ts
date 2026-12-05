@@ -624,6 +624,73 @@ describe("AgyAgentAdapter — hydration", () => {
   });
 });
 
+describe("AgyAgentAdapter — untitled conversations and placeholders", () => {
+  /** A summaries DB with one row per conversation, as Antigravity writes it. */
+  const writeSummaries = (geminiDir: string, rows: Array<{ id: string; step: number; preview?: string }>): void => {
+    const dir = path.join(geminiDir, "antigravity");
+    mkdirSync(dir, { recursive: true });
+    const db = new DatabaseSync(path.join(dir, "conversation_summaries.db"));
+    db.exec(`
+      CREATE TABLE conversation_summaries (
+        conversation_id text PRIMARY KEY, title text NOT NULL DEFAULT '', preview text NOT NULL DEFAULT '',
+        step_count integer NOT NULL DEFAULT 0, last_modified_time datetime NOT NULL,
+        workspace_uris text NOT NULL, status text NOT NULL DEFAULT '', source text NOT NULL DEFAULT '',
+        project_id text NOT NULL DEFAULT '', agent_name text NOT NULL DEFAULT '',
+        parent_conversation_id text NOT NULL DEFAULT '', nesting_depth integer NOT NULL DEFAULT 0,
+        battle_id text NOT NULL DEFAULT '', winning_conversation_id text NOT NULL DEFAULT '',
+        not_fully_idle numeric NOT NULL DEFAULT false, killed numeric NOT NULL DEFAULT false,
+        last_user_input_time datetime NOT NULL, last_user_input_step_index integer NOT NULL DEFAULT -1,
+        app_data_dir text NOT NULL DEFAULT '', raw_summary blob, group_id text NOT NULL DEFAULT ''
+      );
+    `);
+    const insert = db.prepare(
+      `INSERT INTO conversation_summaries
+         (conversation_id, preview, step_count, last_modified_time, workspace_uris, last_user_input_time, app_data_dir)
+       VALUES (?, ?, ?, '2026-12-01 09:00:00+00:00', '["file:///tmp"]', '2026-12-01 09:00:00+00:00', 'antigravity')`,
+    );
+    for (const row of rows) insert.run(row.id, row.preview ?? "", row.step);
+    db.close();
+  };
+
+  it("skips a placeholder row and names an untitled conversation from its preview", async () => {
+    const { adapter, geminiDir } = await setup();
+    const placeholder = "11111111-2222-3333-4444-555555555555";
+    const untitled = "66666666-7777-8888-9999-000000000000";
+    writeSummaries(geminiDir, [
+      { id: placeholder, step: 0 },
+      { id: untitled, step: 12, preview: "看看 code 里有什么" },
+    ]);
+    // The untitled conversation ran, so its transcript is on disk.
+    const logs = path.join(geminiDir, "brain", untitled, ".system_generated", "logs");
+    mkdirSync(logs, { recursive: true });
+    writeFileSync(path.join(logs, "transcript.jsonl"), "");
+
+    const listed = await adapter.getSessions({}, ctx);
+    assert.equal(
+      listed.sessions.some((item) => item.id === placeholder),
+      false,
+      "a summary Antigravity never used is not a session",
+    );
+    assert.equal(listed.sessions.find((item) => item.id === untitled)?.title, "看看 code 里有什么");
+  });
+
+  it("skips a session whose conversation file has no replayable history", async () => {
+    const { adapter, geminiDir } = await setup();
+    const id = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+    writeSummaries(geminiDir, [{ id, step: 0 }]);
+    const convDir = path.join(geminiDir, "antigravity", "conversations");
+    mkdirSync(convDir, { recursive: true });
+    writeFileSync(path.join(convDir, `${id}.db`), "");
+
+    const listed = await adapter.getSessions({}, ctx);
+    assert.equal(
+      listed.sessions.some((item) => item.id === id),
+      false,
+      "a conversation file with nothing to replay opens empty, so it is not listed",
+    );
+  });
+});
+
 describe("AgyAgentAdapter — conversations with no summary time", () => {
   it("uses the conversation file mtime instead of claiming the session was updated now", async () => {
     const { adapter, geminiDir } = await setup();
@@ -664,6 +731,10 @@ describe("AgyAgentAdapter — conversations with no summary time", () => {
     writeFileSync(dbFile, "");
     const mtime = new Date("2026-12-01T09:00:00.000Z");
     utimesSync(dbFile, mtime, mtime);
+    // The turn it ran left a transcript; without one the session has nothing to replay and is not listed.
+    const logs = path.join(geminiDir, "brain", sessionId, ".system_generated", "logs");
+    mkdirSync(logs, { recursive: true });
+    writeFileSync(path.join(logs, "transcript.jsonl"), "");
 
     const listed = await adapter.getSessions({}, ctx);
     const session = listed.sessions.find((item) => item.id === sessionId);

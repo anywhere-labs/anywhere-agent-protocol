@@ -216,6 +216,36 @@ function parseFirstWorkspaceCwd(raw: unknown): string | undefined {
   return undefined;
 }
 
+/**
+ * Whether a conversation has history to replay: a transcript, an artifact or task logs under its brain dir.
+ * Antigravity leaves summary rows behind for sessions it never used (a new-session slot it closed, a subagent), and
+ * older ones keep a conversation file that its ACP `session/load` replays as nothing — listing either only shows an
+ * "Untitled session" that opens empty.
+ */
+export function hasSessionContentSync(
+  geminiDir: string,
+  appDataDirs: string | readonly string[],
+  sessionId: string,
+): boolean {
+  // A brain dir sits under the app data dir, or directly under ~/.gemini for the default layout.
+  const dirs = typeof appDataDirs === "string" ? [appDataDirs] : appDataDirs;
+  const brains = [path.join(geminiDir, "brain", sessionId), ...dirs.map((dir) => path.join(geminiDir, dir, "brain", sessionId))];
+  for (const brain of brains) {
+    if (existsSync(path.join(brain, ".system_generated", "logs", "transcript.jsonl"))) return true;
+    try {
+      if (readdirSync(brain).some((name) => name.endsWith(".md"))) return true;
+    } catch {
+      // no brain dir
+    }
+    try {
+      if (readdirSync(path.join(brain, ".system_generated", "tasks")).length > 0) return true;
+    } catch {
+      // no tasks
+    }
+  }
+  return false;
+}
+
 export function hasPrecompactBackupSync(geminiDir: string, appDataDir: string, sessionId: string): boolean {
   const dir = path.join(geminiDir, appDataDir, "conversations_precompact");
   try {
