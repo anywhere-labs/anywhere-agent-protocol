@@ -9,11 +9,19 @@ import {
 
 type ModeTone = "accent" | "warning" | "danger";
 
+/**
+ * The permission levels the Codex app offers, in its own words. Plan is a collaboration mode in Codex, not a
+ * permission level, so it is not one of them.
+ */
 export const CODEX_MODES: ReadonlyArray<{ value: string; label: string; description: string; tone?: ModeTone }> = [
-  { value: "default", label: "Ask", description: "Ask before running commands or changing files" },
-  { value: "plan", label: "Plan", description: "Planning mode: read-only, no execution", tone: "accent" },
-  { value: "auto", label: "Auto", description: "Auto-approve trusted operations", tone: "warning" },
-  { value: "bypass", label: "Bypass", description: "Skip all permission checks", tone: "danger" },
+  { value: "default", label: "Ask for approval", description: "Always ask to edit external files and use the internet" },
+  { value: "auto", label: "Approve for me", description: "Only ask for actions detected as potentially unsafe" },
+  {
+    value: "bypass",
+    label: "Full access",
+    description: "Unrestricted access to the internet and any file on your computer",
+    tone: "danger",
+  },
 ];
 
 export const EFFORT_LABELS: Record<string, string> = {
@@ -25,6 +33,8 @@ export const EFFORT_LABELS: Record<string, string> = {
 export interface CodexCatalog {
   models: Array<{ id: string; displayName: string; description: string; efforts: string[]; defaultEffort: string }>;
   profiles: Array<{ id: string; description: string | null; allowed: boolean }>;
+  /** The level the user's Codex config already sets (`sandbox_mode`, `approvals_reviewer`); used when none is picked. */
+  defaultMode?: string;
 }
 
 export function buildCodexPreSessionSelections(
@@ -63,7 +73,8 @@ export function buildCodexPreSessionSelections(
     }
   }
   const wantedMode = typeof draft.mode === "string" ? draft.mode : undefined;
-  const mode = CODEX_MODES.some((m) => m.value === wantedMode) ? wantedMode! : "default";
+  const fallback = CODEX_MODES.some((m) => m.value === catalog.defaultMode) ? catalog.defaultMode! : "default";
+  const mode = CODEX_MODES.some((m) => m.value === wantedMode) ? wantedMode! : fallback;
   selections.push({
     id: "mode",
     kind: "single",

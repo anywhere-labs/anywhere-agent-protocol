@@ -330,3 +330,22 @@ test("onExit stays silent when the adapter is closed on purpose", async () => {
   await adapter.close();
   assert.deepEqual(reasons, []);
 });
+
+test("permission levels are the Codex app's three, starting where the user's config puts them", async () => {
+  const fake = new FakeRpc();
+  fake.willRespond("initialize", {});
+  fake.willRespond("model/list", { data: [{ id: "gpt-6.1-sol" }] });
+  fake.willRespond("permissionProfile/list", { data: [] });
+  fake.willRespond("config/read", { config: { sandbox_mode: "danger-full-access" } });
+  fake.willRespond("thread/start", { thread: { id: "t-perm" } });
+  const adapter = await CodexAdapter.connect({ rpc: fake, defaultCwd: "/tmp/t" });
+  try {
+    const ctx = { signal: new AbortController().signal };
+    const res = await adapter.createSession({ cwd: "/tmp/t" }, ctx);
+    const mode = res.session.selections.find((s) => s.id === "mode");
+    assert.deepEqual(mode?.options?.map((o) => o.label), ["Ask for approval", "Approve for me", "Full access"]);
+    assert.equal(mode?.value, "bypass");
+  } finally {
+    await adapter.close();
+  }
+});

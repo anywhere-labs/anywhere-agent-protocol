@@ -71,6 +71,14 @@ function canonicalCwd(dir: string): string {
   }
 }
 
+/** The permission level a Codex config already sets, so a new session starts where the user's settings put it. */
+function modeFromConfig(config: Record<string, unknown> | undefined): string | undefined {
+  if (!config) return undefined;
+  if (config.sandbox_mode === "danger-full-access" || config.approval_policy === "never") return "bypass";
+  if (config.approvals_reviewer === "auto_review") return "auto";
+  return "default";
+}
+
 export class CodexAdapter implements AapHandler {
   readonly engine = new AapSessionEngine();
   protected readonly agentId: string;
@@ -161,6 +169,10 @@ export class CodexAdapter implements AapHandler {
     this.catalogInflight = (async () => {
       const models = await this.rpc.request<{ data: unknown[] }>("model/list", {});
       const profiles = await this.rpc.request<{ data: unknown[] }>("permissionProfile/list", {});
+      const defaultMode = await this.rpc
+        .request<{ config?: Record<string, unknown> }>("config/read", { includeLayers: false })
+        .then((r) => modeFromConfig(r.config))
+        .catch(() => undefined);
       const catalog: CodexCatalog = {
         models: (models.data ?? []).slice(0, 10).map((m: any) => ({
           id: m.id ?? "unknown",
@@ -174,6 +186,7 @@ export class CodexAdapter implements AapHandler {
           description: p.description ?? null,
           allowed: p.allowed !== false,
         })),
+        ...(defaultMode ? { defaultMode } : {}),
       };
       this.catalog = catalog;
       this.catalogInflight = null;
@@ -652,7 +665,7 @@ export class CodexAdapter implements AapHandler {
   }
 
   protected newState(id: ID, cwd: string, exists: boolean): SessionState {
-    const st: SessionState = { id, threadId: exists ? id : "", cwd, mode: "default", exists, hydration: null, turn: null };
+    const st: SessionState = { id, threadId: exists ? id : "", cwd, mode: this.catalog?.defaultMode ?? "default", exists, hydration: null, turn: null };
     this.states.set(id, st);
     return st;
   }
@@ -767,7 +780,7 @@ export class CodexAdapter implements AapHandler {
     };
     st.model = pick("model");
     st.effort = pick("effort");
-    st.mode = pick("mode") ?? "default";
+    st.mode = pick("mode") ?? this.catalog?.defaultMode ?? "default";
     st.hydration = Promise.resolve();
     this.engine.registerSession({
       id,
@@ -942,7 +955,6 @@ export class CodexAdapter implements AapHandler {
 
   protected policyFor(mode: string, cwd: string): { approvalPolicy: string; sandbox: string; sandboxPolicy: Record<string, unknown>; reviewer?: string } {
     const writable = { type: "workspaceWrite", writableRoots: [cwd], networkAccess: false, excludeTmpdirEnvVar: false, excludeSlashTmp: false };
-    if (mode === "plan") return { approvalPolicy: "on-request", sandbox: "read-only", sandboxPolicy: { type: "readOnly", networkAccess: false } };
     if (mode === "auto") return { approvalPolicy: "on-request", sandbox: "workspace-write", sandboxPolicy: writable, reviewer: "auto_review" };
     if (mode === "bypass") return { approvalPolicy: "never", sandbox: "danger-full-access", sandboxPolicy: { type: "dangerFullAccess" } };
     return { approvalPolicy: "on-request", sandbox: "workspace-write", sandboxPolicy: writable };
