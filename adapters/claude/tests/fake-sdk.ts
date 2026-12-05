@@ -89,7 +89,7 @@ export class FakeQuery {
       commands: [{ name: 'review', description: 'Review code', argumentHint: '[path]' }],
       models: [
         { value: 'default', displayName: 'Default', description: 'Recommended', supportsEffort: true, supportedEffortLevels: ['low', 'high'] },
-        { value: 'smart', displayName: 'Smart', description: 'Best for hard tasks', supportsEffort: true, supportedEffortLevels: ['low', 'high'] },
+        { value: 'smart', resolvedModel: 'claude-sonnet-5-5', displayName: 'Smart', description: 'Best for hard tasks', supportsEffort: true, supportedEffortLevels: ['low', 'high'] },
         { value: 'fast', displayName: 'Fast', description: 'Quick answers' },
       ],
       account: { email: 'tester@example.com' },

@@ -72,6 +72,8 @@ describe('ClaudeAgentAdapter — catalog', () => {
     // "default" follows the CLI's configured default and is never offered; the first concrete model is picked.
     const model = insp.selections.find((s) => s.id === 'model')!;
     assert.deepEqual((model.options ?? []).map((o) => o.value), ['smart', 'fast']);
+    // The version comes from the wire id, so the menu never shows a bare family name.
+    assert.deepEqual((model.options ?? []).map((o) => o.label), ['Sonnet 5.5', 'Fast']);
     assert.equal(model.value, 'smart');
 
     const fast = await adapter.inspectContext({ cwd, draft_selections: { model: 'fast' } }, ctx);

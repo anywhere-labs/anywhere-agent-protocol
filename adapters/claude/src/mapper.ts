@@ -34,6 +34,24 @@ export const EFFORT_LABELS: Record<string, string> = {
   max: "Max",
 };
 
+/**
+ * A model as people say it: "Opus 5.5". The SDK names the family ("Opus") and the wire id names the version
+ * (`claude-opus-5-5`), so the version comes from the id; a model without one keeps its display name.
+ */
+export function modelLabel(m: ModelInfo): string {
+  const id = (m.resolvedModel ?? "").replace(/^claude-/u, "").replace(/-\d{8}$/u, "");
+  const parts = id.split("-").filter(Boolean);
+  const at = parts.findIndex((p) => /^\d/u.test(p));
+  if (at > 0) {
+    const family = parts
+      .slice(0, at)
+      .map((w) => `${w.charAt(0).toUpperCase()}${w.slice(1)}`)
+      .join(" ");
+    return `${family} ${parts.slice(at).join(".")}`;
+  }
+  return m.displayName;
+}
+
 /** Model, effort and mode pickers for a session that does not exist yet, straight from the SDK's initialize reply. */
 export function buildPreSessionSelections(
   models: readonly ModelInfo[],
@@ -56,7 +74,7 @@ export function buildPreSessionSelections(
       value: selected.value,
       options: pool.map((m) => ({
         value: m.value,
-        label: m.displayName,
+        label: modelLabel(m),
         ...(m.description ? { description: m.description } : {}),
       })),
     });
