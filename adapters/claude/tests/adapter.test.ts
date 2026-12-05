@@ -58,6 +58,20 @@ async function idle(h: Harness, id: string): Promise<Snapshot> {
 }
 
 describe('ClaudeAgentAdapter — catalog', () => {
+  it('gives sessions listed before the catalog loaded their model picker once it arrives', async () => {
+    const root = realpathSync(mkdtempSync(path.join(os.tmpdir(), 'claude-adapter-')));
+    const fake = new FakeSdk();
+    fake.initDelayMs = 50;
+    fake.addSession({ id: 's-early', cwd: root, title: 'Early', firstPrompt: 'hi', messages: [] });
+    const adapter = await ClaudeAgentAdapter.connect({ defaultCwd: root, sdk: fake.sdk });
+    cleanups.push(async () => {
+      await adapter.close();
+      rmSync(root, { recursive: true, force: true });
+    });
+    const { session } = await adapter.getSession({ session_id: 's-early' }, ctx);
+    assert.ok(session.selections.some((s) => s.id === 'model'), 'model picker present');
+  });
+
   it('publishes the agent and offers model, effort and mode before a session exists', async () => {
     const { adapter, cwd } = await setup();
     const { agents } = await adapter.getAgents({}, ctx);
@@ -320,6 +334,30 @@ describe('ClaudeAgentAdapter — compaction', () => {
     assert.equal(notice.kind, 'compaction');
     assert.match(String(notice.detail), /did things/);
     assert.ok(!snap.turns[1]!.items.some((item) => item.type === 'user'), 'the summary is not a user message');
+  });
+
+  it('estimates a stored conversation\'s context from its last reply and picks the model it ran on', async () => {
+    const { h, projectDir } = await withConfig();
+    h.fake.addSession({ id: 's-ctx', cwd: h.cwd, title: 'Context', firstPrompt: 'hello', messages: [] });
+    writeFileSync(
+      path.join(projectDir, 's-ctx.jsonl'),
+      record({ type: 'user', uuid: 'u1', message: { role: 'user', content: 'hello' } }) +
+        record({
+          type: 'assistant',
+          uuid: 'a1',
+          parentUuid: 'u1',
+          message: {
+            model: 'claude-sonnet-5-5',
+            content: [{ type: 'text', text: 'hi' }],
+            usage: { input_tokens: 10, cache_read_input_tokens: 40000, cache_creation_input_tokens: 2000, output_tokens: 500 },
+          },
+        }),
+    );
+    await h.adapter.getSession({ session_id: 's-ctx' }, ctx);
+    const snap = await h.adapter.getSnapshot({ session_id: 's-ctx' }, ctx);
+    assert.equal(snap.session.usage?.context_used_tokens, 42510);
+    assert.equal(snap.session.usage?.context_limit_tokens, 200000);
+    assert.equal(snap.session.selections.find((s) => s.id === 'model')?.value, 'smart');
   });
 
   it('fills the compaction notice with the summary instead of adding a summary message', async () => {

@@ -84,7 +84,11 @@ export class FakeQuery {
     return this.feed[Symbol.asyncIterator]();
   }
 
+  /** Delays the catalog's init answer, so tests can list sessions before the models are known. */
+  initDelayMs = 0;
+
   async initializationResult(): Promise<Msg> {
+    if (this.initDelayMs > 0) await new Promise((resolve) => setTimeout(resolve, this.initDelayMs));
     return {
       commands: [{ name: 'review', description: 'Review code', argumentHint: '[path]' }],
       models: [
@@ -156,6 +160,8 @@ export class FakeSdk {
   readonly deleted: string[] = [];
   readonly forks: Array<{ id: string; upToMessageId?: string; title?: string }> = [];
   handler: PromptHandler = (query, user) => query.reply(user, 'ok');
+  /** Applied to every query's init answer (see FakeQuery.initDelayMs). */
+  initDelayMs = 0;
 
   addSession(session: StoredSession): void {
     this.sessions.set(session.id, { modified: Date.now(), ...session });
@@ -170,6 +176,7 @@ export class FakeSdk {
   readonly api = {
     query: (params: { prompt: unknown; options?: Record<string, unknown> }) => {
       const q = new FakeQuery(params.options ?? {}, params.prompt, (query, user) => this.handler(query, user));
+      q.initDelayMs = this.initDelayMs;
       this.queries.push(q);
       return q;
     },

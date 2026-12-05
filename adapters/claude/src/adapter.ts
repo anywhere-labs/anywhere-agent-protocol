@@ -108,6 +108,8 @@ interface ClaudeCatalog {
   commands: Command[];
   version?: string;
   account?: string;
+  /** Context window of the default model, read once from the catalog query (`getContextUsage`). */
+  contextLimit?: number;
 }
 
 class InputQueue<T> implements AsyncIterable<T> {
@@ -313,6 +315,8 @@ export class ClaudeAgentAdapter implements AapHandler {
   protected readonly pending = new Map<ID, PendingInteraction>();
   protected listedAt = 0;
   protected listInflight: Promise<void> | null = null;
+  /** Context window per model value, as the live CLI last reported it. */
+  protected readonly contextLimits = new Map<string, number>();
   protected closed = false;
 
   protected constructor(protected readonly options: ClaudeAdapterOptions) {
@@ -405,15 +409,19 @@ export class ClaudeAgentAdapter implements AapHandler {
         // "default" follows the CLI's configured default instead of naming a model; a picker always shows a
         // concrete choice, so it is dropped here and the first concrete model is the fallback everywhere.
         const concreteModels = init.models.filter((m) => m.value !== "default");
+        const contextLimit = await this.readContextLimit(q);
         const next: ClaudeCatalog = {
           at: Date.now(),
           models: concreteModels.length > 0 ? concreteModels : init.models,
           commands,
           ...(version ? { version } : {}),
           ...(account ? { account } : {}),
+          ...(contextLimit ? { contextLimit } : {}),
         };
         this.catalog = next;
         this.syncAgentDescriptor();
+        // Sessions listed while the catalog was still loading were published without the model and effort pickers.
+        for (const st of this.states.values()) if (this.engine.hasSession(st.id)) this.syncHeader(st);
         return next;
       } finally {
         abort.abort();
@@ -766,6 +774,8 @@ export class ClaudeAgentAdapter implements AapHandler {
     const messages = await this.historyMessages(st);
     if (st.live || st.turn) return;
     const built = buildHistory(messages, session.updated_at);
+    this.estimateContext(st, messages);
+    this.syncHeader(st);
     for (const slot of this.engine.getSnapshot(st.id, 0).slots) this.engine.deleteSlot(st.id, slot.id);
     st.slots.clear();
     st.toolSlots.clear();
@@ -2270,12 +2280,63 @@ export class ClaudeAgentAdapter implements AapHandler {
     });
   }
 
+  /** The context window an unprompted query reports; undefined when the CLI cannot say within a few seconds. */
+  protected async readContextLimit(q: { getContextUsage?: (o: { detail: "summary" }) => Promise<{ maxTokens: number }> }): Promise<number | undefined> {
+    if (typeof q.getContextUsage !== "function") return undefined;
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      const ctx = await Promise.race([
+        q.getContextUsage({ detail: "summary" }),
+        new Promise<null>((resolve) => {
+          timer = setTimeout(() => resolve(null), 3000);
+        }),
+      ]);
+      return ctx && ctx.maxTokens > 0 ? Math.round(ctx.maxTokens) : undefined;
+    } catch {
+      return undefined;
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+
+  /**
+   * A stored conversation has no live process to ask, so its context use is read from the transcript: the prompt
+   * tokens of the last real reply (input + cache) plus what it wrote, against the window last seen for its model.
+   */
+  protected estimateContext(st: SessionState, messages: readonly HistoryMessage[]): void {
+    for (let i = messages.length - 1; i >= 0; i--) {
+      const msg = messages[i]!;
+      if (msg.type !== "assistant" || msg.parent_tool_use_id || !isRec(msg.message)) continue;
+      const model = typeof msg.message.model === "string" ? msg.message.model : undefined;
+      const usage = isRec(msg.message.usage) ? msg.message.usage : undefined;
+      if (!usage || !model || model.startsWith("<")) continue;
+      const n = (v: unknown) => (typeof v === "number" && Number.isFinite(v) && v > 0 ? v : 0);
+      const used = n(usage.input_tokens) + n(usage.cache_read_input_tokens) + n(usage.cache_creation_input_tokens) + n(usage.output_tokens);
+      if (used <= 0) continue;
+      if (!st.model) {
+        const match = this.catalog?.models.find((m) => m.resolvedModel === model || m.value === model);
+        if (match) st.model = match.value;
+      }
+      const limit = this.contextLimits.get(st.model ?? "") ?? this.catalog?.contextLimit;
+      this.engine.updateSession(st.id, (cur) => ({
+        ...cur,
+        usage: {
+          ...(cur.usage ?? {}),
+          context_used_tokens: Math.round(used),
+          ...(limit ? { context_limit_tokens: limit } : {}),
+        },
+      }));
+      return;
+    }
+  }
+
   protected async refreshContextUsage(st: SessionState): Promise<void> {
     const live = st.live;
     if (!live) return;
     try {
       const ctx = await live.q.getContextUsage({ detail: "summary" });
       if (!this.engine.hasSession(st.id)) return;
+      if (ctx.maxTokens > 0 && st.model) this.contextLimits.set(st.model, Math.round(ctx.maxTokens));
       this.engine.updateSession(st.id, (cur) => ({
         ...cur,
         usage: {
