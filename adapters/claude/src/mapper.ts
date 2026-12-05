@@ -40,9 +40,13 @@ export function buildPreSessionSelections(
   draft: Record<string, SelectionValue> = {},
 ): Selection[] {
   const selections: Selection[] = [];
-  if (models.length > 0) {
+  // "default" means "follow the CLI's configured default", which a picker cannot show; a session always names a
+  // concrete model, so the entry is dropped and the first concrete one is the fallback.
+  const concrete = models.filter((m) => m.value !== "default");
+  const pool = concrete.length > 0 ? concrete : models;
+  if (pool.length > 0) {
     const wanted = typeof draft.model === "string" ? draft.model : undefined;
-    const selected = models.find((m) => m.value === wanted) ?? models[0]!;
+    const selected = pool.find((m) => m.value === wanted) ?? pool[0]!;
     selections.push({
       id: "model",
       kind: "single",
@@ -50,7 +54,7 @@ export function buildPreSessionSelections(
       label: "Model",
       placement: "primary",
       value: selected.value,
-      options: models.map((m) => ({
+      options: pool.map((m) => ({
         value: m.value,
         label: m.displayName,
         ...(m.description ? { description: m.description } : {}),

@@ -89,6 +89,7 @@ export class FakeQuery {
       commands: [{ name: 'review', description: 'Review code', argumentHint: '[path]' }],
       models: [
         { value: 'default', displayName: 'Default', description: 'Recommended', supportsEffort: true, supportedEffortLevels: ['low', 'high'] },
+        { value: 'smart', displayName: 'Smart', description: 'Best for hard tasks', supportsEffort: true, supportedEffortLevels: ['low', 'high'] },
         { value: 'fast', displayName: 'Fast', description: 'Quick answers' },
       ],
       account: { email: 'tester@example.com' },
@@ -138,6 +139,10 @@ export interface StoredSession {
   title?: string;
   messages: Msg[];
   modified?: number;
+  /** When the session file was created; `listSessions` reports it as `createdAt`. */
+  createdAt?: number;
+  /** First real user prompt; Claude omits it on a session that begins with a compaction summary. */
+  firstPrompt?: string;
 }
 
 /** In-memory `ClaudeSdk`: sessions live in a map, every `query()` becomes a recorded FakeQuery. */
@@ -170,7 +175,9 @@ export class FakeSdk {
         sessionId: s.id,
         summary: s.title ?? 'Untitled',
         ...(s.title ? { customTitle: s.title } : {}),
+        ...(s.firstPrompt !== undefined ? { firstPrompt: s.firstPrompt } : {}),
         lastModified: s.modified ?? Date.now(),
+        ...(s.createdAt !== undefined ? { createdAt: s.createdAt } : {}),
         cwd: s.cwd,
       })),
     getSessionMessages: async (id: string) => this.sessions.get(id)?.messages ?? [],

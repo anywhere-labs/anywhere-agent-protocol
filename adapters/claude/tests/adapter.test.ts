@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, realpathSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import * as path from 'node:path';
 import { afterEach, describe, it } from 'node:test';
@@ -69,9 +69,14 @@ describe('ClaudeAgentAdapter — catalog', () => {
     const ids = insp.selections.map((s) => s.id);
     assert.deepEqual(ids, ['model', 'effort', 'mode']);
     assert.equal(insp.commands[0]!.name, 'review');
+    // "default" follows the CLI's configured default and is never offered; the first concrete model is picked.
+    const model = insp.selections.find((s) => s.id === 'model')!;
+    assert.deepEqual((model.options ?? []).map((o) => o.value), ['smart', 'fast']);
+    assert.equal(model.value, 'smart');
 
     const fast = await adapter.inspectContext({ cwd, draft_selections: { model: 'fast' } }, ctx);
     assert.deepEqual(fast.selections.map((s) => s.id), ['model', 'mode']);
+    assert.equal(fast.selections.find((s) => s.id === 'model')!.value, 'fast');
   });
 });
 
@@ -127,6 +132,76 @@ describe('ClaudeAgentAdapter — sessions', () => {
     assert.deepEqual(h.fake.renamed, [{ id: 's1', title: 'New name' }]);
     await h.adapter.deleteSession({ session_id: 's1' }, ctx);
     assert.deepEqual(h.fake.deleted, ['s1']);
+  });
+});
+
+describe('ClaudeAgentAdapter — compaction', () => {
+  async function folded(): Promise<{ h: Harness; configRoot: string }> {
+    const configRoot = realpathSync(mkdtempSync(path.join(os.tmpdir(), 'claude-config-')));
+    cleanups.push(() => rmSync(configRoot, { recursive: true, force: true }));
+    const h = await setup({ claudeConfigDir: configRoot });
+    const projectDir = path.join(configRoot, 'projects', '-project');
+    mkdirSync(projectDir, { recursive: true });
+    const createdAt = Date.now() - 60_000;
+    h.fake.addSession({
+      id: 's-host',
+      cwd: h.cwd,
+      title: 'Folded',
+      createdAt,
+      modified: createdAt + 1_000,
+      firstPrompt: 'first',
+      messages: [userMsg('u1', 'first'), assistantMsg('a1', 'one')],
+    });
+    h.fake.addSession({
+      id: 's-cont',
+      cwd: h.cwd,
+      title: 'Folded',
+      createdAt: createdAt + 30_000,
+      modified: createdAt + 30_000,
+      messages: [userMsg('u2', 'This session is being continued from a previous conversation'), assistantMsg('a2', 'two')],
+    });
+    writeFileSync(
+      path.join(projectDir, 's-cont.jsonl'),
+      `${JSON.stringify({ type: 'user', message: { role: 'user', content: 'This session is being continued from a previous conversation that ran out of context.' } })}\n`,
+    );
+    // An unknown id forces a rescan, which folds the continuation into the conversation it continues.
+    await h.adapter.getSession({ session_id: 's-host' }, ctx);
+    return { h, configRoot };
+  }
+
+  it('lists a compacted conversation once, under the original id, and resumes the newest transcript', async () => {
+    const { h } = await folded();
+    const all = await h.adapter.getSessions({ cwd: h.cwd }, ctx);
+    const foldedSessions = all.sessions.filter((s) => s.title === 'Folded');
+    assert.equal(foldedSessions.length, 1);
+    assert.equal(foldedSessions[0]!.id, 's-host');
+    assert.equal(foldedSessions[0]!.native_session_id, 's-cont');
+
+    // The continuation's transcript is the conversation, and the pre-compaction id still resolves to it.
+    const snap = await h.adapter.getSnapshot({ session_id: 's-host' }, ctx);
+    assert.equal(snap.turns.length, 1);
+    assert.equal(snap.turns[0]!.id, 'u2');
+    const viaOld = await h.adapter.getSession({ session_id: 's-cont' }, ctx);
+    assert.equal(viaOld.session.id, 's-host');
+
+    await h.adapter.send({ session_id: 's-host', client_msg_id: 'c9', parts: text('next') }, ctx);
+    assert.equal(h.fake.last().options.resume, 's-cont');
+  });
+
+  it('renames and deletes every transcript of the folded conversation', async () => {
+    const { h } = await folded();
+    await h.adapter.renameSession({ session_id: 's-host', title: 'Renamed' }, ctx);
+    assert.deepEqual(h.fake.renamed.map((r) => r.id).sort(), ['s-cont', 's-host']);
+    await h.adapter.deleteSession({ session_id: 's-host' }, ctx);
+    assert.deepEqual(h.fake.deleted.sort(), ['s-cont', 's-host']);
+  });
+
+  it('does not merge same-titled sessions that are not compaction continuations', async () => {
+    const h = await setup();
+    await addDisk(h, { id: 's-a', cwd: h.cwd, title: 'Same', messages: [userMsg('u1', 'a')] });
+    await addDisk(h, { id: 's-b', cwd: h.cwd, title: 'Same', messages: [userMsg('u2', 'b')] });
+    const all = await h.adapter.getSessions({ cwd: h.cwd }, ctx);
+    assert.equal(all.sessions.filter((s) => s.title === 'Same').length, 2);
   });
 });
 

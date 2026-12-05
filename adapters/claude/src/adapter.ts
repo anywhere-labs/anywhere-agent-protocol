@@ -1,5 +1,8 @@
 import { randomUUID } from "node:crypto";
 import { realpathSync } from "node:fs";
+import { open, readdir } from "node:fs/promises";
+import { homedir } from "node:os";
+import { join } from "node:path";
 
 import {
   AAP_PROTOCOL_VERSION,
@@ -91,6 +94,8 @@ export interface ClaudeAdapterOptions {
   idleCloseMs?: number;
   /** How many stored sessions to list (default 300). */
   sessionListLimit?: number;
+  /** Claude's config root (where `projects/` holds transcripts); defaults to `$CLAUDE_CONFIG_DIR` or `~/.claude`. */
+  claudeConfigDir?: string;
   sdk?: ClaudeSdk;
 }
 
@@ -172,6 +177,13 @@ interface PendingInteraction {
 interface SessionState {
   id: ID;
   cwd: string;
+  /**
+   * Claude's own id of the transcript the next turn resumes. It differs from `id` after a compaction: Claude writes
+   * the continuation to a new session file, which this adapter keeps folded under the conversation's original id.
+   */
+  nativeId?: string;
+  /** Native ids of the folded compaction chain, oldest first (`id` is the first one). */
+  chain: string[];
   model?: string;
   effort?: string;
   mode: PermissionMode;
@@ -204,6 +216,8 @@ interface SessionState {
 }
 
 const DEFAULT_TITLE = "New conversation";
+/** How the first user message of the session file Claude Code writes after a compaction begins. */
+const CONTINUATION_MARKER = "This session is being continued from a previous conversation";
 const TODO_SLOT = "todos";
 const PLAN_SLOT = "plan";
 
@@ -238,6 +252,12 @@ export class ClaudeAgentAdapter implements AapHandler {
   protected readonly sdk: ClaudeSdk;
   protected catalog: ClaudeCatalog | null = null;
   protected catalogInflight: Promise<ClaudeCatalog> | null = null;
+  /** Project folders under Claude's config root, scanned for compaction continuations; short-lived cache. */
+  private projectsCache: { at: number; dirs: string[] } | null = null;
+  /** Whether a stored session is a compaction continuation; a transcript's opening never changes, so this is kept. */
+  private readonly continuationCache = new Map<ID, boolean>();
+  /** Native ids folded into a conversation, so a client still holding the pre-compaction id lands on it. */
+  private readonly chainIds = new Map<ID, ID>();
   protected readonly states = new Map<ID, SessionState>();
   protected readonly pending = new Map<ID, PendingInteraction>();
   protected listedAt = 0;
@@ -331,9 +351,12 @@ export class ClaudeAgentAdapter implements AapHandler {
         }));
         const version = (init as { claude_code_version?: string }).claude_code_version;
         const account = init.account?.email ?? init.account?.organization;
+        // "default" follows the CLI's configured default instead of naming a model; a picker always shows a
+        // concrete choice, so it is dropped here and the first concrete model is the fallback everywhere.
+        const concreteModels = init.models.filter((m) => m.value !== "default");
         const next: ClaudeCatalog = {
           at: Date.now(),
-          models: init.models,
+          models: concreteModels.length > 0 ? concreteModels : init.models,
           commands,
           ...(version ? { version } : {}),
           ...(account ? { account } : {}),
@@ -354,6 +377,8 @@ export class ClaudeAgentAdapter implements AapHandler {
   protected newState(id: ID, cwd: string, exists: boolean): SessionState {
     const st: SessionState = {
       id,
+      nativeId: id,
+      chain: [id],
       cwd,
       mode: "default",
       exists,
@@ -385,7 +410,7 @@ export class ClaudeAgentAdapter implements AapHandler {
   }
 
   protected state(sessionId: ID): SessionState {
-    const st = this.states.get(sessionId);
+    const st = this.states.get(this.chainIds.get(sessionId) ?? sessionId);
     if (!st) throw new AapError("not_found", `Session not found: ${sessionId}`);
     return st;
   }
@@ -437,11 +462,25 @@ export class ClaudeAgentAdapter implements AapHandler {
       try {
         const infos = await this.sdk.listSessions({ limit: this.options.sessionListLimit ?? 300 });
         this.listedAt = Date.now();
-        for (const info of infos) {
-          if (info.archived) continue;
+        // Oldest first, so a compaction continuation can fold into the conversation it continues in the same pass.
+        const ordered = [...infos]
+          .filter((info) => !info.archived)
+          .sort((a, b) => (a.createdAt ?? a.lastModified) - (b.createdAt ?? b.lastModified));
+        for (const info of ordered) {
+          const cwd = info.cwd ? canonicalCwd(info.cwd) : this.defaultCwd;
+          const title = clip(info.customTitle || info.summary || info.firstPrompt || "Untitled", 80);
+          // Claude writes a compacted conversation to a new session file; keep it under the original conversation
+          // instead of listing it again.
+          if (await this.isCompactionContinuation(info)) {
+            const host = this.chainHost(info, title, cwd);
+            if (host) {
+              this.foldContinuation(host, info, title);
+              continue;
+            }
+          }
           const known = this.states.get(info.sessionId);
           if (!known) {
-            const st = this.newState(info.sessionId, info.cwd ? canonicalCwd(info.cwd) : this.defaultCwd, true);
+            const st = this.newState(info.sessionId, cwd, true);
             st.seenModified = info.lastModified;
             this.engine.registerSession(this.sessionFromInfo(info, st));
             continue;
@@ -451,7 +490,6 @@ export class ClaudeAgentAdapter implements AapHandler {
           // Changed on disk while the adapter was not driving it: reload the transcript on next open.
           known.seenModified = info.lastModified;
           known.hydration = null;
-          const title = clip(info.customTitle || info.summary || info.firstPrompt || "Untitled", 80);
           this.engine.updateSession(known.id, (cur) => ({ ...cur, title, updated_at: iso(info.lastModified) }));
         }
       } finally {
@@ -459,6 +497,110 @@ export class ClaudeAgentAdapter implements AapHandler {
       }
     })();
     return this.listInflight;
+  }
+
+  /** Whether `info` is the continuation Claude Code writes after compacting a conversation. */
+  private async isCompactionContinuation(info: SDKSessionInfo): Promise<boolean> {
+    if (typeof info.firstPrompt === "string" && info.firstPrompt.length > 0) return false;
+    const cached = this.continuationCache.get(info.sessionId);
+    if (cached !== undefined) return cached;
+    const head = await this.readTranscriptHead(info.sessionId);
+    if (head === null) return false; // not readable yet: ask again on the next refresh
+    const result = head.includes(CONTINUATION_MARKER);
+    this.continuationCache.set(info.sessionId, result);
+    return result;
+  }
+
+  /**
+   * The visible conversation a continuation belongs to: the one already holding it, else the earliest conversation
+   * in the same directory with the same title (Claude copies the title to the continuation) that began before it.
+   */
+  private chainHost(info: SDKSessionInfo, title: string, cwd: string): SessionState | null {
+    const sessionId = info.sessionId;
+    for (const st of this.states.values()) {
+      if (st.id !== sessionId && st.chain.includes(sessionId)) return st;
+    }
+    const born = iso(info.createdAt ?? info.lastModified);
+    let host: SessionState | null = null;
+    let hostCreated = "";
+    for (const st of this.states.values()) {
+      if (st.id === sessionId || st.cwd !== cwd) continue;
+      let current: Session;
+      try {
+        current = this.engine.getSession(st.id);
+      } catch {
+        continue;
+      }
+      if (current.title !== title || current.created_at >= born) continue;
+      if (!host || current.created_at < hostCreated) {
+        host = st;
+        hostCreated = current.created_at;
+      }
+    }
+    return host;
+  }
+
+  /** Point `host` at the continuation's transcript and retire it as a separate conversation. */
+  private foldContinuation(host: SessionState, info: SDKSessionInfo, title: string): void {
+    const hidden = this.states.get(info.sessionId);
+    if (hidden && hidden.id !== host.id) {
+      // An earlier adapter run listed this continuation on its own; take it out of the list.
+      this.closeLive(hidden);
+      this.states.delete(hidden.id);
+      this.engine.deleteSession(hidden.id);
+    }
+    host.exists = true;
+    const added = !host.chain.includes(info.sessionId);
+    if (added) host.chain.push(info.sessionId);
+    this.chainIds.set(info.sessionId, host.id);
+    const latest = host.chain[host.chain.length - 1]!;
+    if (!added && info.sessionId !== latest) return;
+    if (host.live || host.turn) return; // being driven right now: pick the new transcript up on a later refresh
+    host.nativeId = latest;
+    host.seenModified = Math.max(host.seenModified, info.lastModified);
+    host.hydration = null;
+    this.engine.updateSession(host.id, (cur) => ({
+      ...cur,
+      title,
+      updated_at: iso(info.lastModified),
+      native_session_id: info.sessionId,
+    }));
+  }
+
+  /** Project folders under Claude's config root, where each session's transcript lives; scanned rarely. */
+  private async claudeProjects(): Promise<string[]> {
+    const now = Date.now();
+    if (this.projectsCache && now - this.projectsCache.at < 30_000) return this.projectsCache.dirs;
+    const root = this.options.claudeConfigDir ?? process.env.CLAUDE_CONFIG_DIR ?? join(homedir(), ".claude");
+    let dirs: string[] = [];
+    try {
+      const entries = await readdir(join(root, "projects"), { withFileTypes: true });
+      dirs = entries.filter((e) => e.isDirectory()).map((e) => join(root, "projects", e.name));
+    } catch {
+      dirs = [];
+    }
+    this.projectsCache = { at: now, dirs };
+    return dirs;
+  }
+
+  /** The start of a stored transcript, enough to see its first user message (compaction summaries are long). */
+  private async readTranscriptHead(sessionId: ID): Promise<string | null> {
+    for (const dir of await this.claudeProjects()) {
+      let handle;
+      try {
+        handle = await open(join(dir, `${sessionId}.jsonl`), "r");
+      } catch {
+        continue;
+      }
+      try {
+        const buf = Buffer.alloc(256 * 1024);
+        const { bytesRead } = await handle.read(buf, 0, buf.length, 0);
+        return buf.subarray(0, bytesRead).toString("utf8");
+      } finally {
+        await handle.close().catch(() => undefined);
+      }
+    }
+    return null;
   }
 
   protected ensureHydrated(st: SessionState): Promise<void> {
@@ -474,7 +616,7 @@ export class ClaudeAgentAdapter implements AapHandler {
   protected async hydrate(st: SessionState): Promise<void> {
     if (!st.exists || st.live || st.turn) return;
     const session = this.engine.getSession(st.id);
-    const messages = (await this.sdk.getSessionMessages(st.id, { dir: st.cwd })) as HistoryMessage[];
+    const messages = (await this.sdk.getSessionMessages(st.nativeId ?? st.id, { dir: st.cwd })) as HistoryMessage[];
     if (st.live || st.turn) return;
     const built = buildHistory(messages, session.updated_at);
     for (const slot of this.engine.getSnapshot(st.id, 0).slots) this.engine.deleteSlot(st.id, slot.id);
@@ -597,8 +739,12 @@ export class ClaudeAgentAdapter implements AapHandler {
   }
 
   async getSession(params: { session_id: ID }, _ctx: CallOptions): Promise<{ session: Session }> {
-    if (!this.engine.hasSession(params.session_id)) await this.refreshSessions(true).catch(() => undefined);
-    return { session: this.engine.getSession(params.session_id) };
+    let id = this.chainIds.get(params.session_id) ?? params.session_id;
+    if (!this.engine.hasSession(id)) {
+      await this.refreshSessions(true).catch(() => undefined);
+      id = this.chainIds.get(params.session_id) ?? params.session_id;
+    }
+    return { session: this.engine.getSession(id) };
   }
 
   async createSession(params: CreateSessionRequest, ctx: CallOptions): Promise<CreateSessionResponse> {
@@ -611,7 +757,7 @@ export class ClaudeAgentAdapter implements AapHandler {
       const value = selections.find((s) => s.id === sid)?.value;
       return typeof value === "string" ? value : undefined;
     };
-    st.model = pick("model");
+    st.model = pick("model") ?? catalog.models[0]?.value;
     st.effort = pick("effort");
     const mode = pick("mode");
     if (isMode(mode)) st.mode = mode;
@@ -640,7 +786,10 @@ export class ClaudeAgentAdapter implements AapHandler {
     const st = this.state(params.session_id);
     const title = params.title.trim();
     if (!title) throw new AapError("invalid_argument", "Title must not be empty");
-    if (st.exists) await this.sdk.renameSession(st.id, title, { dir: st.cwd });
+    if (st.exists) {
+      // Every transcript of a folded compaction chain carries the title, and the fold matches on it.
+      for (const nativeId of st.chain) await this.sdk.renameSession(nativeId, title, { dir: st.cwd }).catch(() => undefined);
+    }
     return { session: this.engine.updateSession(st.id, (cur) => ({ ...cur, title })) };
   }
 
@@ -648,7 +797,14 @@ export class ClaudeAgentAdapter implements AapHandler {
     const st = this.state(params.session_id);
     if (st.turn) throw new AapError("busy", "A turn is running; interrupt it before deleting the conversation");
     this.closeLive(st);
-    if (st.exists) await this.sdk.deleteSession(st.id, { dir: st.cwd });
+    if (st.exists) {
+      for (const nativeId of st.chain) {
+        await this.sdk.deleteSession(nativeId, { dir: st.cwd }).catch((err: unknown) => {
+          if (nativeId === (st.nativeId ?? st.id)) throw err;
+        });
+        this.continuationCache.delete(nativeId);
+      }
+    }
     this.states.delete(st.id);
     this.engine.deleteSession(st.id);
     return { ok: true };
@@ -672,7 +828,7 @@ export class ClaudeAgentAdapter implements AapHandler {
     }
     const source = this.engine.getSession(st.id);
     const title = params.title ?? `${source.title} (fork)`;
-    const forked = await this.sdk.forkSession(st.id, {
+    const forked = await this.sdk.forkSession(st.nativeId ?? st.id, {
       dir: st.cwd,
       title,
       ...(upTo ? { upToMessageId: upTo } : {}),
@@ -805,6 +961,8 @@ export class ClaudeAgentAdapter implements AapHandler {
     if (st.live) return Promise.resolve(st.live);
     if (st.starting) return st.starting;
     st.starting = (async () => {
+      // The picker never offers "default"; a session without an explicit choice runs the first concrete model.
+      if (!st.model) st.model = this.catalog?.models[0]?.value;
       const input = new InputQueue<SDKUserMessage>();
       const abort = new AbortController();
       const q = this.sdk.query({
@@ -812,7 +970,7 @@ export class ClaudeAgentAdapter implements AapHandler {
         options: {
           ...this.baseQueryOptions(st.cwd),
           abortController: abort,
-          ...(st.exists ? { resume: st.id } : { sessionId: st.id }),
+          ...(st.exists ? { resume: st.nativeId ?? st.id } : { sessionId: st.id }),
           ...(st.exists && st.resumeAt ? { resumeSessionAt: st.resumeAt } : {}),
           ...(st.model ? { model: st.model } : {}),
           ...(st.effort ? { effort: st.effort } : {}),
