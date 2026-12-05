@@ -674,6 +674,25 @@ describe("AgyAgentAdapter — untitled conversations and placeholders", () => {
     assert.equal(listed.sessions.find((item) => item.id === untitled)?.title, "看看 code 里有什么");
   });
 
+  it("keeps the title a later listing found instead of falling back to the preview", async () => {
+    const { adapter, fake, geminiDir } = await setup();
+    const id = "77777777-8888-9999-aaaa-bbbbbbbbbbbb";
+    writeSummaries(geminiDir, [{ id, step: 3, preview: "Reply with the single word OK." }]);
+    const logs = path.join(geminiDir, "brain", id, ".system_generated", "logs");
+    mkdirSync(logs, { recursive: true });
+    writeFileSync(path.join(logs, "transcript.jsonl"), "");
+
+    // The server names the conversation; the summaries DB alone only has the first message.
+    fake.primary().sessionListEntries = [{ sessionId: id, title: "AA smoke antigravity" }];
+    const first = await adapter.getSessions({}, ctx);
+    assert.equal(first.sessions.find((item) => item.id === id)?.title, "AA smoke antigravity");
+
+    // A refresh that sees only the summaries DB must not flip the sidebar back to the preview.
+    fake.primary().sessionListEntries = [];
+    const second = await adapter.getSessions({}, ctx);
+    assert.equal(second.sessions.find((item) => item.id === id)?.title, "AA smoke antigravity");
+  });
+
   it("skips a session whose conversation file has no replayable history", async () => {
     const { adapter, geminiDir } = await setup();
     const id = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";

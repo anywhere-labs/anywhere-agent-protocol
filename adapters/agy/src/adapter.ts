@@ -618,6 +618,20 @@ export class AgyAgentAdapter implements AapHandler {
     };
   }
 
+  /**
+   * The title a listing pass should publish. The preview names an untitled conversation better than "Untitled
+   * session", but the two passes (local summaries, then `session/list`) run one after the other and every pass would
+   * otherwise fall back to the preview again — flipping the sidebar between the real title and the first message. So a
+   * title already known for the session wins over the preview fallback; only a session with no title at all takes it.
+   */
+  private listTitleFor(sessionId: ID, explicit: string | undefined, preview: string | undefined): string | undefined {
+    const named = explicit?.trim();
+    if (named) return named;
+    const current = this.managedSessions.get(sessionId)?.title?.trim();
+    if (current && current !== "Untitled session") return current;
+    return previewTitle(preview);
+  }
+
   protected ensureManagedSession(sessionId: ID, meta: CreateSessionMeta): ManagedSessionState {
     const existing = this.managedSessions.get(sessionId);
     if (existing) {
@@ -748,8 +762,8 @@ export class AgyAgentAdapter implements AapHandler {
         continue;
       }
       // Antigravity often leaves a conversation untitled; its last preview ("看看 code 里有什么") names it better
-      // than "Untitled session".
-      const title = summary.title?.trim() || previewTitle(summary.preview);
+      // than "Untitled session" — but only until a later listing finds a real title.
+      const title = this.listTitleFor(id, summary.title, summary.preview);
       this.ensureManagedSession(id, {
         appDataDir: summary.appDataDir,
         ...(summary.cwd ? { cwd: summary.cwd } : {}),
@@ -786,11 +800,8 @@ export class AgyAgentAdapter implements AapHandler {
           ) {
             continue;
           }
-          const title = summary?.title?.trim()
-            ? summary.title
-            : typeof entry.title === "string" && entry.title.trim()
-              ? entry.title.trim()
-              : previewTitle(summary?.preview);
+          const serverTitle = typeof entry.title === "string" ? entry.title : undefined;
+          const title = this.listTitleFor(id, summary?.title?.trim() || serverTitle, summary?.preview);
           const updatedAt = entry.updatedAt ?? summary?.updatedAt;
           this.ensureManagedSession(id, {
             appDataDir: summary?.appDataDir ?? this.primaryAppDataDir,

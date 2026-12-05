@@ -28,6 +28,8 @@ export class FakeAgyPeer {
   readonly notifications: Array<{ method: string; params: Record<string, unknown> }> = [];
   readonly reverseResponses: Array<Record<string, unknown>> = [];
   promptHandler: ((params: Record<string, unknown>) => Promise<unknown>) | null = null;
+  /** What `session/list` answers; the real Antigravity server returns auto-generated titles here. */
+  sessionListEntries: Array<Record<string, unknown>> = [];
 
   private readonly handlers = new Map<string, (params: Record<string, unknown>) => unknown | Promise<unknown>>();
   private readonly pendingReverse = new Map<string, PendingReverse>();
@@ -180,7 +182,7 @@ export class FakeAgyPeer {
         };
       }
       case "session/list":
-        return { sessions: [] };
+        return { sessions: this.sessionListEntries };
       case "session/prompt":
         return this.promptHandler ? await this.promptHandler(params) : { stopReason: "end_turn" };
       case "session/load":
