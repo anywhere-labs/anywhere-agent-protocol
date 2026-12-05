@@ -501,6 +501,47 @@ describe('ClaudeAgentAdapter — turns', () => {
     assert.ok(q.calls.some((c) => c === 'setModel:fast'));
     assert.ok(q.calls.some((c) => c === 'setPermissionMode:auto'));
   });
+
+  it('rejects sending to a stored session whose working directory no longer exists', async () => {
+    const h = await setup();
+    const gone = path.join(h.cwd, '.claude', 'worktrees', 'deleted-worktree');
+    await addDisk(h, { id: 's-gone', cwd: gone, title: 'Deleted worktree', messages: [userMsg('u1', 'hi'), assistantMsg('a1', 'hello')] });
+
+    // History can still be read even though the worktree is gone.
+    const before = await snapshot(h, 's-gone');
+    assert.equal(before.turns.length, 1);
+
+    const queriesBefore = h.fake.queries.length;
+    await assert.rejects(
+      () => h.adapter.send({ session_id: 's-gone', client_msg_id: 'c-gone', parts: text('still there?') }, ctx),
+      (err: unknown) => {
+        assert.ok(err && typeof err === 'object');
+        const e = err as { code?: string; retryable?: boolean; details?: Record<string, unknown>; message?: string };
+        assert.equal(e.code, 'invalid_argument');
+        assert.equal(e.retryable, false);
+        assert.equal(e.details?.reason, 'cwd_not_found');
+        assert.equal(e.details?.cwd, gone);
+        assert.match(String(e.message), /does not exist/);
+        return true;
+      },
+    );
+    assert.equal(h.fake.queries.length, queriesBefore, 'does not spawn a query for a missing cwd');
+    const after = await snapshot(h, 's-gone');
+    assert.equal(after.turns.length, 1, 'does not leave a dangling turn behind');
+  });
+
+  it('logs query pump failures to stderr and records the turn error', async () => {
+    const stderr: string[] = [];
+    const h = await setup({ onStderr: (line) => stderr.push(line) });
+    h.fake.handler = async (q) => {
+      q.fail(new Error('boom from sdk'));
+    };
+    const { session } = await h.adapter.createSession({ cwd: h.cwd, initial_send: { client_msg_id: 'c-err', parts: text('fail') } }, ctx);
+    const snap = await idle(h, session.id);
+    assert.equal(snap.turns[0]?.status, 'error');
+    assert.match(snap.turns[0]?.error?.message ?? '', /boom from sdk/);
+    assert.ok(stderr.some((line) => line.includes('boom from sdk')), 'pump failure is logged to onStderr');
+  });
 });
 
 describe('ClaudeAgentAdapter — fork & rewind', () => {

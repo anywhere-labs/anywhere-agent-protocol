@@ -6,26 +6,40 @@ export type Msg = Record<string, unknown>;
 
 class Feed<T> implements AsyncIterable<T> {
   private readonly items: T[] = [];
-  private readonly waiters: Array<(r: IteratorResult<T>) => void> = [];
+  private readonly waiters: Array<{ resolve: (r: IteratorResult<T>) => void; reject: (err: unknown) => void }> = [];
   private closed = false;
+  private failure: unknown;
+  private failed = false;
 
   push(value: T): void {
+    if (this.closed) return;
     const waiter = this.waiters.shift();
-    if (waiter) waiter({ value, done: false });
+    if (waiter) waiter.resolve({ value, done: false });
     else this.items.push(value);
   }
 
   close(): void {
     this.closed = true;
-    for (const waiter of this.waiters.splice(0)) waiter({ value: undefined, done: true });
+    for (const waiter of this.waiters.splice(0)) waiter.resolve({ value: undefined, done: true });
+  }
+
+  fail(err: unknown): void {
+    if (this.closed) return;
+    this.failed = true;
+    this.failure = err;
+    this.closed = true;
+    for (const waiter of this.waiters.splice(0)) waiter.reject(err);
   }
 
   [Symbol.asyncIterator](): AsyncIterator<T> {
     return {
       next: () => {
         if (this.items.length > 0) return Promise.resolve({ value: this.items.shift()!, done: false });
-        if (this.closed) return Promise.resolve({ value: undefined, done: true });
-        return new Promise((resolve) => this.waiters.push(resolve));
+        if (this.closed) {
+          if (this.failed) return Promise.reject(this.failure);
+          return Promise.resolve({ value: undefined, done: true });
+        }
+        return new Promise((resolve, reject) => this.waiters.push({ resolve, reject }));
       },
     };
   }
@@ -64,6 +78,10 @@ export class FakeQuery {
 
   emit(message: Msg): void {
     this.feed.push(message);
+  }
+
+  fail(err: unknown): void {
+    this.feed.fail(err);
   }
 
   /** An assistant text reply followed by a successful result for the prompt it answers. */

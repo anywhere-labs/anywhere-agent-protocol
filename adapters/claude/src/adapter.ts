@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { realpathSync } from "node:fs";
-import { open, readFile, readdir } from "node:fs/promises";
+import { open, readFile, readdir, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
@@ -1119,10 +1119,33 @@ export class ClaudeAgentAdapter implements AapHandler {
 
   // ── Live process ──────────────────────────────────────────────────────────────────────────────
 
+  protected async assertWorkingDirectory(cwd: string): Promise<void> {
+    let info;
+    try {
+      info = await stat(cwd);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException | undefined)?.code;
+      if (code === "ENOENT" || code === "ENOTDIR") {
+        throw new AapError("invalid_argument", `Working directory does not exist: ${cwd}`, {
+          retryable: false,
+          details: { reason: "cwd_not_found", cwd },
+        });
+      }
+      throw AapError.fromUnknown(err);
+    }
+    if (!info.isDirectory()) {
+      throw new AapError("invalid_argument", `Working directory is not a directory: ${cwd}`, {
+        retryable: false,
+        details: { reason: "cwd_not_found", cwd },
+      });
+    }
+  }
+
   protected ensureLive(st: SessionState): Promise<LiveQuery> {
     if (st.live) return Promise.resolve(st.live);
     if (st.starting) return st.starting;
     st.starting = (async () => {
+      await this.assertWorkingDirectory(st.cwd);
       // The picker never offers "default"; a session without an explicit choice runs the first concrete model.
       if (!st.model) st.model = this.catalog?.models[0]?.value;
       const input = new InputQueue<SDKUserMessage>();
@@ -1169,6 +1192,7 @@ export class ClaudeAgentAdapter implements AapHandler {
       }
     } catch (err) {
       failure = err;
+      this.options.onStderr?.(`claude adapter: query failed for ${st.id}: ${err instanceof Error ? err.message : String(err)}`);
     }
     // A process that was closed on purpose (rewind, delete, idle) must not fail a turn that a newer process now owns.
     const current = st.live === live;
