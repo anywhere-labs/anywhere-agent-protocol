@@ -47,9 +47,11 @@ import {
   agyErrorToAapError,
   buildAgyCapabilities,
   buildAgySessionActions,
+  buildFallbackConfigOptions,
   buildPreSessionSelections,
   classifyAgyDomainError,
   extractBelongsToAppDataDir,
+  flattenConfigOptionValues,
   mapAgyAuthMethods,
   mapAgyCommands,
   mapAgyPlanEntries,
@@ -57,6 +59,7 @@ import {
   mapLiveSelections,
   mapPermissionRequestToInteraction,
   mergeAgyToolCallIntoItem,
+  parseAgyModelSlugForConfig,
 } from "./mapper.js";
 import {
   DEFAULT_PRIMARY_APP_DATA_DIR,
@@ -72,6 +75,7 @@ import {
   readBrainSlots,
   readStoreIndex,
   readTranscriptFile,
+  readTranscriptLastModel,
   watchDirectoriesDebounced,
   writeAgySettingsPreset,
   writeAnnotationPatch,
@@ -1596,6 +1600,7 @@ export class AgyAgentAdapter implements AapHandler {
       const loaded = await this.loadNative(st);
       this.finalizeReplayTurn(st, preservedUpdatedAt);
       this.applySetup(st, loaded);
+      await this.restoreModelFromTranscript(st);
       this.engine.updateSession(sessionId, (cur) => ({
         ...cur,
         updated_at: cur.updated_at > preservedUpdatedAt ? cur.updated_at : preservedUpdatedAt,
@@ -1624,6 +1629,9 @@ export class AgyAgentAdapter implements AapHandler {
       st.hydrated = true;
       st.resumed = false;
       st.everHydratedOnce = true;
+      if (st.configOptions.length === 0 && this.catalogModels?.families.length) {
+        st.configOptions = buildFallbackConfigOptions(this.catalogModels.families, parsed.lastModel);
+      }
       for (const ref of parsed.subagents) {
         this.subagentParentMap.set(ref.childSessionId, sessionId);
       }
@@ -1722,15 +1730,63 @@ export class AgyAgentAdapter implements AapHandler {
   }
 
   protected async readTranscriptFallback(st: ManagedSessionState) {
-    let parsed = await readTranscriptFile(this.geminiDir, st.appDataDir, st.sessionId);
+    let parsed = await readTranscriptFile(this.geminiDir, st.appDataDir, st.sessionId, this.appDataDirs());
     if (!parsed) {
       const inferred = inferSessionAppDataDir(this.geminiDir, st.sessionId, this.appDataDirs());
       if (inferred && inferred !== st.appDataDir) {
         st.appDataDir = inferred;
-        parsed = await readTranscriptFile(this.geminiDir, st.appDataDir, st.sessionId);
+        parsed = await readTranscriptFile(this.geminiDir, st.appDataDir, st.sessionId, this.appDataDirs());
       }
     }
     return parsed;
+  }
+
+  /**
+   * Restores a loaded session's real model & thinking level from `transcript.jsonl`.
+   * `agy acp`'s `session/load` always reports the worker's default (`gemini-4-neon-high`) instead of
+   * the model stored in the conversation, so we reconcile both the live ACP session and `st.configOptions`.
+   */
+  protected async restoreModelFromTranscript(st: ManagedSessionState): Promise<void> {
+    if (st.configOptions.length === 0) return;
+    const lastModel = await readTranscriptLastModel(this.geminiDir, st.appDataDir, st.sessionId, this.appDataDirs());
+    if (!lastModel) return;
+    const parsed = parseAgyModelSlugForConfig(lastModel, st.configOptions);
+    if (!parsed.model) return;
+
+    const currentOpt = (id: string) => st.configOptions.find((opt) => (opt.configId ?? opt.id) === id);
+    const currentValueOf = (id: string): string | undefined => {
+      const opt = currentOpt(id);
+      if (!opt) return undefined;
+      const val = opt.currentValue !== undefined ? opt.currentValue : opt.value;
+      return typeof val === "string" ? val : undefined;
+    };
+
+    const currentModel = currentValueOf("model");
+    const currentThought = currentValueOf("thought_level");
+    const needsModelChange = parsed.model !== currentModel;
+    const needsThoughtChange = Boolean(parsed.thought_level && parsed.thought_level !== currentThought);
+    if (!needsModelChange && !needsThoughtChange) return;
+
+    try {
+      const worker = await this.pool.ensureWorker(st.appDataDir, st.agentPersona);
+      if (needsModelChange) {
+        await this.setConfigOption(worker, st, "model", parsed.model, undefined);
+      }
+      if (parsed.thought_level) {
+        const refreshedThought = currentOpt("thought_level");
+        const allowedLevels = refreshedThought ? flattenConfigOptionValues(refreshedThought) : [];
+        const refreshedValue = currentValueOf("thought_level");
+        if (
+          refreshedThought &&
+          (allowedLevels.length === 0 || allowedLevels.includes(parsed.thought_level)) &&
+          parsed.thought_level !== refreshedValue
+        ) {
+          await this.setConfigOption(worker, st, "thought_level", parsed.thought_level, undefined);
+        }
+      }
+    } catch {
+      // Best-effort: retired models or restricted accounts must never fail session hydration.
+    }
   }
 
   /** Drops the in-memory/worker copy so the next read reloads from disk (after `conversations compact --undo` or `reload`). */
@@ -2220,14 +2276,6 @@ export class AgyAgentAdapter implements AapHandler {
     values: Record<string, SelectionValue>,
     signal: AbortSignal | undefined,
   ): Promise<void> {
-    const live = mapLiveSelections(
-      st.configOptions,
-      st.legacyModes,
-      this.cachedAgents(),
-      st.agentPersona,
-      this.permissionPreset,
-    );
-    const known = new Map(live.map((selection) => [selection.id, selection]));
     const entries = Object.entries(values).sort(([a], [b]) =>
       a === "mode" ? -1 : b === "mode" ? 1 : a === "model" ? -1 : b === "model" ? 1 : 0,
     );
@@ -2235,6 +2283,15 @@ export class AgyAgentAdapter implements AapHandler {
       if (id === "agent") {
         throw new AapError("invalid_argument", "Agent persona can only be chosen when creating a session");
       }
+      // Re-derive valid selections on each step because changing `model` refreshes model-dependent `thought_level` options.
+      const live = mapLiveSelections(
+        st.configOptions,
+        st.legacyModes,
+        this.cachedAgents(),
+        st.agentPersona,
+        this.permissionPreset,
+      );
+      const known = new Map(live.map((selection) => [selection.id, selection]));
       if (!known.has(id)) {
         throw new AapError(
           "invalid_argument",
@@ -2351,6 +2408,8 @@ export class AgyAgentAdapter implements AapHandler {
     signal: AbortSignal | undefined,
   ): Promise<void> {
     if (worker.openSessions.has(st.sessionId)) return;
+    const savedModel = st.configOptions.find((o) => (o.configId ?? o.id) === "model")?.currentValue;
+    const savedThought = st.configOptions.find((o) => (o.configId ?? o.id) === "thought_level")?.currentValue;
     try {
       await this.rpcRequest<AgySessionSetupResult>(
         worker,
@@ -2359,6 +2418,13 @@ export class AgyAgentAdapter implements AapHandler {
         signal,
       );
       worker.openSessions.add(st.sessionId);
+      // Re-sync the session's model & thinking level onto the freshly resumed worker (best-effort).
+      if (typeof savedModel === "string" && savedModel) {
+        await this.setConfigOption(worker, st, "model", savedModel, signal).catch(() => undefined);
+      }
+      if (typeof savedThought === "string" && savedThought) {
+        await this.setConfigOption(worker, st, "thought_level", savedThought, signal).catch(() => undefined);
+      }
     } catch (err) {
       if (!isUnsupportedMethod(err)) throw err;
       st.hydrated = false;
@@ -2549,7 +2615,16 @@ export class AgyAgentAdapter implements AapHandler {
       },
     ];
     this.engine.setQueued(st.sessionId, queued);
+    if (!st.running) void this.drainQueue(st);
     return { outcome: "queued", queue_id: id };
+  }
+
+  protected promptEncodingOptions(): { inlineImageBytes: boolean; inlineAudioBytes: boolean } {
+    const promptCaps = this.init.agentCapabilities?.promptCapabilities;
+    return {
+      inlineImageBytes: promptCaps ? Boolean(promptCaps.image) : true,
+      inlineAudioBytes: Boolean(promptCaps?.audio),
+    };
   }
 
   protected async steer(
@@ -2561,7 +2636,7 @@ export class AgyAgentAdapter implements AapHandler {
     if (!acc) throw new AapError("invalid_argument", "Cannot steer: no active turn");
     const worker = await this.pool.ensureWorker(st.appDataDir, st.agentPersona);
     await this.ensureSessionOpenOnWorker(st, worker, signal);
-    const blocks = await aapPartsToAgyPrompt(input.parts, input.command);
+    const blocks = await aapPartsToAgyPrompt(input.parts, input.command, this.promptEncodingOptions());
     const itemId = `usr_${randomUUID()}`;
     const seq = this.engine.allocateItemSeq(st.sessionId, acc.turnId);
     this.engine.upsertItem(st.sessionId, acc.turnId, {
@@ -2589,7 +2664,7 @@ export class AgyAgentAdapter implements AapHandler {
   ): Promise<SendResult> {
     const worker = await this.pool.ensureWorker(st.appDataDir, st.agentPersona);
     await this.ensureSessionOpenOnWorker(st, worker, _signal);
-    const blocks = await aapPartsToAgyPrompt(input.parts, input.command);
+    const blocks = await aapPartsToAgyPrompt(input.parts, input.command, this.promptEncodingOptions());
     const seq = this.engine.allocateTurnSeq(st.sessionId);
     const turnId = `turn_${seq}`;
     const now = new Date().toISOString();
@@ -2867,16 +2942,12 @@ export class AgyAgentAdapter implements AapHandler {
   ): Promise<{ resolved: boolean }> {
     const pending = this.pendingInteractions.get(params.interaction_id);
     if (!pending) {
-      const known = this.engine.hasSession(params.session_id)
-        ? this.engine.getInteraction(params.session_id, params.interaction_id)
-        : undefined;
-      if (known) {
-        throw new AapError(
-          "internal",
-          `Interaction ${params.interaction_id} is registered but has no pending runtime request`,
-        );
-      }
-      throw new AapError("not_found", `Interaction not found: ${params.interaction_id}`);
+      // Throws `interaction_closed` when it was answered already, `not_found` when it never existed.
+      this.engine.closeInteraction(params.session_id, params.interaction_id);
+      throw new AapError(
+        "internal",
+        `Interaction ${params.interaction_id} is registered but has no pending runtime request`,
+      );
     }
     if (pending.sessionId !== params.session_id) {
       throw new AapError("invalid_argument", `Interaction ${params.interaction_id} belongs to another session`);

@@ -1397,18 +1397,25 @@ export class AcpAgentAdapter implements AapHandler {
 
     // Automatically dispatch next queued message if session did not error or get cancelled
     if (!outcome.error && outcome.stopReason !== "cancelled") {
-      const queued = this.engine.getQueued(st.sessionId);
-      if (queued.length > 0) {
-        const [next, ...rest] = queued;
-        this.engine.setQueued(st.sessionId, rest);
-        if (next) {
-          void this.dispatchNewForegroundTurn(st, {
-            client_msg_id: next.client_msg_id,
-            parts: next.parts,
-            command: next.command,
-          });
-        }
-      }
+      void this.drainQueue(st);
+    }
+  }
+
+  private async drainQueue(st: ManagedSessionState): Promise<void> {
+    if (st.running) return;
+    const queued = this.engine.getQueued(st.sessionId);
+    if (queued.length === 0) return;
+    const [next, ...rest] = queued;
+    this.engine.setQueued(st.sessionId, rest);
+    if (!next) return;
+    try {
+      await this.dispatchNewForegroundTurn(st, {
+        client_msg_id: next.client_msg_id,
+        parts: next.parts,
+        command: next.command,
+      });
+    } catch {
+      this.engine.setQueued(st.sessionId, [next, ...this.engine.getQueued(st.sessionId)]);
     }
   }
 
@@ -1889,6 +1896,7 @@ export class AcpAgentAdapter implements AapHandler {
             created_at: new Date().toISOString(),
           };
           this.engine.setQueued(params.session_id, [...this.engine.getQueued(params.session_id), nextQueue]);
+          void this.drainQueue(st);
           return { outcome: "queued", queue_id: queueId };
         }
         const started = await this.dispatchNewForegroundTurn(st, params, ctx.signal);
@@ -2044,9 +2052,12 @@ export class AcpAgentAdapter implements AapHandler {
     params: { session_id: ID; interaction_id: ID; action_id: string; input?: unknown },
     _ctx: CallOptions,
   ): Promise<{ resolved: boolean }> {
+    const pending = this.pendingInteractions.get(params.interaction_id);
+    if (pending && pending.sessionId !== params.session_id) {
+      throw new AapError("invalid_argument", `Interaction ${params.interaction_id} belongs to another session`);
+    }
     // First-responder wins via `closeInteraction` (concurrent second responder throws `interaction_closed`!)
     this.engine.closeInteraction(params.session_id, params.interaction_id);
-    const pending = this.pendingInteractions.get(params.interaction_id);
     if (!pending) {
       return { resolved: true };
     }

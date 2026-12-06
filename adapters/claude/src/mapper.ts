@@ -13,6 +13,7 @@ import {
   type ToolKind,
   type Turn,
 } from "@anywhere-labs/aap";
+import { formatSlashCommandLine } from "@anywhere-labs/aap/adapters";
 import type { ModelInfo } from "@anthropic-ai/claude-agent-sdk";
 
 type ModeTone = "accent" | "warning" | "danger";
@@ -303,7 +304,7 @@ const IMAGE_TYPES: Record<string, string> = {
 export async function partsToClaudeContent(parts: readonly ContentPart[], command?: CommandInvocation): Promise<unknown[]> {
   const blocks: unknown[] = [];
   const text: string[] = [];
-  if (command) text.push(`/${command.name}${command.args ? ` ${command.args}` : ""}`);
+  if (command) text.push(formatSlashCommandLine(command));
   for (const part of parts) {
     if (part.type === "text") text.push(part.text);
     else if (part.type === "snippet") {

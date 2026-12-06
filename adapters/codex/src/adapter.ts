@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { realpathSync } from "node:fs";
+import { extname } from "node:path";
 
 import {
   AAP_PROTOCOL_VERSION,
@@ -33,6 +34,7 @@ import {
   type Turn,
   type WatchEvent,
 } from "@anywhere-labs/aap";
+import { formatSlashCommandLine } from "@anywhere-labs/aap/adapters";
 
 import { CODEX_MODES, buildCodexCapabilities, buildCodexPreSessionSelections, type CodexCatalog } from "./mapper.js";
 import { CodexRpc, type CodexRpcLike, type ServerRequestHandler } from "./rpc.js";
@@ -964,7 +966,20 @@ export class CodexAdapter implements AapHandler {
       commands: [],
       actions: [],
     });
-    return { session: this.engine.getSession(id) };
+    let sendResult: SendResult | undefined;
+    if (params.initial_send) {
+      sendResult = await this.send(
+        {
+          session_id: id,
+          client_msg_id: params.initial_send.client_msg_id,
+          parts: params.initial_send.parts,
+          ...(params.initial_send.command ? { command: params.initial_send.command } : {}),
+          ...(params.initial_send.delivery ? { delivery: params.initial_send.delivery } : {}),
+        },
+        ctx,
+      );
+    }
+    return { session: this.engine.getSession(id), ...(sendResult ? { send_result: sendResult } : {}) };
   }
 
   protected state(sessionId: ID): SessionState {
@@ -1285,8 +1300,32 @@ export class CodexAdapter implements AapHandler {
 
   protected toInput(parts: Parameters<AapHandler["send"]>[0]["parts"], command?: Parameters<AapHandler["send"]>[0]["command"]): unknown[] {
     const input: unknown[] = [];
-    if (command) input.push({ type: "text", text: `/${command.name}${command.args ? ` ${command.args}` : ""}`, text_elements: [] });
-    for (const p of parts) if (p.type === "text" && p.text) input.push({ type: "text", text: p.text, text_elements: [] });
+    if (command) input.push({ type: "text", text: formatSlashCommandLine(command), text_elements: [] });
+    const imageExts = new Set([".png", ".jpg", ".jpeg", ".gif", ".webp"]);
+    for (const p of parts) {
+      if (p.type === "text") {
+        if (p.text) input.push({ type: "text", text: p.text, text_elements: [] });
+      } else if (p.type === "snippet") {
+        const header = p.source_path ? `${p.source_path}\n` : "";
+        input.push({
+          type: "text",
+          text: `${header}\`\`\`${p.language ?? ""}\n${p.text}\n\`\`\``,
+          text_elements: [],
+        });
+      } else if (p.type === "file_ref") {
+        const range = p.start_line ? `#L${p.start_line}${p.end_line ? `-${p.end_line}` : ""}` : "";
+        input.push({ type: "text", text: `@${p.path}${range}`, text_elements: [] });
+      } else if (p.type === "attachment") {
+        const isImage =
+          (typeof p.media_type === "string" && p.media_type.startsWith("image/")) ||
+          imageExts.has(extname(p.path).toLowerCase());
+        if (isImage) {
+          input.push({ type: "localImage", path: p.path });
+        } else {
+          input.push({ type: "text", text: `@${p.path}`, text_elements: [] });
+        }
+      }
+    }
     return input;
   }
 

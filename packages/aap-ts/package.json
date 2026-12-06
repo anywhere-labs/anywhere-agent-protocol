@@ -15,6 +15,10 @@
       "types": "./dist/src/meshcall.d.ts",
       "import": "./dist/src/meshcall.js"
     },
+    "./adapters": {
+      "types": "./dist/src/adapters.d.ts",
+      "import": "./dist/src/adapters.js"
+    },
     "./package.json": "./package.json"
   },
   "files": [

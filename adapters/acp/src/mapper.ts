@@ -11,7 +11,6 @@ import {
   type CommandInvocation,
   type ContentPart,
   type DomainError,
-  type FormField,
   type Interaction,
   type InteractionAction,
   type Selection,
@@ -22,6 +21,14 @@ import {
   type ToolKind,
   type ToolStatus,
 } from "@anywhere-labs/aap";
+import {
+  classifyAcpLikeDomainError,
+  formatSlashCommandLine,
+  mapAcpLikeErrorToAapError,
+  mapElicitationFields,
+  normalizeCommandName,
+  parseUnifiedGitPatchToDiffs,
+} from "@anywhere-labs/aap/adapters";
 
 import type {
   AcpAuthMethod,
@@ -36,7 +43,6 @@ import type {
   AcpSessionModeState,
   AcpToolCall,
 } from "./acp-types.js";
-import { JsonRpcRemoteError } from "./jsonrpc.js";
 
 const VALID_TOOL_KINDS = new Set<ToolKind>([
   "read",
@@ -77,8 +83,7 @@ export async function aapPartsToAcpPrompt(
   const blocks: AcpContentBlock[] = [];
 
   if (command) {
-    const cmdLine = command.args ? `/${command.name} ${command.args}` : `/${command.name}`;
-    blocks.push({ type: "text", text: cmdLine });
+    blocks.push({ type: "text", text: formatSlashCommandLine(command) });
   }
 
   for (const part of parts) {
@@ -193,100 +198,6 @@ export function acpBlockToAapPart(block: AcpContentBlock): ContentPart | null {
       }
       return null;
   }
-}
-
-function normalizePatchHeaderPath(raw: string, stripGitPrefix: boolean): string | undefined {
-  let cleaned = raw.trim();
-  if (!cleaned || cleaned === "/dev/null") return undefined;
-  // Strip optional trailing timestamp after tab (standard unified diff)
-  const tabIdx = cleaned.indexOf("\t");
-  if (tabIdx !== -1) cleaned = cleaned.slice(0, tabIdx).trim();
-  if (cleaned.startsWith('"') && cleaned.endsWith('"') && cleaned.length >= 2) {
-    cleaned = cleaned.slice(1, -1);
-  }
-  if (stripGitPrefix && (cleaned.startsWith("a/") || cleaned.startsWith("b/"))) {
-    cleaned = cleaned.slice(2);
-  }
-  return cleaned.length > 0 && cleaned !== "/dev/null" ? cleaned : undefined;
-}
-
-function parseUnifiedGitPatchToDiffs(
-  patchText: string,
-  changes?: ReadonlyArray<{ operation?: string; path?: string; oldPath?: string }>,
-): NonNullable<ToolItem["diffs"]> {
-  const out: NonNullable<ToolItem["diffs"]> = [];
-  const normalized = patchText.replace(/\r\n/g, "\n");
-  const sections = normalized.includes("diff --git ")
-    ? normalized.split(/(?=^diff --git )/m).filter((s) => s.trim().length > 0)
-    : [normalized];
-
-  for (let idx = 0; idx < sections.length; idx++) {
-    const section = sections[idx]!;
-    const lines = section.split("\n");
-    let minusPathRaw: string | undefined;
-    let plusPathRaw: string | undefined;
-    const oldLines: string[] = [];
-    const newLines: string[] = [];
-    let inHunk = false;
-    let sawHunk = false;
-
-    for (const line of lines) {
-      if (line.startsWith("--- ")) {
-        minusPathRaw = line.slice(4);
-        continue;
-      }
-      if (line.startsWith("+++ ")) {
-        plusPathRaw = line.slice(4);
-        continue;
-      }
-      if (line.startsWith("@@ ")) {
-        if (sawHunk) {
-          oldLines.push("...");
-          newLines.push("...");
-        }
-        inHunk = true;
-        sawHunk = true;
-        continue;
-      }
-      if (!inHunk) continue;
-      if (line.startsWith("\\ No newline at end of file")) continue;
-      if (line.startsWith(" ")) {
-        const content = line.slice(1);
-        oldLines.push(content);
-        newLines.push(content);
-      } else if (line.startsWith("-")) {
-        oldLines.push(line.slice(1));
-      } else if (line.startsWith("+")) {
-        newLines.push(line.slice(1));
-      }
-    }
-
-    const usesABPrefix = Boolean(
-      minusPathRaw?.trim().startsWith("a/") && plusPathRaw?.trim().startsWith("b/"),
-    );
-    const plusPath = plusPathRaw ? normalizePatchHeaderPath(plusPathRaw, usesABPrefix) : undefined;
-    const minusPath = minusPathRaw ? normalizePatchHeaderPath(minusPathRaw, usesABPrefix) : undefined;
-    const changePath = changes?.[idx]?.path ?? (sections.length === 1 ? changes?.[0]?.path : undefined);
-    const filePath = changePath || plusPath || minusPath;
-    if (!filePath) continue;
-
-    if (sawHunk) {
-      const oldText = oldLines.join("\n");
-      const newText = newLines.join("\n");
-      out.push({
-        path: filePath,
-        ...(oldText.length > 0 ? { old_text: oldText } : {}),
-        new_text: newText,
-      });
-    } else {
-      out.push({
-        path: filePath,
-        new_text: section.trim(),
-      });
-    }
-  }
-
-  return out;
 }
 
 function extractDiffsFromAcpBlock(
@@ -516,7 +427,7 @@ export function mapAcpSelections(
 export function mapAcpCommands(commands: readonly AcpAvailableCommand[] | null | undefined): Command[] {
   if (!commands) return [];
   return commands.map((cmd) => {
-    const cleanName = cmd.name.replace(/^\/+/, "");
+    const cleanName = normalizeCommandName(cmd.name);
     return {
       id: cleanName,
       name: cleanName,
@@ -647,36 +558,7 @@ export function mapElicitationToInteraction(
     };
   }
 
-  const fields: FormField[] = [];
-  const requiredSet = new Set(params.requestedSchema?.required ?? []);
-  for (const [key, prop] of Object.entries(params.requestedSchema?.properties ?? {})) {
-    if (Array.isArray(prop.enum) && prop.enum.length > 0) {
-      fields.push({
-        id: key,
-        label: prop.title ?? key,
-        ...(prop.description ? { description: prop.description } : {}),
-        required: requiredSet.has(key),
-        input: {
-          type: "single_select",
-          options: prop.enum.map((val, i) => ({
-            value: val,
-            label: prop.enumNames?.[i] ?? val,
-          })),
-        },
-      });
-    } else {
-      fields.push({
-        id: key,
-        label: prop.title ?? key,
-        ...(prop.description ? { description: prop.description } : {}),
-        required: requiredSet.has(key),
-        input: {
-          type: "text",
-          ...(prop.default !== undefined ? { default_value: prop.default } : {}),
-        },
-      });
-    }
-  }
+  const fields = mapElicitationFields(params.requestedSchema);
 
   return {
     id: interactionId,
@@ -731,83 +613,10 @@ export function buildDynamicSessionCapabilities(flags: {
   };
 }
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
 export function acpErrorToAapError(err: unknown): AapError {
-  if (err instanceof AapError) return err;
-  if (err instanceof JsonRpcRemoteError) {
-    const details = isRecord(err.data) ? err.data : undefined;
-    if (err.code === -32000) {
-      return new AapError("unauthenticated", err.message, {
-        retryable: false,
-        ...(details ? { details } : {}),
-        cause: err,
-      });
-    }
-    if (err.code === -32002) {
-      return new AapError("not_found", err.message, {
-        retryable: false,
-        ...(details ? { details } : {}),
-        cause: err,
-      });
-    }
-    if (err.code === -32800) {
-      return new AapError("cancelled", err.message, {
-        retryable: false,
-        ...(details ? { details } : {}),
-        cause: err,
-      });
-    }
-    if (details?.reason === "thread_active_writer") {
-      return new AapError("busy", err.message, {
-        retryable: true,
-        details,
-        cause: err,
-      });
-    }
-    return new AapError("internal", err.message, {
-      retryable: true,
-      ...(details ? { details } : {}),
-      cause: err,
-    });
-  }
-  return AapError.fromUnknown(err);
+  return mapAcpLikeErrorToAapError(err);
 }
 
 export function classifyAcpDomainError(err: unknown): DomainError {
-  if (err instanceof AapError) {
-    if (err.code === "cancelled") {
-      return { code: "cancelled", message: err.message, retryable: true };
-    }
-    if (err.code === "unauthenticated") {
-      return { code: "auth_required", message: err.message, retryable: false };
-    }
-    if (err.code === "not_found") {
-      return { code: "not_found", message: err.message, retryable: false };
-    }
-    return { code: err.code, message: err.message, retryable: err.retryable };
-  }
-  if (err instanceof JsonRpcRemoteError) {
-    if (err.code === -32000) {
-      return { code: "auth_required", message: err.message, retryable: false };
-    }
-    if (err.code === -32002) {
-      return { code: "not_found", message: err.message, retryable: false };
-    }
-    if (err.code === -32800) {
-      return { code: "cancelled", message: err.message, retryable: true };
-    }
-    const lower = err.message.toLowerCase();
-    if (lower.includes("rate limit") || lower.includes("429")) {
-      return { code: "rate_limited", message: err.message, retryable: true };
-    }
-    if (lower.includes("context") && (lower.includes("limit") || lower.includes("overflow") || lower.includes("too long"))) {
-      return { code: "context_overflow", message: err.message, retryable: false };
-    }
-    return { code: "provider_error", message: err.message, retryable: true };
-  }
-  const message = err instanceof Error ? err.message : String(err);
-  return { code: "provider_error", message, retryable: true };
+  return classifyAcpLikeDomainError(err);
 }

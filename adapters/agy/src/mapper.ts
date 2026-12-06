@@ -11,7 +11,6 @@ import {
   type CommandInvocation,
   type ContentPart,
   type DomainError,
-  type FormField,
   type Interaction,
   type InteractionAction,
   type Selection,
@@ -24,8 +23,15 @@ import {
   type ToolKind,
   type ToolStatus,
 } from "@anywhere-labs/aap";
+import {
+  classifyAcpLikeDomainError,
+  formatSlashCommandLine,
+  mapAcpLikeErrorToAapError,
+  mapElicitationFields,
+  normalizeCommandName,
+  parseUnifiedGitPatchToDiffs,
+} from "@anywhere-labs/aap/adapters";
 
-import { JsonRpcRemoteError } from "./jsonrpc.js";
 import type { AgyPermissionPreset } from "./store.js";
 import type {
   AgyAuthMethod,
@@ -231,9 +237,7 @@ export async function aapPartsToAgyPrompt(
   const blocks: AgyContentBlock[] = [];
 
   if (command) {
-    const cleanName = command.name.replace(/^\/+/u, "");
-    const cmdLine = command.args?.trim() ? `/${cleanName} ${command.args.trim()}` : `/${cleanName}`;
-    blocks.push({ type: "text", text: cmdLine });
+    blocks.push({ type: "text", text: formatSlashCommandLine(command) });
   }
 
   for (const part of parts) {
@@ -345,96 +349,6 @@ export function agyBlockToAapPart(block: AgyContentBlock): ContentPart | null {
       }
       return null;
   }
-}
-
-function normalizePatchHeaderPath(raw: string, stripGitPrefix: boolean): string | undefined {
-  let cleaned = raw.trim();
-  if (!cleaned || cleaned === "/dev/null") return undefined;
-  const tabIdx = cleaned.indexOf("\t");
-  if (tabIdx !== -1) cleaned = cleaned.slice(0, tabIdx).trim();
-  if (cleaned.startsWith('"') && cleaned.endsWith('"') && cleaned.length >= 2) {
-    cleaned = cleaned.slice(1, -1);
-  }
-  if (stripGitPrefix && (cleaned.startsWith("a/") || cleaned.startsWith("b/"))) {
-    cleaned = cleaned.slice(2);
-  }
-  return cleaned.length > 0 && cleaned !== "/dev/null" ? cleaned : undefined;
-}
-
-function parseUnifiedGitPatchToDiffs(
-  patchText: string,
-  changes?: ReadonlyArray<{ operation?: string; path?: string; oldPath?: string }>,
-): NonNullable<ToolItem["diffs"]> {
-  const out: NonNullable<ToolItem["diffs"]> = [];
-  const normalized = patchText.replace(/\r\n/g, "\n");
-  const sections = normalized.includes("diff --git ")
-    ? normalized.split(/(?=^diff --git )/m).filter((s) => s.trim().length > 0)
-    : [normalized];
-
-  for (let idx = 0; idx < sections.length; idx++) {
-    const section = sections[idx]!;
-    const lines = section.split("\n");
-    let minusPathRaw: string | undefined;
-    let plusPathRaw: string | undefined;
-    const oldLines: string[] = [];
-    const newLines: string[] = [];
-    let inHunk = false;
-    let sawHunk = false;
-
-    for (const line of lines) {
-      if (line.startsWith("--- ")) {
-        minusPathRaw = line.slice(4);
-        continue;
-      }
-      if (line.startsWith("+++ ")) {
-        plusPathRaw = line.slice(4);
-        continue;
-      }
-      if (line.startsWith("@@ ")) {
-        if (sawHunk) {
-          oldLines.push("...");
-          newLines.push("...");
-        }
-        inHunk = true;
-        sawHunk = true;
-        continue;
-      }
-      if (!inHunk) continue;
-      if (line.startsWith("\\ No newline at end of file")) continue;
-      if (line.startsWith(" ")) {
-        const content = line.slice(1);
-        oldLines.push(content);
-        newLines.push(content);
-      } else if (line.startsWith("-")) {
-        oldLines.push(line.slice(1));
-      } else if (line.startsWith("+")) {
-        newLines.push(line.slice(1));
-      }
-    }
-
-    const usesABPrefix = Boolean(
-      minusPathRaw?.trim().startsWith("a/") && plusPathRaw?.trim().startsWith("b/"),
-    );
-    const plusPath = plusPathRaw ? normalizePatchHeaderPath(plusPathRaw, usesABPrefix) : undefined;
-    const minusPath = minusPathRaw ? normalizePatchHeaderPath(minusPathRaw, usesABPrefix) : undefined;
-    const changePath = changes?.[idx]?.path ?? (sections.length === 1 ? changes?.[0]?.path : undefined);
-    const filePath = changePath || plusPath || minusPath;
-    if (!filePath) continue;
-
-    if (sawHunk) {
-      const oldText = oldLines.join("\n");
-      const newText = newLines.join("\n");
-      out.push({
-        path: filePath,
-        ...(oldText.length > 0 ? { old_text: oldText } : {}),
-        new_text: newText,
-      });
-    } else {
-      out.push({ path: filePath, new_text: section.trim() });
-    }
-  }
-
-  return out;
 }
 
 function extractDiffsFromBlock(
@@ -580,6 +494,113 @@ function buildPermissionModeSelection(preset: AgyPermissionPreset): Selection {
 
 function isGroupOption(entry: AgyConfigSelectOption | AgyConfigSelectGroup): entry is AgyConfigSelectGroup {
   return "options" in entry && Array.isArray(entry.options);
+}
+
+const TRANSCRIPT_THOUGHT_SUFFIX_RE = /^(.*?)-(low|medium|high|xhigh|max|minimal)$/iu;
+
+export function flattenConfigOptionValues(opt: AgySessionConfigOption): string[] {
+  const values: string[] = [];
+  for (const item of opt.options ?? []) {
+    if (isGroupOption(item)) {
+      for (const sub of item.options) values.push(sub.value);
+    } else {
+      values.push(item.value);
+    }
+  }
+  return values;
+}
+
+/**
+ * Maps a concrete Antigravity transcript model slug (e.g. `gemini-4-hydrogen-medium`,
+ * `gemini-4-hydrogen-tiered-high`, `claude-sonnet-5-5-high`, `gemini-pro-orchestrator-neon`)
+ * onto the `{ model, thought_level }` pair accepted by `agy acp`'s `configOptions`.
+ */
+export function parseAgyModelSlugForConfig(
+  slug: string,
+  configOptions: readonly AgySessionConfigOption[],
+): { model?: string; thought_level?: string } {
+  const trimmed = slug.trim();
+  if (!trimmed) return {};
+  const modelOpt = configOptions.find((opt) => resolveConfigOptionId(opt) === "model");
+  if (!modelOpt) return {};
+  const modelValues = flattenConfigOptionValues(modelOpt);
+  if (modelValues.length === 0) return {};
+
+  const exactFull = modelValues.find((v) => v.toLowerCase() === trimmed.toLowerCase());
+  if (exactFull) return { model: exactFull };
+
+  const suffix = TRANSCRIPT_THOUGHT_SUFFIX_RE.exec(trimmed);
+  const rawBase = suffix ? suffix[1]!.trim() : trimmed;
+  const thoughtLevel = suffix ? suffix[2]!.toLowerCase() : undefined;
+
+  const findFamily = (candidate: string): string | undefined => {
+    const lower = candidate.toLowerCase();
+    const exact = modelValues.find((v) => v.toLowerCase() === lower);
+    if (exact) return exact;
+    const strippedTiered = lower.replace(/-tiered$/u, "");
+    if (strippedTiered !== lower) {
+      const exactStripped = modelValues.find((v) => v.toLowerCase() === strippedTiered);
+      if (exactStripped) return exactStripped;
+    }
+    // Longest prefix match (e.g. `gemini-4-hydrogen-preview` -> `gemini-4-hydrogen`)
+    let best: string | undefined;
+    for (const v of modelValues) {
+      const vl = v.toLowerCase();
+      if (lower.startsWith(`${vl}-`) && (!best || v.length > best.length)) {
+        best = v;
+      }
+    }
+    return best;
+  };
+
+  const matchedModel = findFamily(rawBase);
+  if (!matchedModel) return {};
+  return {
+    model: matchedModel,
+    ...(thoughtLevel ? { thought_level: thoughtLevel } : {}),
+  };
+}
+
+/**
+ * Synthesizes `configOptions` for transcript-fallback sessions (when `agy acp` `session/load`
+ * is blocked by the IDE lock or offline) using the cached model catalog and transcript's last model.
+ */
+export function buildFallbackConfigOptions(
+  families: readonly AgyModelFamily[],
+  lastModelSlug?: string,
+): AgySessionConfigOption[] {
+  if (families.length === 0) return [];
+  const modelOpt: AgySessionConfigOption = {
+    id: "model",
+    name: "Model",
+    category: "model",
+    type: "select",
+    currentValue: families[0]!.id,
+    options: families.map((f) => ({ value: f.id, name: f.name })),
+  };
+  const parsed = lastModelSlug ? parseAgyModelSlugForConfig(lastModelSlug, [modelOpt]) : {};
+  const selectedFamily = families.find((f) => f.id === parsed.model) ?? families[0]!;
+  modelOpt.currentValue = selectedFamily.id;
+
+  const result: AgySessionConfigOption[] = [modelOpt];
+  if (selectedFamily.thoughtLevels.length > 0) {
+    const level =
+      parsed.thought_level && selectedFamily.thoughtLevels.includes(parsed.thought_level)
+        ? parsed.thought_level
+        : selectedFamily.defaultThoughtLevel ?? selectedFamily.thoughtLevels[0]!;
+    result.push({
+      id: "thought_level",
+      name: "Thinking Level",
+      category: "thought_level",
+      type: "select",
+      currentValue: level,
+      options: selectedFamily.thoughtLevels.map((lvl) => ({
+        value: lvl,
+        name: THOUGHT_LEVEL_LABELS[lvl] ?? lvl,
+      })),
+    });
+  }
+  return result;
 }
 
 export function mapLiveSelections(
@@ -759,7 +780,7 @@ export function mapAgyCommands(commands: readonly AgyAvailableCommand[] | null |
   const seen = new Set<string>();
 
   for (const cmd of commands) {
-    const cleanName = cmd.name.replace(/^\/+/u, "").trim();
+    const cleanName = normalizeCommandName(cmd.name);
     if (!cleanName || seen.has(cleanName)) continue;
     seen.add(cleanName);
     const isBuiltin = BUILTIN_AGY_COMMAND_NAMES.has(cleanName);
@@ -1005,64 +1026,7 @@ export function mapElicitationToInteraction(
     };
   }
 
-  const fields: FormField[] = [];
-  const requiredSet = new Set(params.requestedSchema?.required ?? []);
-  for (const [key, prop] of Object.entries(params.requestedSchema?.properties ?? {})) {
-    if (prop.type === "array" && Array.isArray(prop.items?.enum) && prop.items.enum.length > 0) {
-      fields.push({
-        id: key,
-        label: prop.title ?? key,
-        ...(prop.description ? { description: prop.description } : {}),
-        required: requiredSet.has(key),
-        input: {
-          type: "multi_select",
-          options: prop.items.enum.map((val, i) => ({
-            value: val,
-            label: prop.items?.enumNames?.[i] ?? val,
-          })),
-        },
-      });
-    } else if (Array.isArray(prop.enum) && prop.enum.length > 0) {
-      fields.push({
-        id: key,
-        label: prop.title ?? key,
-        ...(prop.description ? { description: prop.description } : {}),
-        required: requiredSet.has(key),
-        input: {
-          type: "single_select",
-          options: prop.enum.map((val, i) => ({
-            value: val,
-            label: prop.enumNames?.[i] ?? val,
-          })),
-        },
-      });
-    } else if (prop.type === "boolean") {
-      fields.push({
-        id: key,
-        label: prop.title ?? key,
-        ...(prop.description ? { description: prop.description } : {}),
-        required: requiredSet.has(key),
-        input: {
-          type: "single_select",
-          options: [
-            { value: "true", label: "Yes" },
-            { value: "false", label: "No" },
-          ],
-        },
-      });
-    } else {
-      fields.push({
-        id: key,
-        label: prop.title ?? key,
-        ...(prop.description ? { description: prop.description } : {}),
-        required: requiredSet.has(key),
-        input: {
-          type: "text",
-          ...(typeof prop.default === "string" ? { default_value: prop.default } : {}),
-        },
-      });
-    }
-  }
+  const fields = mapElicitationFields(params.requestedSchema);
 
   return {
     id: interactionId,
@@ -1089,71 +1053,10 @@ export function extractBelongsToAppDataDir(err: unknown): string | undefined {
   return match?.[1]?.trim() || undefined;
 }
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
 export function agyErrorToAapError(err: unknown): AapError {
-  if (err instanceof AapError) return err;
-  if (err instanceof JsonRpcRemoteError) {
-    const details = isRecord(err.data) ? err.data : undefined;
-    if (err.code === -32000) {
-      return new AapError("unauthenticated", err.message, {
-        retryable: false,
-        ...(details ? { details } : {}),
-        cause: err,
-      });
-    }
-    if (err.code === -32002) {
-      return new AapError("not_found", err.message, {
-        retryable: false,
-        ...(details ? { details } : {}),
-        cause: err,
-      });
-    }
-    if (err.code === -32800) {
-      return new AapError("cancelled", err.message, {
-        retryable: false,
-        ...(details ? { details } : {}),
-        cause: err,
-      });
-    }
-    if (err.code === -32601) {
-      return new AapError("unsupported_capability", err.message, {
-        retryable: false,
-        ...(details ? { details } : {}),
-        cause: err,
-      });
-    }
-    return new AapError("internal", err.message, {
-      retryable: true,
-      ...(details ? { details } : {}),
-      cause: err,
-    });
-  }
-  return AapError.fromUnknown(err);
+  return mapAcpLikeErrorToAapError(err);
 }
 
 export function classifyAgyDomainError(err: unknown): DomainError {
-  if (err instanceof AapError) {
-    if (err.code === "cancelled") return { code: "cancelled", message: err.message, retryable: true };
-    if (err.code === "unauthenticated") return { code: "auth_required", message: err.message, retryable: false };
-    if (err.code === "not_found") return { code: "not_found", message: err.message, retryable: false };
-    return { code: err.code, message: err.message, retryable: err.retryable };
-  }
-  if (err instanceof JsonRpcRemoteError) {
-    if (err.code === -32000) return { code: "auth_required", message: err.message, retryable: false };
-    if (err.code === -32002) return { code: "not_found", message: err.message, retryable: false };
-    if (err.code === -32800) return { code: "cancelled", message: err.message, retryable: true };
-    const lower = err.message.toLowerCase();
-    if (lower.includes("rate limit") || lower.includes("429") || lower.includes("quota")) {
-      return { code: "rate_limited", message: err.message, retryable: true };
-    }
-    if (lower.includes("context") && (lower.includes("limit") || lower.includes("overflow") || lower.includes("too long"))) {
-      return { code: "context_overflow", message: err.message, retryable: false };
-    }
-    return { code: "provider_error", message: err.message, retryable: true };
-  }
-  const message = err instanceof Error ? err.message : String(err);
-  return { code: "provider_error", message, retryable: true };
+  return classifyAcpLikeDomainError(err);
 }

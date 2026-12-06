@@ -1,0 +1,689 @@
+import { spawn, type ChildProcess } from "node:child_process";
+import * as readline from "node:readline";
+import type { Readable, Writable } from "node:stream";
+
+import { AapError } from "./errors.js";
+import type { CommandInvocation, DomainError, FormField, ToolItem } from "./schema.js";
+
+// ── Child environment & command utilities ────────────────────────────────────────────────────────────────────
+
+/**
+ * Produces a clean environment for spawned agent subprocesses, stripping Electron host
+ * variables (`ELECTRON_RUN_AS_NODE`) that would turn child CLIs into plain Node processes.
+ */
+export function sanitizeChildEnv(
+  base: NodeJS.ProcessEnv = process.env,
+  overlay?: NodeJS.ProcessEnv,
+): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...base, ...(overlay ?? {}) };
+  delete env.ELECTRON_RUN_AS_NODE;
+  return env;
+}
+
+/** Strips leading slashes and whitespace from a slash-command name. */
+export function normalizeCommandName(name: string): string {
+  return name.replace(/^\/+/u, "").trim();
+}
+
+/** Formats an AAP `CommandInvocation` as a canonical `/name` or `/name args` prompt line. */
+export function formatSlashCommandLine(command: CommandInvocation): string {
+  const cleanName = normalizeCommandName(command.name);
+  const trimmedArgs = command.args?.trim();
+  return trimmedArgs ? `/${cleanName} ${trimmedArgs}` : `/${cleanName}`;
+}
+
+// ── Bidirectional NDJSON JSON-RPC 2.0 over stdio ─────────────────────────────────────────────────────────────
+
+export type JsonRpcId = number | string;
+
+export interface JsonRpcErrorObject {
+  code: number;
+  message: string;
+  data?: unknown;
+}
+
+export interface JsonRpcRequest {
+  jsonrpc: "2.0";
+  id: JsonRpcId;
+  method: string;
+  params?: unknown;
+}
+
+export interface JsonRpcNotification {
+  jsonrpc: "2.0";
+  method: string;
+  params?: unknown;
+}
+
+export interface JsonRpcSuccess {
+  jsonrpc: "2.0";
+  id: JsonRpcId;
+  result: unknown;
+}
+
+export interface JsonRpcFailure {
+  jsonrpc: "2.0";
+  id: JsonRpcId | null;
+  error: JsonRpcErrorObject;
+}
+
+export type JsonRpcResponse = JsonRpcSuccess | JsonRpcFailure;
+export type JsonRpcMessage = JsonRpcRequest | JsonRpcNotification | JsonRpcResponse;
+
+const GENERIC_JSONRPC_ERROR_RE = /^(internal error|invalid request|invalid params|server error)\.?$/i;
+
+function isRecord(v: unknown): v is Record<string, unknown> {
+  return typeof v === "object" && v !== null && !Array.isArray(v);
+}
+
+function extractJsonRpcErrorDetail(data: unknown): string | undefined {
+  if (typeof data === "string") {
+    const trimmed = data.trim();
+    return trimmed.length > 0 ? trimmed : undefined;
+  }
+  if (isRecord(data)) {
+    for (const key of ["details", "message", "error"] as const) {
+      const val = data[key];
+      if (typeof val === "string" && val.trim().length > 0) {
+        return val.trim();
+      }
+    }
+  }
+  return undefined;
+}
+
+export function formatJsonRpcErrorMessage(err: JsonRpcErrorObject): string {
+  const raw = typeof err.message === "string" ? err.message.trim() : "";
+  const detail = extractJsonRpcErrorDetail(err.data);
+  if (detail && (!raw || GENERIC_JSONRPC_ERROR_RE.test(raw))) {
+    return detail;
+  }
+  return raw || detail || `JSON-RPC error ${err.code}`;
+}
+
+export class JsonRpcRemoteError extends Error {
+  readonly code: number;
+  readonly rawMessage: string;
+  readonly data?: unknown;
+
+  constructor(err: JsonRpcErrorObject) {
+    super(formatJsonRpcErrorMessage(err));
+    this.name = "JsonRpcRemoteError";
+    this.code = err.code;
+    this.rawMessage = err.message;
+    this.data = err.data;
+  }
+}
+
+export interface JsonRpcReverseRequestContext {
+  id: JsonRpcId;
+  signal: AbortSignal;
+}
+
+export type JsonRpcNotificationHandler = (method: string, params: unknown) => void | Promise<void>;
+export type JsonRpcRequestHandler = (
+  method: string,
+  params: unknown,
+  ctx: JsonRpcReverseRequestContext,
+) => Promise<unknown>;
+
+export interface StdioJsonRpcOptions {
+  /** Human-readable connection label used in error messages (default `"ACP"`). */
+  label?: string;
+}
+
+export interface StdioJsonRpcSpawnOptions extends StdioJsonRpcOptions {
+  cwd?: string;
+  env?: NodeJS.ProcessEnv;
+  onStderr?: (line: string) => void;
+}
+
+/**
+ * Bidirectional JSON-RPC 2.0 connection over NDJSON stdio streams (shared by ACP and Antigravity adapters).
+ * Guarantees: clean child env (no `ELECTRON_RUN_AS_NODE`), `windowsHide: true`, handled spawn errors,
+ * drained stderr, and isolated sync/async notification handlers.
+ */
+export class StdioJsonRpcConnection {
+  private nextId = 1;
+  private closed = false;
+  private readonly label: string;
+  private readonly pendingOutbound = new Map<
+    JsonRpcId,
+    { resolve: (res: unknown) => void; reject: (err: Error) => void }
+  >();
+  private readonly activeInbound = new Map<JsonRpcId, AbortController>();
+  private readonly notificationHandlers = new Set<JsonRpcNotificationHandler>();
+  private requestHandler: JsonRpcRequestHandler | null = null;
+  private readonly rl: readline.Interface;
+  private readonly closeCallbacks = new Set<(reason?: string) => void>();
+
+  constructor(
+    private readonly input: Readable,
+    private readonly output: Writable,
+    private readonly childProcess?: ChildProcess,
+    options?: StdioJsonRpcOptions,
+  ) {
+    this.label = options?.label ?? "ACP";
+    this.rl = readline.createInterface({ input: this.input, crlfDelay: Infinity });
+    this.rl.on("line", (line) => {
+      const trimmed = line.trim();
+      if (!trimmed) return;
+      let parsed: JsonRpcMessage;
+      try {
+        parsed = JSON.parse(trimmed) as JsonRpcMessage;
+      } catch {
+        return;
+      }
+      this.dispatchMessage(parsed);
+    });
+
+    const handleClose = (reason?: string) => {
+      if (this.closed) return;
+      this.closed = true;
+      const err = new AapError("internal", reason || `${this.label} JSON-RPC connection closed`, {
+        retryable: true,
+      });
+      for (const [, p] of this.pendingOutbound) {
+        p.reject(err);
+      }
+      this.pendingOutbound.clear();
+      for (const [, ac] of this.activeInbound) {
+        ac.abort();
+      }
+      this.activeInbound.clear();
+      for (const cb of [...this.closeCallbacks]) {
+        try {
+          cb(reason);
+        } catch {
+          // isolate listener errors
+        }
+      }
+    };
+
+    this.rl.on("close", () => handleClose(`${this.label} stdio closed`));
+    this.input.on("error", (err) => handleClose(`${this.label} input error: ${err.message}`));
+    this.output.on("error", (err) => handleClose(`${this.label} output error: ${err.message}`));
+    this.childProcess?.on("error", (err) => handleClose(`Failed to spawn ${this.label}: ${err.message}`));
+    this.childProcess?.on("exit", (code, signal) =>
+      handleClose(`${this.label} exited (${signal ?? `code ${code ?? "?"}`})`),
+    );
+  }
+
+  get isClosed(): boolean {
+    return this.closed;
+  }
+
+  static spawn(
+    command: string,
+    args: readonly string[] = [],
+    options?: StdioJsonRpcSpawnOptions,
+  ): StdioJsonRpcConnection {
+    const label = options?.label ?? "ACP";
+    const child = spawn(command, [...args], {
+      cwd: options?.cwd,
+      env: sanitizeChildEnv(process.env, options?.env),
+      stdio: ["pipe", "pipe", "pipe"],
+      windowsHide: true,
+    });
+    if (!child.stdout || !child.stdin) {
+      throw new AapError("internal", `Failed to open stdio pipes for ${label} command: ${command}`);
+    }
+    if (child.stderr) {
+      if (options?.onStderr) {
+        const errRl = readline.createInterface({ input: child.stderr, crlfDelay: Infinity });
+        errRl.on("line", options.onStderr);
+      } else {
+        // Always drain stderr so noisy agents never block on a full 64 KB pipe buffer.
+        child.stderr.resume();
+      }
+    }
+    return new StdioJsonRpcConnection(child.stdout, child.stdin, child, { label });
+  }
+
+  onNotification(handler: JsonRpcNotificationHandler): () => void {
+    this.notificationHandlers.add(handler);
+    return () => this.notificationHandlers.delete(handler);
+  }
+
+  onRequest(handler: JsonRpcRequestHandler): void {
+    this.requestHandler = handler;
+  }
+
+  onClose(cb: (reason?: string) => void): () => void {
+    if (this.closed) {
+      queueMicrotask(() => cb(`${this.label} connection closed`));
+      return () => undefined;
+    }
+    this.closeCallbacks.add(cb);
+    return () => this.closeCallbacks.delete(cb);
+  }
+
+  private writeJson(msg: unknown): void {
+    if (this.closed) {
+      throw new AapError("internal", `${this.label} connection is closed`, { retryable: true });
+    }
+    this.output.write(`${JSON.stringify(msg)}\n`);
+  }
+
+  private dispatchMessage(msg: JsonRpcMessage): void {
+    if (!isRecord(msg) || msg.jsonrpc !== "2.0") return;
+
+    if (!("method" in msg) && ("result" in msg || "error" in msg)) {
+      const resp = msg as JsonRpcResponse;
+      if (resp.id === null) return;
+      const pending = this.pendingOutbound.get(resp.id);
+      if (!pending) return;
+      this.pendingOutbound.delete(resp.id);
+      if ("error" in resp) {
+        pending.reject(new JsonRpcRemoteError((resp as JsonRpcFailure).error));
+      } else {
+        pending.resolve(resp.result);
+      }
+      return;
+    }
+
+    if ("method" in msg && typeof msg.method === "string" && "id" in msg && msg.id !== undefined && msg.id !== null) {
+      void this.handleInboundRequest(msg as JsonRpcRequest);
+      return;
+    }
+
+    if ("method" in msg && typeof msg.method === "string") {
+      const notif = msg as JsonRpcNotification;
+      if (notif.method === "$/cancel_request" || notif.method === "$/cancelRequest") {
+        const params = isRecord(notif.params) ? notif.params : {};
+        const reqId = (params.id ?? params.requestId) as JsonRpcId | undefined;
+        if (reqId !== undefined) {
+          const ac = this.activeInbound.get(reqId);
+          if (ac) {
+            this.activeInbound.delete(reqId);
+            ac.abort();
+          }
+        }
+        return;
+      }
+      for (const handler of [...this.notificationHandlers]) {
+        try {
+          const res = handler(notif.method, notif.params) as unknown;
+          if (res && typeof (res as Promise<unknown>).catch === "function") {
+            void (res as Promise<unknown>).catch(() => undefined);
+          }
+        } catch {
+          // Isolate notification handler failures so an unexpected agent update cannot crash the host process.
+        }
+      }
+    }
+  }
+
+  private async handleInboundRequest(req: JsonRpcRequest): Promise<void> {
+    if (!this.requestHandler) {
+      this.writeJson({
+        jsonrpc: "2.0",
+        id: req.id,
+        error: { code: -32601, message: `Method not supported: ${req.method}` },
+      });
+      return;
+    }
+
+    const ac = new AbortController();
+    this.activeInbound.set(req.id, ac);
+    try {
+      const result = await this.requestHandler(req.method, req.params, {
+        id: req.id,
+        signal: ac.signal,
+      });
+      if (!this.closed) {
+        this.writeJson({ jsonrpc: "2.0", id: req.id, result });
+      }
+    } catch (err) {
+      if (!this.closed) {
+        const code = err instanceof JsonRpcRemoteError ? err.code : -32603;
+        const message =
+          err instanceof JsonRpcRemoteError
+            ? err.rawMessage
+            : err instanceof Error
+              ? err.message
+              : String(err);
+        const data = err instanceof JsonRpcRemoteError ? err.data : undefined;
+        this.writeJson({
+          jsonrpc: "2.0",
+          id: req.id,
+          error: { code, message, ...(data !== undefined ? { data } : {}) },
+        });
+      }
+    } finally {
+      this.activeInbound.delete(req.id);
+    }
+  }
+
+  request<TRes = unknown>(method: string, params?: unknown, signal?: AbortSignal): Promise<TRes> {
+    if (this.closed) {
+      return Promise.reject(new AapError("internal", `${this.label} connection is closed`, { retryable: true }));
+    }
+    if (signal?.aborted) {
+      return Promise.reject(new AapError("cancelled", `${this.label} request ${method} aborted`));
+    }
+
+    const id = this.nextId++;
+    return new Promise<TRes>((resolve, reject) => {
+      const onAbort = () => {
+        if (this.pendingOutbound.delete(id)) {
+          try {
+            this.notify("$/cancel_request", { id });
+          } catch {
+            // ignore write error during cancel
+          }
+          reject(new AapError("cancelled", `${this.label} request ${method} cancelled`));
+        }
+      };
+      signal?.addEventListener("abort", onAbort, { once: true });
+
+      this.pendingOutbound.set(id, {
+        resolve: (val) => {
+          signal?.removeEventListener("abort", onAbort);
+          resolve(val as TRes);
+        },
+        reject: (err) => {
+          signal?.removeEventListener("abort", onAbort);
+          reject(err);
+        },
+      });
+
+      try {
+        this.writeJson({
+          jsonrpc: "2.0",
+          id,
+          method,
+          ...(params !== undefined ? { params } : {}),
+        });
+      } catch (err) {
+        this.pendingOutbound.delete(id);
+        signal?.removeEventListener("abort", onAbort);
+        reject(err instanceof Error ? err : new Error(String(err)));
+      }
+    });
+  }
+
+  notify(method: string, params?: unknown): void {
+    this.writeJson({
+      jsonrpc: "2.0",
+      method,
+      ...(params !== undefined ? { params } : {}),
+    });
+  }
+
+  async close(): Promise<void> {
+    if (this.closed && (!this.childProcess || this.childProcess.exitCode !== null)) {
+      return;
+    }
+    this.closed = true;
+    this.rl.close();
+    if (this.childProcess && this.childProcess.exitCode === null) {
+      this.childProcess.kill("SIGTERM");
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(() => {
+          this.childProcess?.kill("SIGKILL");
+          resolve();
+        }, 1500);
+        timer.unref();
+        this.childProcess!.once("exit", () => {
+          clearTimeout(timer);
+          resolve();
+        });
+      });
+    }
+  }
+}
+
+// ── Shared ACP/AGY Mapper Primitives ─────────────────────────────────────────────────────────────────────────
+
+function normalizePatchHeaderPath(raw: string, stripGitPrefix: boolean): string | undefined {
+  let cleaned = raw.trim();
+  if (!cleaned || cleaned === "/dev/null") return undefined;
+  const tabIdx = cleaned.indexOf("\t");
+  if (tabIdx !== -1) cleaned = cleaned.slice(0, tabIdx).trim();
+  if (cleaned.startsWith('"') && cleaned.endsWith('"') && cleaned.length >= 2) {
+    cleaned = cleaned.slice(1, -1);
+  }
+  if (stripGitPrefix && (cleaned.startsWith("a/") || cleaned.startsWith("b/"))) {
+    cleaned = cleaned.slice(2);
+  }
+  return cleaned.length > 0 && cleaned !== "/dev/null" ? cleaned : undefined;
+}
+
+/** Parses unified git/diff patches into AAP `ToolItem["diffs"]` entries. */
+export function parseUnifiedGitPatchToDiffs(
+  patchText: string,
+  changes?: ReadonlyArray<{ operation?: string; path?: string; oldPath?: string }>,
+): NonNullable<ToolItem["diffs"]> {
+  const out: NonNullable<ToolItem["diffs"]> = [];
+  const normalized = patchText.replace(/\r\n/g, "\n");
+  const sections = normalized.includes("diff --git ")
+    ? normalized.split(/(?=^diff --git )/m).filter((s) => s.trim().length > 0)
+    : [normalized];
+
+  for (let idx = 0; idx < sections.length; idx++) {
+    const section = sections[idx]!;
+    const lines = section.split("\n");
+    let minusPathRaw: string | undefined;
+    let plusPathRaw: string | undefined;
+    const oldLines: string[] = [];
+    const newLines: string[] = [];
+    let inHunk = false;
+    let sawHunk = false;
+
+    for (const line of lines) {
+      if (line.startsWith("--- ")) {
+        minusPathRaw = line.slice(4);
+        continue;
+      }
+      if (line.startsWith("+++ ")) {
+        plusPathRaw = line.slice(4);
+        continue;
+      }
+      if (line.startsWith("@@ ")) {
+        if (sawHunk) {
+          oldLines.push("...");
+          newLines.push("...");
+        }
+        inHunk = true;
+        sawHunk = true;
+        continue;
+      }
+      if (!inHunk) continue;
+      if (line.startsWith("\\ No newline at end of file")) continue;
+      if (line.startsWith(" ")) {
+        const content = line.slice(1);
+        oldLines.push(content);
+        newLines.push(content);
+      } else if (line.startsWith("-")) {
+        oldLines.push(line.slice(1));
+      } else if (line.startsWith("+")) {
+        newLines.push(line.slice(1));
+      }
+    }
+
+    const usesABPrefix = Boolean(
+      minusPathRaw?.trim().startsWith("a/") && plusPathRaw?.trim().startsWith("b/"),
+    );
+    const plusPath = plusPathRaw ? normalizePatchHeaderPath(plusPathRaw, usesABPrefix) : undefined;
+    const minusPath = minusPathRaw ? normalizePatchHeaderPath(minusPathRaw, usesABPrefix) : undefined;
+    const changePath = changes?.[idx]?.path ?? (sections.length === 1 ? changes?.[0]?.path : undefined);
+    const filePath = changePath || plusPath || minusPath;
+    if (!filePath) continue;
+
+    if (sawHunk) {
+      const oldText = oldLines.join("\n");
+      const newText = newLines.join("\n");
+      out.push({
+        path: filePath,
+        ...(oldText.length > 0 ? { old_text: oldText } : {}),
+        new_text: newText,
+      });
+    } else {
+      out.push({ path: filePath, new_text: section.trim() });
+    }
+  }
+
+  return out;
+}
+
+export interface ElicitationSchemaProperty {
+  type?: string;
+  title?: string;
+  description?: string;
+  enum?: string[];
+  enumNames?: string[];
+  default?: unknown;
+  items?: {
+    type?: string;
+    enum?: string[];
+    enumNames?: string[];
+  };
+}
+
+export interface ElicitationRequestedSchema {
+  type?: string;
+  properties?: Record<string, ElicitationSchemaProperty>;
+  required?: string[];
+}
+
+/** Maps JSON Schema elicitation fields into AAP `FormField[]`, supporting multi-select, single-select, boolean, and text. */
+export function mapElicitationFields(schema: ElicitationRequestedSchema | undefined): FormField[] {
+  const fields: FormField[] = [];
+  const requiredSet = new Set(schema?.required ?? []);
+  for (const [key, prop] of Object.entries(schema?.properties ?? {})) {
+    if (prop.type === "array" && Array.isArray(prop.items?.enum) && prop.items.enum.length > 0) {
+      fields.push({
+        id: key,
+        label: prop.title ?? key,
+        ...(prop.description ? { description: prop.description } : {}),
+        required: requiredSet.has(key),
+        input: {
+          type: "multi_select",
+          options: prop.items.enum.map((val, i) => ({
+            value: val,
+            label: prop.items?.enumNames?.[i] ?? val,
+          })),
+        },
+      });
+    } else if (Array.isArray(prop.enum) && prop.enum.length > 0) {
+      fields.push({
+        id: key,
+        label: prop.title ?? key,
+        ...(prop.description ? { description: prop.description } : {}),
+        required: requiredSet.has(key),
+        input: {
+          type: "single_select",
+          options: prop.enum.map((val, i) => ({
+            value: val,
+            label: prop.enumNames?.[i] ?? val,
+          })),
+        },
+      });
+    } else if (prop.type === "boolean") {
+      fields.push({
+        id: key,
+        label: prop.title ?? key,
+        ...(prop.description ? { description: prop.description } : {}),
+        required: requiredSet.has(key),
+        input: {
+          type: "single_select",
+          options: [
+            { value: "true", label: "Yes" },
+            { value: "false", label: "No" },
+          ],
+        },
+      });
+    } else {
+      fields.push({
+        id: key,
+        label: prop.title ?? key,
+        ...(prop.description ? { description: prop.description } : {}),
+        required: requiredSet.has(key),
+        input: {
+          type: "text",
+          ...(typeof prop.default === "string"
+            ? { default_value: prop.default }
+            : typeof prop.default === "number"
+              ? { default_value: String(prop.default) }
+              : {}),
+        },
+      });
+    }
+  }
+  return fields;
+}
+
+/** Unified JSON-RPC error → AAP error mapping shared by ACP and Antigravity adapters. */
+export function mapAcpLikeErrorToAapError(err: unknown): AapError {
+  if (err instanceof AapError) return err;
+  if (err instanceof JsonRpcRemoteError) {
+    const details = isRecord(err.data) ? err.data : undefined;
+    if (err.code === -32000) {
+      return new AapError("unauthenticated", err.message, {
+        retryable: false,
+        ...(details ? { details } : {}),
+        cause: err,
+      });
+    }
+    if (err.code === -32002) {
+      return new AapError("not_found", err.message, {
+        retryable: false,
+        ...(details ? { details } : {}),
+        cause: err,
+      });
+    }
+    if (err.code === -32800) {
+      return new AapError("cancelled", err.message, {
+        retryable: false,
+        ...(details ? { details } : {}),
+        cause: err,
+      });
+    }
+    if (err.code === -32601) {
+      return new AapError("unsupported_capability", err.message, {
+        retryable: false,
+        ...(details ? { details } : {}),
+        cause: err,
+      });
+    }
+    if (details?.reason === "thread_active_writer") {
+      return new AapError("busy", err.message, {
+        retryable: true,
+        details,
+        cause: err,
+      });
+    }
+    return new AapError("internal", err.message, {
+      retryable: true,
+      ...(details ? { details } : {}),
+      cause: err,
+    });
+  }
+  return AapError.fromUnknown(err);
+}
+
+/** Unified ACP/JSON-RPC error → AAP `DomainError` classification. */
+export function classifyAcpLikeDomainError(err: unknown): DomainError {
+  if (err instanceof AapError) {
+    if (err.code === "cancelled") return { code: "cancelled", message: err.message, retryable: true };
+    if (err.code === "unauthenticated") return { code: "auth_required", message: err.message, retryable: false };
+    if (err.code === "not_found") return { code: "not_found", message: err.message, retryable: false };
+    return { code: err.code, message: err.message, retryable: err.retryable };
+  }
+  if (err instanceof JsonRpcRemoteError) {
+    if (err.code === -32000) return { code: "auth_required", message: err.message, retryable: false };
+    if (err.code === -32002) return { code: "not_found", message: err.message, retryable: false };
+    if (err.code === -32800) return { code: "cancelled", message: err.message, retryable: true };
+    const lower = err.message.toLowerCase();
+    if (lower.includes("rate limit") || lower.includes("429") || lower.includes("quota")) {
+      return { code: "rate_limited", message: err.message, retryable: true };
+    }
+    if (lower.includes("context") && (lower.includes("limit") || lower.includes("overflow") || lower.includes("too long"))) {
+      return { code: "context_overflow", message: err.message, retryable: false };
+    }
+    return { code: "provider_error", message: err.message, retryable: true };
+  }
+  const message = err instanceof Error ? err.message : String(err);
+  return { code: "provider_error", message, retryable: true };
+}

@@ -661,6 +661,8 @@ export interface DiscoveredSubagentRef {
 export interface ParsedTranscriptResult {
   turns: Turn[];
   subagents: DiscoveredSubagentRef[];
+  /** Last non-empty model slug observed in `transcript.jsonl` (e.g. `gemini-4-hydrogen-medium`). */
+  lastModel?: string;
 }
 
 export function cleanUserRequestWrapper(raw: string): string {
@@ -718,6 +720,7 @@ export function parseTranscriptJsonl(rawJsonl: string, fallbackTimestamp = new D
   let currentTurn: Turn | null = null;
   let nextItemSeq = 0;
   let pendingTools: Array<{ item: ToolItem; isSubagent: boolean; role?: string; typeName?: string }> = [];
+  let lastModel: string | undefined;
 
   const ensureTurn = (startedAt: string): Turn => {
     if (currentTurn) return currentTurn;
@@ -748,6 +751,9 @@ export function parseTranscriptJsonl(rawJsonl: string, fallbackTimestamp = new D
 
     const ts = typeof step.created_at === "string" && step.created_at ? step.created_at : fallbackTimestamp;
     const stepIdx = typeof step.step_index === "number" ? step.step_index : turns.length;
+    if (typeof step.model === "string" && step.model.trim()) {
+      lastModel = step.model.trim();
+    }
 
     if (step.type === "USER_INPUT") {
       const text = cleanUserRequestWrapper(typeof step.content === "string" ? step.content : "");
@@ -912,30 +918,82 @@ export function parseTranscriptJsonl(rawJsonl: string, fallbackTimestamp = new D
     }
   }
 
-  return { turns, subagents };
+  return { turns, subagents, ...(lastModel ? { lastModel } : {}) };
+}
+
+function candidateTranscriptPaths(
+  geminiDir: string,
+  appDataDir: string,
+  sessionId: string,
+  extraAppDataDirs: readonly string[] = [],
+): string[] {
+  const dirs = [appDataDir, ...extraAppDataDirs.filter((d) => d && d !== appDataDir)];
+  const paths: string[] = [];
+  const seen = new Set<string>();
+  const add = (candidate: string) => {
+    if (!seen.has(candidate)) {
+      seen.add(candidate);
+      paths.push(candidate);
+    }
+  };
+  for (const dir of dirs) {
+    add(path.join(geminiDir, dir, "brain", sessionId, ".system_generated", "logs", "transcript.jsonl"));
+  }
+  add(path.join(geminiDir, "brain", sessionId, ".system_generated", "logs", "transcript.jsonl"));
+  return paths;
 }
 
 export async function readTranscriptFile(
   geminiDir: string,
   appDataDir: string,
   sessionId: string,
+  extraAppDataDirs: readonly string[] = [],
 ): Promise<ParsedTranscriptResult | null> {
-  const transcriptPath = path.join(
-    geminiDir,
-    appDataDir,
-    "brain",
-    sessionId,
-    ".system_generated",
-    "logs",
-    "transcript.jsonl",
-  );
-  try {
-    const raw = await fs.readFile(transcriptPath, "utf8");
-    const stat = await fs.stat(transcriptPath);
-    return parseTranscriptJsonl(raw, stat.mtime.toISOString());
-  } catch {
-    return null;
+  for (const transcriptPath of candidateTranscriptPaths(geminiDir, appDataDir, sessionId, extraAppDataDirs)) {
+    try {
+      const raw = await fs.readFile(transcriptPath, "utf8");
+      const stat = await fs.stat(transcriptPath);
+      return parseTranscriptJsonl(raw, stat.mtime.toISOString());
+    } catch {
+      // try next layout
+    }
   }
+  return null;
+}
+
+/**
+ * Fast tail scan of `transcript.jsonl` to recover the last concrete model slug used in a conversation.
+ * Needed because `agy acp`'s `session/load` resets `configOptions` to the process default (`gemini-4-neon-high`).
+ */
+export async function readTranscriptLastModel(
+  geminiDir: string,
+  appDataDir: string,
+  sessionId: string,
+  extraAppDataDirs: readonly string[] = [],
+): Promise<string | undefined> {
+  for (const transcriptPath of candidateTranscriptPaths(geminiDir, appDataDir, sessionId, extraAppDataDirs)) {
+    let raw: string;
+    try {
+      raw = await fs.readFile(transcriptPath, "utf8");
+    } catch {
+      continue;
+    }
+    const lines = raw.split("\n");
+    for (let i = lines.length - 1; i >= 0; i--) {
+      const line = lines[i]!.trim();
+      if (!line || !line.includes('"model"')) continue;
+      try {
+        const step = JSON.parse(line) as { model?: unknown };
+        if (typeof step.model === "string" && step.model.trim()) {
+          return step.model.trim();
+        }
+      } catch {
+        // skip malformed line
+      }
+    }
+    return undefined;
+  }
+  return undefined;
 }
 
 // ── Polymorphic Brain Slots (Documents, Task Logs, Subagent Timelines) ─────────────────────────────────────────

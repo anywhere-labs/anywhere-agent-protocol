@@ -41,6 +41,7 @@ import {
   type Turn,
   type WatchEvent,
 } from "@anywhere-labs/aap";
+import { normalizeCommandName, sanitizeChildEnv } from "@anywhere-labs/aap/adapters";
 import * as sdk from "@anthropic-ai/claude-agent-sdk";
 import type {
   ModelInfo,
@@ -391,10 +392,11 @@ export class ClaudeAgentAdapter implements AapHandler {
   }
 
   protected baseQueryOptions(cwd: string): Record<string, unknown> {
+    const needsCleanEnv = Boolean(this.options.env) || process.env.ELECTRON_RUN_AS_NODE !== undefined;
     return {
       cwd,
       ...(this.options.claudeExecutable ? { pathToClaudeCodeExecutable: this.options.claudeExecutable } : {}),
-      ...(this.options.env ? { env: this.options.env } : {}),
+      ...(needsCleanEnv ? { env: sanitizeChildEnv(process.env, this.options.env) } : {}),
       ...(this.options.onStderr ? { stderr: (data: string) => this.options.onStderr?.(data.trimEnd()) } : {}),
     };
   }
@@ -411,14 +413,17 @@ export class ClaudeAgentAdapter implements AapHandler {
       });
       try {
         const init: SDKControlInitializeResponse = await q.initializationResult();
-        const commands: Command[] = init.commands.map((c) => ({
-          id: c.name,
-          name: c.name,
-          description: c.description,
-          source: "skill",
-          execution: "turn",
-          args: { mode: "optional", ...(c.argumentHint ? { placeholder: c.argumentHint } : {}) },
-        }));
+        const commands: Command[] = init.commands.map((c) => {
+          const clean = normalizeCommandName(c.name);
+          return {
+            id: clean,
+            name: clean,
+            description: c.description,
+            source: "skill",
+            execution: "turn",
+            args: { mode: "optional", ...(c.argumentHint ? { placeholder: c.argumentHint } : {}) },
+          };
+        });
         const version = (init as { claude_code_version?: string }).claude_code_version;
         const account = init.account?.email ?? init.account?.organization;
         // "default" follows the CLI's configured default instead of naming a model; a picker always shows a
@@ -545,6 +550,14 @@ export class ClaudeAgentAdapter implements AapHandler {
         const ordered = [...infos]
           .filter((info) => !info.archived)
           .sort((a, b) => (a.createdAt ?? a.lastModified) - (b.createdAt ?? b.lastModified));
+        const defaultModeByCwd = new Map<string, PermissionMode>();
+        const defaultModeFor = async (dir: string): Promise<PermissionMode> => {
+          const cached = defaultModeByCwd.get(dir);
+          if (cached) return cached;
+          const resolved = await this.readDefaultPermissionMode(dir);
+          defaultModeByCwd.set(dir, resolved);
+          return resolved;
+        };
         for (const info of ordered) {
           const cwd = info.cwd ? canonicalCwd(info.cwd) : this.defaultCwd;
           const title = clip(info.customTitle || info.summary || info.firstPrompt || "Untitled", 80);
@@ -572,6 +585,7 @@ export class ClaudeAgentAdapter implements AapHandler {
           const known = this.states.get(info.sessionId);
           if (!known) {
             const st = this.newState(info.sessionId, cwd, true);
+            st.mode = await defaultModeFor(cwd);
             st.seenModified = info.lastModified;
             this.engine.registerSession(this.sessionFromInfo(info, st));
             // A fork is a conversation of its own; copies of it fold into the fork from here on.

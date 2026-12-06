@@ -104,7 +104,7 @@ export function buildCodexCapabilities(flags: { running: boolean }): SessionCapa
     fork: busy ? cap(true, false, "turn_running") : cap(true, true),
     rewind: cap(false, false, "files_not_supported"),
     set_selections: cap(true, true),
-    run_command: busy ? cap(true, false, "turn_running") : cap(true, true),
+    run_command: cap(false),
     input_image: cap(true, true),
     input_audio: cap(false),
     input_file: cap(true, true),
