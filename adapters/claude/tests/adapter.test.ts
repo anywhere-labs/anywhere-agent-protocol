@@ -876,6 +876,20 @@ describe('ClaudeAgentAdapter — turn completion status & delayed result fallbac
     const created = await h.adapter.createSession({ cwd: h.cwd }, ctx);
     assert.equal(created.session.selections.find((s) => s.id === 'mode')?.value, 'bypassPermissions');
   });
+  it('offers archive on a stored session and archives it through the SDK', async () => {
+    const h = await setup();
+    h.fake.addSession({ id: 'sess-archive', cwd: h.cwd, title: 'Archive me', messages: [] });
+    await (h.adapter as unknown as { refreshSessions(force: boolean): Promise<void> }).refreshSessions(true);
+    const listed = (await h.adapter.getSessions({}, ctx)).sessions.find((s) => s.id === 'sess-archive');
+    assert.deepEqual(
+      listed?.actions.map((a) => a.id),
+      ['archive'],
+    );
+    const res = await h.adapter.runSessionAction({ session_id: 'sess-archive', action_id: 'archive' }, ctx);
+    assert.equal(res.deleted, true);
+    assert.deepEqual(h.fake.archived, ['sess-archive']);
+    assert.ok(!(await h.adapter.getSessions({}, ctx)).sessions.some((s) => s.id === 'sess-archive'));
+  });
 });
 
 

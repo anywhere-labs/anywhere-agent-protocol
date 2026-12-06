@@ -24,6 +24,7 @@ import {
   type SelectionValue,
   type SendResult,
   type Session,
+  type SessionAction,
   type SessionsWatchEvent,
   type SlotSnapshot,
   type SlotSummary,
@@ -861,10 +862,26 @@ export class CodexAdapter implements AapHandler {
       capabilities: buildCodexCapabilities({ running: false }),
       selections: this.selectionsFor(st),
       commands: [],
-      actions: [],
+      actions: this.sessionActions(st),
     };
   }
 
+  /**
+   * What the session offers beyond messaging. `thread/archive` is the Codex app-server's own archive, so archiving
+   * here is the same thing `codex archive` does.
+   */
+  protected sessionActions(st: SessionState): SessionAction[] {
+    if (!st.exists) return [];
+    return [
+      {
+        id: "archive",
+        label: "Archive conversation",
+        description: "Archive this conversation in Codex",
+        kind: "button",
+        ...(st.turn ? { disabled: true, disabled_reason: "turn_running" } : {}),
+      },
+    ];
+  }
   /** Picks up threads from `thread/list`, including ones the Codex CLI or app created outside the adapter. */
   protected async refreshSessions(force = false): Promise<void> {
     if (!force && Date.now() - this.listedAt < 3000) return;
@@ -964,7 +981,7 @@ export class CodexAdapter implements AapHandler {
       capabilities: buildCodexCapabilities({ running: false }),
       selections,
       commands: [],
-      actions: [],
+      actions: this.sessionActions(st),
     });
     let sendResult: SendResult | undefined;
     if (params.initial_send) {
@@ -1151,7 +1168,31 @@ export class CodexAdapter implements AapHandler {
     params: { session_id: ID; action_id: string; input?: string },
     _ctx: CallOptions,
   ): Promise<RunSessionActionResponse> {
+    // Unarchive needs no session state: an archived thread is not in `thread/list`, so resolving one would fail.
+    if (params.action_id === "unarchive") {
+      await this.rpc.request("thread/unarchive", { threadId: params.session_id });
+      await this.refreshSessions(true).catch(() => undefined);
+      const restored = this.states.get(params.session_id);
+      if (!restored) throw new AapError("not_found", `Session not found: ${params.session_id}`);
+      return { session: this.engine.getSession(params.session_id) };
+    }
     const st = await this.resolveState(params.session_id);
+    if (params.action_id === "archive") {
+      const cur = this.engine.getSession(st.id);
+      if (st.turn || cur.status === "running" || cur.status === "waiting_interaction") {
+        throw new AapError("busy", "Wait for the running turn to finish before archiving");
+      }
+      if (st.exists) {
+        try {
+          await this.rpc.request("thread/archive", { threadId: st.threadId });
+        } catch (err) {
+          if (!isRolloutMissingError(err)) throw err;
+        }
+      }
+      this.states.delete(st.id);
+      this.engine.deleteSession(st.id);
+      return { deleted: true, notice: "Conversation archived" };
+    }
     if (params.action_id !== "reload") {
       throw new AapError("unsupported_capability", `Unknown session action: ${params.action_id}`);
     }

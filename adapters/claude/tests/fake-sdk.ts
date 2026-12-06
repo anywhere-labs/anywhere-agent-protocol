@@ -176,6 +176,8 @@ export class FakeSdk {
   readonly renamed: Array<{ id: string; title: string }> = [];
   readonly tagged: Array<{ id: string; tag: string | null }> = [];
   readonly deleted: string[] = [];
+  readonly archived: string[] = [];
+  readonly unarchived: string[] = [];
   readonly forks: Array<{ id: string; upToMessageId?: string; title?: string }> = [];
   handler: PromptHandler = (query, user) => query.reply(user, 'ok');
   /** Applied to every query's init answer (see FakeQuery.initDelayMs). */
@@ -227,6 +229,12 @@ export class FakeSdk {
     deleteSession: async (id: string) => {
       this.deleted.push(id);
       this.sessions.delete(id);
+    },
+    archiveSession: async (id: string) => {
+      this.archived.push(id);
+    },
+    unarchiveSession: async (id: string) => {
+      this.unarchived.push(id);
     },
     forkSession: async (id: string, options?: { upToMessageId?: string; title?: string; dir?: string }) => {
       this.forks.push({ id, ...(options?.upToMessageId ? { upToMessageId: options.upToMessageId } : {}), ...(options?.title ? { title: options.title } : {}) });

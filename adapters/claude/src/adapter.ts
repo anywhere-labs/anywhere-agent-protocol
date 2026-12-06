@@ -30,6 +30,7 @@ import {
   type SelectionValue,
   type SendResult,
   type Session,
+  type SessionAction,
   type SessionsWatchEvent,
   type SlotSnapshot,
   type SlotSummary,
@@ -81,6 +82,8 @@ export interface ClaudeSdk {
   renameSession: typeof sdk.renameSession;
   tagSession: typeof sdk.tagSession;
   deleteSession: typeof sdk.deleteSession;
+  archiveSession: typeof sdk.archiveSession;
+  unarchiveSession: typeof sdk.unarchiveSession;
   forkSession: typeof sdk.forkSession;
   listSubagents: typeof sdk.listSubagents;
   getSubagentMessages: typeof sdk.getSubagentMessages;
@@ -516,7 +519,24 @@ export class ClaudeAgentAdapter implements AapHandler {
       capabilities: buildClaudeCapabilities({ running: Boolean(st.turn), checkpointing: true }),
       selections: this.selectionsFor(st),
       commands: this.catalog?.commands ?? cur.commands,
+      actions: this.sessionActions(st),
     }));
+  }
+
+  /**
+   * What the session offers beyond messaging. Claude Code has no archive command, but the Agent SDK archives a stored
+   * session with `archiveSession()`, and an archived session answers a later prompt by unarchiving itself.
+   */
+  protected sessionActions(st: SessionState): SessionAction[] {
+    return [
+      {
+        id: "archive",
+        label: "Archive conversation",
+        description: "Archive this conversation in Claude Code",
+        kind: "button",
+        ...(st.turn ? { disabled: true, disabled_reason: "turn_running" } : {}),
+      },
+    ];
   }
 
   protected sessionFromInfo(info: SDKSessionInfo, st: SessionState): Session {
@@ -534,7 +554,7 @@ export class ClaudeAgentAdapter implements AapHandler {
       capabilities: buildClaudeCapabilities({ running: false, checkpointing: true }),
       selections: this.selectionsFor(st),
       commands: this.catalog?.commands ?? [],
-      actions: [],
+      actions: this.sessionActions(st),
     };
   }
 
@@ -1005,7 +1025,7 @@ export class ClaudeAgentAdapter implements AapHandler {
       capabilities: buildClaudeCapabilities({ running: false, checkpointing: true }),
       selections: this.selectionsFor(st),
       commands: catalog.commands,
-      actions: [],
+      actions: this.sessionActions(st),
     });
     if (!params.initial_send) return { session: this.engine.getSession(id) };
     const send_result = await this.send({ session_id: id, ...params.initial_send }, ctx);
@@ -1142,6 +1162,24 @@ export class ClaudeAgentAdapter implements AapHandler {
     _ctx: CallOptions,
   ): Promise<RunSessionActionResponse> {
     const st = this.state(params.session_id);
+    if (params.action_id === "unarchive") {
+      await this.sdk.unarchiveSession(st.id, { dir: st.cwd });
+      await this.refreshSessions(true).catch(() => undefined);
+      const restored = this.states.get(st.id);
+      if (!restored) throw new AapError("not_found", `Session not found: ${st.id}`);
+      return { session: this.engine.getSession(st.id) };
+    }
+    if (params.action_id === "archive") {
+      const cur = this.engine.getSession(st.id);
+      if (st.turn || cur.status === "running" || cur.status === "waiting_interaction") {
+        throw new AapError("busy", "Wait for the running turn to finish before archiving");
+      }
+      await this.sdk.archiveSession(st.id, { dir: st.cwd });
+      this.closeLive(st);
+      st.exists = false;
+      this.engine.deleteSession(st.id);
+      return { deleted: true, notice: "Conversation archived" };
+    }
     if (params.action_id !== "reload") {
       throw new AapError("unsupported_capability", `Unknown session action: ${params.action_id}`);
     }

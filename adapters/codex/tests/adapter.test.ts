@@ -223,6 +223,27 @@ test("getSessions lists threads from thread/list", async () => {
   }
 });
 
+test("archive runs thread/archive and drops the session", async () => {
+  const fake = new FakeRpc();
+  fake.willRespond("initialize", {});
+  fake.willRespond("model/list", { data: [{ id: "m" }] });
+  fake.willRespond("permissionProfile/list", { data: [] });
+  fake.willRespond("thread/list", { data: [{ id: "t9", name: "Session 1", created: "2026-01-01T00:00:00Z" }], nextCursor: null });
+  fake.willRespond("thread/archive", {});
+  const adapter = await CodexAdapter.connect({ rpc: fake, defaultCwd: "/l" });
+  try {
+    const ctx = { signal: new AbortController().signal };
+    const list = await adapter.getSessions({ cwd: "/l" }, ctx);
+    assert.deepEqual(list.sessions[0]?.actions.map((a) => a.id), ["archive"]);
+    const res = await adapter.runSessionAction({ session_id: "t9", action_id: "archive" }, ctx);
+    assert.equal(res.deleted, true);
+    assert.ok(fake.calls.some((c) => c.method === "thread/archive" && (c.params as { threadId?: string }).threadId === "t9"));
+    assert.equal((await adapter.getSessions({ cwd: "/l" }, ctx)).sessions.length, 0);
+  } finally {
+    await adapter.close();
+  }
+});
+
 test("hydrate replays stored turns from thread/read", async () => {
   const fake = new FakeRpc();
   fake.willRespond("initialize", {});
