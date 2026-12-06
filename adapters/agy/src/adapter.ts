@@ -42,6 +42,7 @@ import { JsonRpcRemoteError, type AgyReverseRequestContext } from "./jsonrpc.js"
 import {
   DEFAULT_AGY_COMMANDS,
   aapPartsToAgyPrompt,
+  acpModeForPreset,
   agyBlockToAapPart,
   agyErrorToAapError,
   buildAgyCapabilities,
@@ -60,16 +61,21 @@ import {
 import {
   DEFAULT_PRIMARY_APP_DATA_DIR,
   DEFAULT_SECONDARY_APP_DATA_DIR,
+  agySettingsPath,
   deleteIdleConversationFiles,
   hasPrecompactBackupSync,
   hasSessionContentSync,
   inferSessionAppDataDir,
+  isAgyPermissionPreset,
+  readAgySettingsPresetSync,
   readAnnotationSync,
   readBrainSlots,
   readStoreIndex,
   readTranscriptFile,
   watchDirectoriesDebounced,
+  writeAgySettingsPreset,
   writeAnnotationPatch,
+  type AgyPermissionPreset,
   type DiscoveredSubagentRef,
 } from "./store.js";
 import type {
@@ -90,7 +96,13 @@ import type {
   AgySessionUpdatePayload,
   AgyToolCall,
 } from "./types.js";
-import { AgyWorkerPool, DEFAULT_AGY_CLIENT_INFO, type AgyWorkerInstance, type AgyWorkerSpawner } from "./worker-pool.js";
+import {
+  AgyWorkerPool,
+  DEFAULT_AGY_CLIENT_INFO,
+  buildWorkerKey,
+  type AgyWorkerInstance,
+  type AgyWorkerSpawner,
+} from "./worker-pool.js";
 
 // @@SECTION imports-extra (filled by later edits)
 
@@ -279,6 +291,8 @@ export class AgyAgentAdapter implements AapHandler {
   protected authenticated = true;
   protected accountLabel?: string;
   protected fatalError?: string;
+  protected permissionPreset: AgyPermissionPreset;
+  protected readonly workersPendingRecycle = new Set<string>();
 
   protected readonly managedSessions = new Map<ID, ManagedSessionState>();
   protected readonly subagentParentMap = new Map<ID, ID>();
@@ -303,6 +317,7 @@ export class AgyAgentAdapter implements AapHandler {
     this.primaryAppDataDir = options.primaryAppDataDir ?? DEFAULT_PRIMARY_APP_DATA_DIR;
     this.secondaryAppDataDirs =
       options.secondaryAppDataDirs ?? (options.primaryAppDataDir ? [] : [DEFAULT_SECONDARY_APP_DATA_DIR]);
+    this.permissionPreset = readAgySettingsPresetSync(this.geminiDir, this.primaryAppDataDir, options.acpArgs);
     // The catalog only changes when the account gains or loses models; fetching it costs a network
     // round trip or a language-server start, so keep it for minutes, not seconds.
     this.catalogCacheTtlMs = options.catalogCacheTtlMs ?? 10 * 60_000;
@@ -607,7 +622,13 @@ export class AgyAgentAdapter implements AapHandler {
       created_at: st.createdAt,
       updated_at: updatedAt,
       capabilities: this.buildSessionCapabilities(st),
-      selections: mapLiveSelections(st.configOptions, st.legacyModes, this.cachedAgents(), st.agentPersona),
+      selections: mapLiveSelections(
+        st.configOptions,
+        st.legacyModes,
+        this.cachedAgents(),
+        st.agentPersona,
+        this.permissionPreset,
+      ),
       commands: st.commands.length > 0 ? st.commands : [...DEFAULT_AGY_COMMANDS],
       actions: this.buildSessionActions(st),
       ext: {
@@ -704,7 +725,13 @@ export class AgyAgentAdapter implements AapHandler {
         status: status ?? cur.status,
         updated_at: nextUpdatedAt,
         capabilities: this.buildSessionCapabilities(st),
-        selections: mapLiveSelections(st.configOptions, st.legacyModes, this.cachedAgents(), st.agentPersona),
+        selections: mapLiveSelections(
+          st.configOptions,
+          st.legacyModes,
+          this.cachedAgents(),
+          st.agentPersona,
+          this.permissionPreset,
+        ),
         commands: st.commands.length > 0 ? st.commands : cur.commands,
         actions: this.buildSessionActions(st),
         ext: {
@@ -1756,13 +1783,21 @@ export class AgyAgentAdapter implements AapHandler {
   async inspectContext(params: InspectContextRequest, ctx: CallOptions): Promise<InspectContextResponse> {
     const catalog = await this.loadCatalog(ctx.signal);
     const cwd = tryCanonicalizeCwd(params.cwd ?? this.defaultCwd);
+    const defaultPreset = this.currentPermissionPreset(true);
     return {
       agent: this.agentRef(),
       cwd,
       capabilities: this.buildSessionCapabilities({ running: false }),
-      selections: buildPreSessionSelections(catalog.families, catalog.agents, params.draft_selections ?? {}),
+      selections: buildPreSessionSelections(catalog.families, catalog.agents, params.draft_selections ?? {}, defaultPreset),
       commands: [...DEFAULT_AGY_COMMANDS],
     };
+  }
+
+  protected currentPermissionPreset(refreshFromDisk = false): AgyPermissionPreset {
+    if (refreshFromDisk && existsSync(agySettingsPath(this.geminiDir, this.primaryAppDataDir))) {
+      this.permissionPreset = readAgySettingsPresetSync(this.geminiDir, this.primaryAppDataDir, this.options.acpArgs);
+    }
+    return this.permissionPreset;
   }
 
   // ── AapHandler: session listing & lifecycle ──────────────────────────────────────────────────
@@ -1829,6 +1864,19 @@ export class AgyAgentAdapter implements AapHandler {
       typeof selections.agent === "string" && selections.agent.trim() ? selections.agent.trim() : undefined;
     const appDataDir = this.primaryAppDataDir;
 
+    this.currentPermissionPreset(true);
+    let requestedModePreset: AgyPermissionPreset | undefined;
+    if (selections.mode !== undefined) {
+      if (!isAgyPermissionPreset(selections.mode)) {
+        throw new AapError(
+          "invalid_argument",
+          `Unknown value for selection "mode": ${JSON.stringify(selections.mode)}. Available: request-review, default, auto, turbo`,
+        );
+      }
+      requestedModePreset = selections.mode;
+      await this.applyPermissionPreset(requestedModePreset, null, ctx.signal);
+    }
+
     const worker = await this.pool.ensureWorker(appDataDir, agentPersona);
     const setup = await this.rpcRequest<AgySessionSetupResult>(
       worker,
@@ -1856,9 +1904,13 @@ export class AgyAgentAdapter implements AapHandler {
     }
     this.listedIds.add(sessionId);
 
+    if (requestedModePreset !== undefined || this.permissionPreset !== "default") {
+      await this.syncAcpMode(st, worker, this.permissionPreset, ctx.signal);
+    }
+
     const selectionValues: Record<string, SelectionValue> = {};
     for (const [id, value] of Object.entries(selections)) {
-      if (id === "agent") continue;
+      if (id === "agent" || id === "mode") continue;
       selectionValues[id] = value;
     }
     if (Object.keys(selectionValues).length > 0) {
@@ -2109,12 +2161,17 @@ export class AgyAgentAdapter implements AapHandler {
     values: Record<string, SelectionValue>,
     signal: AbortSignal | undefined,
   ): Promise<void> {
-    const live = mapLiveSelections(st.configOptions, st.legacyModes, this.cachedAgents(), st.agentPersona);
+    const live = mapLiveSelections(
+      st.configOptions,
+      st.legacyModes,
+      this.cachedAgents(),
+      st.agentPersona,
+      this.permissionPreset,
+    );
     const known = new Map(live.map((selection) => [selection.id, selection]));
     const entries = Object.entries(values).sort(([a], [b]) =>
-      a === "model" ? -1 : b === "model" ? 1 : 0,
+      a === "mode" ? -1 : b === "mode" ? 1 : a === "model" ? -1 : b === "model" ? 1 : 0,
     );
-    const worker = await this.pool.ensureWorker(st.appDataDir, st.agentPersona);
     for (const [id, value] of entries) {
       if (id === "agent") {
         throw new AapError("invalid_argument", "Agent persona can only be chosen when creating a session");
@@ -2140,9 +2197,122 @@ export class AgyAgentAdapter implements AapHandler {
           `Unknown value for selection "${id}": ${JSON.stringify(value)}. Available: ${optionValues.join(", ")}`,
         );
       }
+      if (id === "mode" && isAgyPermissionPreset(value)) {
+        await this.applyPermissionPreset(value, st, signal);
+        continue;
+      }
+      const worker = await this.pool.ensureWorker(st.appDataDir, st.agentPersona);
+      await this.ensureSessionOpenOnWorker(st, worker, signal);
       await this.applyOneSelection(st, worker, id, value, signal);
     }
     this.persistSessionHeader(st);
+  }
+
+  protected hasRunningSessionOnWorker(worker: AgyWorkerInstance): boolean {
+    for (const session of this.managedSessions.values()) {
+      if (session.running && buildWorkerKey(session.appDataDir, session.agentPersona) === worker.key) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  protected async applyPermissionPreset(
+    preset: AgyPermissionPreset,
+    st: ManagedSessionState | null,
+    signal: AbortSignal | undefined,
+  ): Promise<void> {
+    await writeAgySettingsPreset(this.geminiDir, this.primaryAppDataDir, preset);
+    const changed = this.permissionPreset !== preset;
+    this.permissionPreset = preset;
+
+    if (changed) {
+      for (const worker of this.pool.allWorkers()) {
+        if (this.hasRunningSessionOnWorker(worker)) {
+          this.workersPendingRecycle.add(worker.key);
+        } else {
+          this.workersPendingRecycle.delete(worker.key);
+          await this.pool.recycleWorker(worker.appDataDir, worker.agentPersona);
+        }
+      }
+    }
+
+    if (st) {
+      const targetKey = buildWorkerKey(st.appDataDir, st.agentPersona);
+      const aliveWorker = this.pool.allWorkers().find((w) => w.key === targetKey);
+      if (aliveWorker && aliveWorker.openSessions.has(st.sessionId)) {
+        await this.syncAcpMode(st, aliveWorker, preset, signal);
+      }
+    }
+
+    for (const session of this.managedSessions.values()) {
+      this.persistSessionHeader(session);
+    }
+  }
+
+  protected async syncAcpMode(
+    st: ManagedSessionState,
+    worker: AgyWorkerInstance,
+    preset: AgyPermissionPreset,
+    signal: AbortSignal | undefined,
+  ): Promise<void> {
+    const targetMode = acpModeForPreset(preset);
+    try {
+      await this.setConfigOption(worker, st, "mode", targetMode, signal);
+    } catch (err) {
+      if (isUnsupportedMethod(err)) {
+        try {
+          await this.rpcRequest(worker, "session/set_mode", { sessionId: st.sessionId, modeId: targetMode }, signal);
+          if (st.legacyModes) st.legacyModes = { ...st.legacyModes, currentModeId: targetMode };
+        } catch {
+          // Best-effort: older builds or enterprise accounts may restrict specific ACP execution modes.
+        }
+        return;
+      }
+      if (err instanceof JsonRpcRemoteError && err.code === -32602) {
+        // e.g. `auto` unavailable on enterprise accounts; settings.json still enforces the preset.
+        return;
+      }
+      throw this.selectionError("mode", preset, err);
+    }
+  }
+
+  protected async ensureSessionOpenOnWorker(
+    st: ManagedSessionState,
+    worker: AgyWorkerInstance,
+    signal: AbortSignal | undefined,
+  ): Promise<void> {
+    if (worker.openSessions.has(st.sessionId)) return;
+    try {
+      await this.rpcRequest<AgySessionSetupResult>(
+        worker,
+        "session/resume",
+        { sessionId: st.sessionId, cwd: st.cwd, mcpServers: [] },
+        signal,
+      );
+      worker.openSessions.add(st.sessionId);
+    } catch (err) {
+      if (!isUnsupportedMethod(err)) throw err;
+      st.hydrated = false;
+      await this.ensureHydrated(st.sessionId, signal);
+    }
+    if (this.permissionPreset !== "default") {
+      await this.syncAcpMode(st, worker, this.permissionPreset, signal);
+    }
+  }
+
+  protected maybeRecyclePendingWorker(st: ManagedSessionState): void {
+    if (this.workersPendingRecycle.size === 0) return;
+    const key = buildWorkerKey(st.appDataDir, st.agentPersona);
+    if (!this.workersPendingRecycle.has(key)) return;
+    const worker = this.pool.allWorkers().find((w) => w.key === key);
+    if (!worker) {
+      this.workersPendingRecycle.delete(key);
+      return;
+    }
+    if (this.hasRunningSessionOnWorker(worker)) return;
+    this.workersPendingRecycle.delete(key);
+    void this.pool.recycleWorker(worker.appDataDir, worker.agentPersona).catch(() => undefined);
   }
 
   protected async applyOneSelection(
@@ -2158,16 +2328,6 @@ export class AgyAgentAdapter implements AapHandler {
       } catch (err) {
         if (!isUnsupportedMethod(err)) throw this.selectionError(id, value, err);
         await this.rpcRequest(worker, "session/set_model", { sessionId: st.sessionId, modelId: value }, signal);
-      }
-      return;
-    }
-    if (id === "mode" && typeof value === "string") {
-      try {
-        await this.setConfigOption(worker, st, id, value, signal);
-      } catch (err) {
-        if (!isUnsupportedMethod(err)) throw this.selectionError(id, value, err);
-        await this.rpcRequest(worker, "session/set_mode", { sessionId: st.sessionId, modeId: value }, signal);
-        if (st.legacyModes) st.legacyModes = { ...st.legacyModes, currentModeId: value };
       }
       return;
     }
@@ -2326,6 +2486,7 @@ export class AgyAgentAdapter implements AapHandler {
     const acc = st.activeTurn;
     if (!acc) throw new AapError("invalid_argument", "Cannot steer: no active turn");
     const worker = await this.pool.ensureWorker(st.appDataDir, st.agentPersona);
+    await this.ensureSessionOpenOnWorker(st, worker, signal);
     const blocks = await aapPartsToAgyPrompt(input.parts, input.command);
     const itemId = `usr_${randomUUID()}`;
     const seq = this.engine.allocateItemSeq(st.sessionId, acc.turnId);
@@ -2353,6 +2514,7 @@ export class AgyAgentAdapter implements AapHandler {
     _signal?: AbortSignal,
   ): Promise<SendResult> {
     const worker = await this.pool.ensureWorker(st.appDataDir, st.agentPersona);
+    await this.ensureSessionOpenOnWorker(st, worker, _signal);
     const blocks = await aapPartsToAgyPrompt(input.parts, input.command);
     const seq = this.engine.allocateTurnSeq(st.sessionId);
     const turnId = `turn_${seq}`;
@@ -2423,6 +2585,7 @@ export class AgyAgentAdapter implements AapHandler {
     st.running = false;
     this.cancelPendingInteractions(st.sessionId);
     this.persistSessionHeader(st, undefined, "idle");
+    this.maybeRecyclePendingWorker(st);
     void this.drainQueue(st);
   }
 
@@ -2451,6 +2614,7 @@ export class AgyAgentAdapter implements AapHandler {
     st.running = false;
     this.cancelPendingInteractions(st.sessionId);
     this.persistSessionHeader(st, undefined, "idle");
+    this.maybeRecyclePendingWorker(st);
     void this.drainQueue(st);
   }
 
@@ -2573,6 +2737,7 @@ export class AgyAgentAdapter implements AapHandler {
     st.activePrompts.clear();
     st.running = false;
     this.persistSessionHeader(st, undefined, "idle");
+    this.maybeRecyclePendingWorker(st);
   }
 
   // ── AapHandler: selections, commands, interactions ──────────────────────────────────────────
@@ -2735,6 +2900,16 @@ export class AgyAgentAdapter implements AapHandler {
       const slotId = parentId ? this.slotIdForChild(req.sessionId) : undefined;
       const st = this.managedSessions.get(targetSessionId);
       if (!st) return { outcome: { outcome: "cancelled" } };
+
+      // Turbo runs all commands without prompting — auto-approve immediately even mid-turn.
+      if (this.permissionPreset === "turbo") {
+        const allow =
+          req.options.find((opt) => opt.kind === "allow_always") ??
+          req.options.find((opt) => opt.kind === "allow_once") ??
+          req.options.find((opt) => opt.kind?.startsWith("allow")) ??
+          req.options[0];
+        if (allow) return { outcome: { outcome: "selected", optionId: allow.optionId } };
+      }
 
       const interactionId = `perm_${randomUUID()}`;
       const interaction = mapPermissionRequestToInteraction(interactionId, req, {

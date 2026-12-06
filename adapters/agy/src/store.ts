@@ -181,6 +181,126 @@ export async function writeAnnotationPatch(
   return parsePbtxtAnnotation(next);
 }
 
+// ── CLI Permission Settings (`settings.json`) ──────────────────────────────────────────────────────────────────
+
+export type AgyPermissionPreset = "request-review" | "default" | "auto" | "turbo";
+
+const VALID_AGY_PRESETS = new Set<string>(["request-review", "default", "auto", "turbo"]);
+
+export function isAgyPermissionPreset(value: unknown): value is AgyPermissionPreset {
+  return typeof value === "string" && VALID_AGY_PRESETS.has(value);
+}
+
+/**
+ * Infers the Antigravity App permission preset (`Request Review` / `Default` / `Auto` / `Turbo`)
+ * from Antigravity CLI's `settings.json` keys and optional `agy acp` CLI flags.
+ */
+export function permissionPresetFromSettings(
+  raw: Record<string, unknown> | null | undefined,
+  acpArgs?: readonly string[],
+): AgyPermissionPreset {
+  if (acpArgs?.some((arg) => arg === "--dangerously-skip-permissions")) return "turbo";
+  const toolPerm = typeof raw?.toolPermission === "string" ? raw.toolPermission : "";
+  const agentMode = typeof raw?.agentMode === "string" ? raw.agentMode : "";
+  const sandbox = raw?.enableTerminalSandbox === true || Boolean(acpArgs?.includes("--sandbox"));
+  if (toolPerm === "always-proceed") return "turbo";
+  if (toolPerm === "strict") return "request-review";
+  if (agentMode === "auto") return "auto";
+  if (toolPerm === "request-review") return "request-review";
+  if (toolPerm === "proceed-in-sandbox" || sandbox) return "default";
+  return "default";
+}
+
+export function agySettingsPath(geminiDir: string, appDataDir: string): string {
+  return path.join(geminiDir, appDataDir, "settings.json");
+}
+
+export function readAgySettingsPresetSync(
+  geminiDir: string,
+  appDataDir: string,
+  acpArgs?: readonly string[],
+): AgyPermissionPreset {
+  const file = agySettingsPath(geminiDir, appDataDir);
+  try {
+    const parsed = JSON.parse(readFileSync(file, "utf8")) as unknown;
+    const obj = parsed && typeof parsed === "object" && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : null;
+    return permissionPresetFromSettings(obj, acpArgs);
+  } catch {
+    return permissionPresetFromSettings(null, acpArgs);
+  }
+}
+
+const PRESET_SETTINGS_PATCH: Record<
+  AgyPermissionPreset,
+  {
+    toolPermission: string;
+    enableTerminalSandbox: boolean;
+    agentMode: string;
+    allowNonWorkspaceAccess: boolean;
+  }
+> = {
+  "request-review": {
+    toolPermission: "request-review",
+    enableTerminalSandbox: false,
+    agentMode: "",
+    allowNonWorkspaceAccess: false,
+  },
+  default: {
+    toolPermission: "proceed-in-sandbox",
+    enableTerminalSandbox: true,
+    agentMode: "",
+    allowNonWorkspaceAccess: false,
+  },
+  auto: {
+    toolPermission: "proceed-in-sandbox",
+    enableTerminalSandbox: true,
+    agentMode: "auto",
+    allowNonWorkspaceAccess: false,
+  },
+  turbo: {
+    toolPermission: "always-proceed",
+    enableTerminalSandbox: false,
+    agentMode: "accept-edits",
+    allowNonWorkspaceAccess: true,
+  },
+};
+
+/**
+ * Persists a permission preset to `<geminiDir>/<appDataDir>/settings.json` atomically while
+ * preserving all unrelated user preferences (editor, notifications, trustedWorkspaces, etc.).
+ */
+export async function writeAgySettingsPreset(
+  geminiDir: string,
+  appDataDir: string,
+  preset: AgyPermissionPreset,
+): Promise<void> {
+  const dir = path.join(geminiDir, appDataDir);
+  await fs.mkdir(dir, { recursive: true });
+  const target = agySettingsPath(geminiDir, appDataDir);
+  let existing: Record<string, unknown> = {};
+  try {
+    const raw = await fs.readFile(target, "utf8");
+    const parsed = JSON.parse(raw) as unknown;
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      existing = parsed as Record<string, unknown>;
+    }
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
+      // Corrupt or unreadable settings file: overwrite cleanly rather than failing permission changes.
+      existing = {};
+    }
+  }
+  const next = {
+    ...existing,
+    ...PRESET_SETTINGS_PATCH[preset],
+  };
+  const tmp = `${target}.${process.pid}.${Date.now()}.tmp`;
+  await fs.writeFile(tmp, `${JSON.stringify(next, null, 2)}\n`, { encoding: "utf8", mode: 0o600 });
+  await fs.rename(tmp, target);
+}
+
 // ── Summaries DB & Pre-Compact Backups ─────────────────────────────────────────────────────────────────────────
 
 function parseSqliteTimestamp(raw: unknown): string | undefined {

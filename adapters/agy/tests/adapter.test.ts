@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import * as path from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -948,5 +948,120 @@ describe("AgyAgentAdapter — single-session reload", () => {
 
     // Sibling session remains untouched.
     assert.equal((await adapter.getSnapshot({ session_id: s2 }, ctx)).epoch, siblingEpoch);
+  });
+});
+
+describe("AgyAgentAdapter — Local Permissions presets & settings.json sync", () => {
+  it("exposes Antigravity App's four Local Permissions starting from settings.json", async () => {
+    const root = mkdtempSync(path.join(os.tmpdir(), "agy-perm-init-"));
+    const geminiDir = path.join(root, "gemini");
+    const cwd = path.join(root, "cwd");
+    mkdirSync(path.join(geminiDir, "antigravity-cli"), { recursive: true });
+    mkdirSync(cwd, { recursive: true });
+    writeFileSync(
+      path.join(geminiDir, "antigravity-cli", "settings.json"),
+      JSON.stringify({ toolPermission: "always-proceed", editor: "code", verbosity: "high" }, null, 2),
+    );
+
+    const fake = new FakeAgy();
+    const adapter = await AgyAgentAdapter.connect({
+      geminiDir,
+      defaultCwd: cwd,
+      cliRunner: makeCli(),
+      spawner: fake.spawner,
+    });
+    try {
+      const inspected = await adapter.inspectContext({ cwd }, ctx);
+      const modeSel = inspected.selections.find((s) => s.id === "mode");
+      assert.equal(modeSel?.value, "turbo");
+      assert.deepEqual(
+        modeSel?.options?.map((o) => ({ value: o.value, label: o.label, description: o.description })),
+        [
+          { value: "request-review", label: "Request Review", description: "Every command requires approval." },
+          { value: "default", label: "Default", description: "Ask before sensitive operations." },
+          { value: "auto", label: "Auto", description: "Automatically decide if commands run." },
+          { value: "turbo", label: "Turbo", description: "Run all commands without restrictions." },
+        ],
+      );
+
+      const { session } = await adapter.createSession({ cwd, title: "From settings" }, ctx);
+      assert.equal(session.selections.find((s) => s.id === "mode")?.value, "turbo");
+    } finally {
+      await adapter.close();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("writes settings.json, recycles idle workers without onExit, resumes cleanly, and auto-approves in Turbo", async () => {
+    const exits: string[] = [];
+    const { adapter, fake, geminiDir, cwd } = await setup({
+      adapter: { onExit: (reason) => exits.push(reason) },
+    });
+    const settingsFile = path.join(geminiDir, "antigravity-cli", "settings.json");
+    mkdirSync(path.dirname(settingsFile), { recursive: true });
+    writeFileSync(settingsFile, JSON.stringify({ editor: "code", trustedWorkspaces: ["/tmp"] }, null, 2));
+
+    const s1 = (await adapter.createSession({ cwd, title: "Perms" }, ctx)).session.id;
+    assert.equal(fake.peers.length, 1);
+
+    // Switch idle session to Turbo -> updates settings.json preserving unrelated keys, recycles worker cleanly.
+    const { selections: turboSelections } = await adapter.setSelections(
+      { session_id: s1, values: { mode: "turbo" } },
+      ctx,
+    );
+    assert.equal(turboSelections.find((s) => s.id === "mode")?.value, "turbo");
+    assert.deepEqual(exits, [], "intentional settings recycle must not fire fatal onExit");
+    const savedTurbo = JSON.parse(readFileSync(settingsFile, "utf8")) as Record<string, unknown>;
+    assert.equal(savedTurbo.toolPermission, "always-proceed");
+    assert.equal(savedTurbo.enableTerminalSandbox, false);
+    assert.equal(savedTurbo.allowNonWorkspaceAccess, true);
+    assert.equal(savedTurbo.editor, "code");
+    assert.deepEqual(savedTurbo.trustedWorkspaces, ["/tmp"]);
+
+    // Sending a prompt spawns a fresh worker, resumes s1 on it, and auto-approves reverse permission requests in Turbo.
+    let release!: (value: unknown) => void;
+    const origPush = fake.peers.push.bind(fake.peers);
+    fake.peers.push = (...items) => {
+      for (const peer of items) {
+        peer.promptHandler = () => new Promise((resolve) => (release = resolve));
+      }
+      return origPush(...items);
+    };
+    await adapter.send({ session_id: s1, client_msg_id: "m-turbo", parts: [textPart("run")] }, ctx);
+    assert.equal(fake.peers.length, 2);
+    const freshPeer = fake.peers[1]!;
+    assert.equal(freshPeer.requestsOf("session/resume").length, 1);
+    await waitFor(
+      () => typeof release === "function",
+      (ready) => ready,
+      "fresh worker received session/prompt",
+    );
+
+    const permOutcome = await freshPeer.requestFromAgent("session/request_permission", {
+      sessionId: s1,
+      title: "Run shell command",
+      options: [
+        { optionId: "allow_once", name: "Allow", kind: "allow_once" },
+        { optionId: "reject_once", name: "Deny", kind: "reject_once" },
+      ],
+    });
+    assert.deepEqual(permOutcome, { outcome: { outcome: "selected", optionId: "allow_once" } });
+
+    // Switching down to Request Review while running defers worker recycle until idle, then writes request-review.
+    await adapter.setSelections({ session_id: s1, values: { mode: "request-review" } }, ctx);
+    const savedReview = JSON.parse(readFileSync(settingsFile, "utf8")) as Record<string, unknown>;
+    assert.equal(savedReview.toolPermission, "request-review");
+    assert.equal(savedReview.enableTerminalSandbox, false);
+    assert.equal(savedReview.agentMode, "");
+    assert.equal(savedReview.allowNonWorkspaceAccess, false);
+    assert.equal(savedReview.editor, "code");
+
+    release({ stopReason: "end_turn" });
+    await waitFor(
+      () => adapter.getSnapshot({ session_id: s1 }, ctx),
+      (snap: Snapshot) => snap.session.status === "idle",
+      "idle after turbo turn",
+    );
+    assert.deepEqual(exits, [], "deferred recycle must not fire fatal onExit");
   });
 });

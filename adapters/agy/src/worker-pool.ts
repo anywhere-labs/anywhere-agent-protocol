@@ -123,6 +123,7 @@ export class AgyWorkerPool {
   private readonly extraArgs: string[];
   private readonly workers = new Map<string, AgyWorkerInstance>();
   private readonly pendingSpawns = new Map<string, Promise<AgyWorkerInstance>>();
+  private readonly recycling = new WeakSet<AgyWorkerInstance>();
   private readonly extraEnv: Record<string, string> = {};
   private closed = false;
 
@@ -260,7 +261,7 @@ export class AgyWorkerPool {
       if (this.workers.get(key) === instance) {
         this.workers.delete(key);
       }
-      if (isPrimary && !this.closed) {
+      if (isPrimary && !this.closed && !this.recycling.has(instance!)) {
         this.options.onPrimaryExit?.(reason || "Antigravity ACP process exited");
       }
     });
@@ -270,6 +271,25 @@ export class AgyWorkerPool {
     }
 
     return instance;
+  }
+
+  /**
+   * Intentionally closes one worker so the next request spawns a fresh `agy acp` process (e.g.
+   * after updating `settings.json`). Never triggers `onPrimaryExit`.
+   */
+  async recycleWorker(appDataDir = this.primaryAppDataDir, agentPersona?: string): Promise<void> {
+    const key = buildWorkerKey(appDataDir, agentPersona);
+    const worker = this.workers.get(key);
+    if (!worker) return;
+    this.recycling.add(worker);
+    this.workers.delete(key);
+    for (const sid of [...worker.openSessions]) {
+      worker.openSessions.delete(sid);
+      if (!worker.rpc.isClosed) {
+        await worker.rpc.request("session/close", { sessionId: sid }).catch(() => undefined);
+      }
+    }
+    await worker.rpc.close().catch(() => undefined);
   }
 
   async closeSessionOnAllWorkers(sessionId: string): Promise<void> {

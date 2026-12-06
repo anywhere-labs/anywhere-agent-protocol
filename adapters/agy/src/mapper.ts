@@ -26,6 +26,7 @@ import {
 } from "@anywhere-labs/aap";
 
 import { JsonRpcRemoteError } from "./jsonrpc.js";
+import type { AgyPermissionPreset } from "./store.js";
 import type {
   AgyAuthMethod,
   AgyAvailableCommand,
@@ -62,35 +63,52 @@ const THOUGHT_LEVEL_LABELS: Record<string, string> = {
   max: "Max",
 };
 
+/**
+ * Antigravity App's four Local Permission presets, in its own words.
+ * Plan is a slash command (`/plan`) rather than a permission level.
+ */
 export const DEFAULT_AGY_MODES: ReadonlyArray<{
-  value: string;
+  value: AgyPermissionPreset;
   label: string;
   description: string;
   tone?: Tone;
 }> = [
   {
-    value: "default",
-    label: "Default",
-    description: "Ask before edits and commands, per your permission settings.",
+    value: "request-review",
+    label: "Request Review",
+    description: "Every command requires approval.",
   },
   {
-    value: "accept-edits",
-    label: "Accept edits",
-    description: "Approve file edits in the workspace without asking.",
-    tone: "warning",
+    value: "default",
+    label: "Default",
+    description: "Ask before sensitive operations.",
   },
   {
     value: "auto",
     label: "Auto",
-    description: "Approve edits and safe commands; ask before irreversible actions.",
+    description: "Automatically decide if commands run.",
     tone: "warning",
   },
   {
-    value: "plan",
-    label: "Plan",
-    description: "Plan carefully before executing a task.",
+    value: "turbo",
+    label: "Turbo",
+    description: "Run all commands without restrictions.",
+    tone: "danger",
   },
 ];
+
+/** Maps an Antigravity App permission preset to the closest `agy acp` session execution mode. */
+export function acpModeForPreset(preset: AgyPermissionPreset): string {
+  switch (preset) {
+    case "auto":
+      return "auto";
+    case "turbo":
+      return "accept-edits";
+    case "request-review":
+    case "default":
+      return "default";
+  }
+}
 
 export const BUILTIN_AGY_COMMAND_NAMES = new Set<string>([
   "compact",
@@ -532,7 +550,7 @@ function inferSelectionRole(opt: AgySessionConfigOption): string {
 function inferOptionTone(role: string, value: string): Tone | undefined {
   if (role !== "permission" && role !== "sandbox" && role !== "mode") return undefined;
   const v = value.toLowerCase();
-  if (v.includes("bypass") || v.includes("danger") || v.includes("never") || v.includes("yolo")) {
+  if (v.includes("bypass") || v.includes("danger") || v.includes("never") || v.includes("yolo") || v.includes("turbo")) {
     return "danger";
   }
   if (v.includes("auto") || v.includes("accept")) {
@@ -541,15 +559,35 @@ function inferOptionTone(role: string, value: string): Tone | undefined {
   return undefined;
 }
 
+function buildPermissionModeSelection(preset: AgyPermissionPreset): Selection {
+  const tone = inferOptionTone("mode", preset);
+  return {
+    id: "mode",
+    kind: "single",
+    role: "mode",
+    label: "Local Permissions",
+    placement: "primary",
+    ...(tone ? { tone } : {}),
+    value: preset,
+    options: DEFAULT_AGY_MODES.map((m) => ({
+      value: m.value,
+      label: m.label,
+      description: m.description,
+      ...(m.tone ? { tone: m.tone } : {}),
+    })),
+  };
+}
+
 function isGroupOption(entry: AgyConfigSelectOption | AgyConfigSelectGroup): entry is AgyConfigSelectGroup {
   return "options" in entry && Array.isArray(entry.options);
 }
 
 export function mapLiveSelections(
   configOptions: readonly AgySessionConfigOption[] | null | undefined,
-  legacyModes?: AgySessionModeState | null,
+  _legacyModes?: AgySessionModeState | null,
   customAgents: readonly AgyCustomAgentEntry[] = [],
   currentAgentPersona?: string,
+  permissionPreset: AgyPermissionPreset = "default",
 ): Selection[] {
   const selections: Selection[] = [];
 
@@ -558,6 +596,8 @@ export function mapLiveSelections(
       const optId = resolveConfigOptionId(opt);
       if (!optId) continue;
       const role = inferSelectionRole(opt);
+      // Replace raw ACP execution modes with the canonical 4-level Antigravity Local Permissions picker.
+      if (optId === "mode" || role === "mode") continue;
       const rawValue = opt.currentValue !== undefined ? opt.currentValue : opt.value;
       const isBoolean = opt.type === "boolean" || typeof rawValue === "boolean";
 
@@ -567,7 +607,7 @@ export function mapLiveSelections(
           kind: "toggle",
           role,
           label: opt.name,
-          placement: role === "model" || role === "mode" || role === "permission" || role === "effort" ? "primary" : "overflow",
+          placement: role === "model" || role === "permission" || role === "effort" ? "primary" : "overflow",
           value: Boolean(rawValue),
         });
         continue;
@@ -601,7 +641,7 @@ export function mapLiveSelections(
         kind: "single",
         role,
         label: opt.name,
-        placement: role === "model" || role === "mode" || role === "permission" || role === "effort" ? "primary" : "overflow",
+        placement: role === "model" || role === "permission" || role === "effort" ? "primary" : "overflow",
         ...(inferOptionTone(role, currentStr) ? { tone: inferOptionTone(role, currentStr) } : {}),
         value: currentStr,
         options: flatOptions,
@@ -609,25 +649,7 @@ export function mapLiveSelections(
     }
   }
 
-  if (legacyModes && !selections.some((s) => s.id === "mode" || s.role === "mode")) {
-    selections.push({
-      id: "mode",
-      kind: "single",
-      role: "mode",
-      label: "Mode",
-      placement: "primary",
-      ...(inferOptionTone("mode", legacyModes.currentModeId)
-        ? { tone: inferOptionTone("mode", legacyModes.currentModeId) }
-        : {}),
-      value: legacyModes.currentModeId,
-      options: legacyModes.availableModes.map((m) => ({
-        value: m.id,
-        label: m.name,
-        ...(m.description ? { description: m.description } : {}),
-        ...(inferOptionTone("mode", m.id) ? { tone: inferOptionTone("mode", m.id) } : {}),
-      })),
-    });
-  }
+  selections.push(buildPermissionModeSelection(permissionPreset));
 
   if (customAgents.length > 0 && !selections.some((s) => s.id === "agent")) {
     selections.push({
@@ -661,6 +683,7 @@ export function buildPreSessionSelections(
   families: readonly AgyModelFamily[],
   customAgents: readonly AgyCustomAgentEntry[],
   draftSelections: Record<string, SelectionValue> = {},
+  defaultPreset: AgyPermissionPreset = "default",
 ): Selection[] {
   const selections: Selection[] = [];
 
@@ -702,22 +725,9 @@ export function buildPreSessionSelections(
   }
 
   const requestedMode = typeof draftSelections.mode === "string" ? draftSelections.mode : undefined;
-  const chosenMode = DEFAULT_AGY_MODES.some((m) => m.value === requestedMode) ? requestedMode! : "default";
-  selections.push({
-    id: "mode",
-    kind: "single",
-    role: "mode",
-    label: "Mode",
-    placement: "primary",
-    ...(inferOptionTone("mode", chosenMode) ? { tone: inferOptionTone("mode", chosenMode) } : {}),
-    value: chosenMode,
-    options: DEFAULT_AGY_MODES.map((m) => ({
-      value: m.value,
-      label: m.label,
-      description: m.description,
-      ...(m.tone ? { tone: m.tone } : {}),
-    })),
-  });
+  const matched = DEFAULT_AGY_MODES.find((m) => m.value === requestedMode)?.value;
+  const chosenMode: AgyPermissionPreset = matched ?? defaultPreset;
+  selections.push(buildPermissionModeSelection(chosenMode));
 
   if (customAgents.length > 0) {
     const requestedAgent = typeof draftSelections.agent === "string" ? draftSelections.agent : "";
