@@ -128,6 +128,17 @@ export interface AcpSessionModeState {
   availableModes: { id: string; name: string; description?: string | null }[];
 }
 
+export interface AcpSessionModelEntry {
+  modelId: string;
+  name?: string;
+  description?: string | null;
+}
+
+export interface AcpSessionModelState {
+  currentModelId: string;
+  availableModels: AcpSessionModelEntry[];
+}
+
 export interface AcpAvailableCommand {
   name: string;
   description?: string;
@@ -159,6 +170,7 @@ export interface AcpV2InitializeResult {
   capabilities?: {
     session?: {
       prompt?: { image?: Record<string, unknown> | boolean; audio?: Record<string, unknown> | boolean; embeddedContext?: Record<string, unknown> | boolean };
+      close?: Record<string, unknown> | boolean;
       delete?: Record<string, unknown> | boolean;
       title?: Record<string, unknown> | boolean;
       setTitle?: Record<string, unknown> | boolean;
@@ -210,6 +222,7 @@ export interface AcpSessionSetupResult {
   cwd?: string;
   title?: string | null;
   modes?: AcpSessionModeState | null;
+  models?: AcpSessionModelState | null;
   configOptions?: AcpSessionConfigOption[] | null;
   availableCommands?: AcpAvailableCommand[] | null;
   _meta?: Record<string, unknown> | null;
@@ -302,6 +315,7 @@ export type AcpSessionUpdate =
   | { sessionUpdate: "plan_removed"; planId: string }
   | { sessionUpdate: "available_commands_update"; availableCommands: AcpAvailableCommand[] }
   | { sessionUpdate: "current_mode_update"; currentModeId: string }
+  | { sessionUpdate: "current_model_update"; currentModelId: string }
   | { sessionUpdate: "config_option_update"; configOptions: AcpSessionConfigOption[] }
   | {
       sessionUpdate: "state_update";

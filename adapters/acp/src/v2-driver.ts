@@ -62,6 +62,7 @@ export class AcpV2Driver implements AcpVersionDriver {
     this.authMethods = mapAcpAuthMethods(initResult.authMethods);
     this.capabilities = {
       supportsList: true,
+      supportsClose: isPresentCapability(sessionCaps.close),
       supportsDelete: isPresentCapability(sessionCaps.delete),
       supportsRename: isPresentCapability(sessionCaps.title) || isPresentCapability(sessionCaps.setTitle),
       supportsFork: isPresentCapability(sessionCaps.fork),
@@ -200,6 +201,13 @@ export class AcpV2Driver implements AcpVersionDriver {
     return res ?? {};
   }
 
+  async closeSession(sessionId: string, signal?: AbortSignal): Promise<void> {
+    if (!this.capabilities.supportsClose) {
+      throw new AapError("unsupported_capability", "ACP v2 agent does not advertise `session/close`");
+    }
+    await this.rpc.request("session/close", { sessionId }, signal);
+  }
+
   async deleteSession(sessionId: string, signal?: AbortSignal): Promise<void> {
     if (!this.capabilities.supportsDelete) {
       throw new AapError("unsupported_capability", "ACP v2 agent does not advertise `session/delete`");
@@ -267,6 +275,14 @@ export class AcpV2Driver implements AcpVersionDriver {
     value: SelectionValue,
     signal?: AbortSignal,
   ): Promise<AcpSessionSetupResult | null> {
+    if (selection.ext?.["acp/source"] === "legacy_modes") {
+      await this.rpc.request("session/set_mode", { sessionId, modeId: String(value) }, signal);
+      return null;
+    }
+    if (selection.ext?.["acp/source"] === "legacy_models") {
+      await this.rpc.request("session/set_model", { sessionId, modelId: String(value) }, signal);
+      return null;
+    }
     const isBoolean = selection.kind === "toggle" || typeof value === "boolean";
     const params = isBoolean
       ? { sessionId, configId: selection.id, type: "boolean", value: Boolean(value) }

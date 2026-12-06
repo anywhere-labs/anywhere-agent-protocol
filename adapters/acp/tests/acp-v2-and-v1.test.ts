@@ -1809,3 +1809,436 @@ test("ACP runSessionAction reload re-hydrates a single idle session via session/
   await new Promise((r) => setTimeout(r, 20));
   await adapter.close();
 });
+
+test("ACP legacy models and modes map cleanly and update via session/set_model and current_model_update", async () => {
+  const { adapterConn, mockAgentConn } = createDuplexJsonRpcPair();
+  const seenCalls: Array<{ method: string; params: Record<string, unknown> }> = [];
+
+  mockAgentConn.onRequest(async (method, rawParams) => {
+    const params = (rawParams ?? {}) as Record<string, unknown>;
+    seenCalls.push({ method, params });
+    switch (method) {
+      case "initialize":
+        return {
+          protocolVersion: 1,
+          agentInfo: { name: "mock-legacy-models", version: "1.0.0" },
+          agentCapabilities: { loadSession: true, sessionCapabilities: { list: {}, delete: {} } },
+        };
+      case "session/list":
+        return { sessions: [] };
+      case "session/new":
+        return {
+          sessionId: "legacy_s1",
+          models: {
+            currentModelId: "model-fast",
+            availableModels: [
+              { modelId: "model-fast", name: "Fast Model", description: "Low latency" },
+              { modelId: "model-pro", name: "Pro Model", description: "Deep reasoning" },
+            ],
+          },
+          modes: {
+            currentModeId: "ask",
+            availableModes: [
+              { id: "ask", name: "Ask" },
+              { id: "auto", name: "Auto" },
+            ],
+          },
+        };
+      case "session/set_model":
+      case "session/set_mode":
+      case "session/delete":
+        return {};
+      default:
+        return {};
+    }
+  });
+
+  const adapter = await AcpAgentAdapter.connect(adapterConn, { agentId: "legacy-acp", probeSettleMs: 10 });
+  const created = await adapter.createSession({ cwd: os.tmpdir() }, {});
+  assert.equal(created.session.selections.length, 2);
+  assert.equal(created.session.selections[0]?.id, "model");
+  assert.equal(created.session.selections[0]?.role, "model");
+  assert.equal(created.session.selections[0]?.value, "model-fast");
+  assert.equal(created.session.selections[0]?.options?.length, 2);
+  assert.equal(created.session.selections[1]?.id, "mode");
+  assert.equal(created.session.selections[1]?.value, "ask");
+
+  const updated = await adapter.setSelections(
+    { session_id: "legacy_s1", values: { mode: "auto", model: "model-pro" } },
+    {},
+  );
+  // Model is applied before dependent/other selections
+  const setterOrder = seenCalls
+    .filter((c) => c.method === "session/set_model" || c.method === "session/set_mode")
+    .map((c) => c.method);
+  assert.deepEqual(setterOrder, ["session/set_model", "session/set_mode"]);
+  assert.equal(updated.selections.find((s) => s.id === "model")?.value, "model-pro");
+  assert.equal(updated.selections.find((s) => s.id === "mode")?.value, "auto");
+
+  mockAgentConn.notify("session/update", {
+    sessionId: "legacy_s1",
+    update: { sessionUpdate: "current_model_update", currentModelId: "model-fast" },
+  });
+  await new Promise((r) => setTimeout(r, 20));
+  const afterNotify = await adapter.getSession({ session_id: "legacy_s1" }, {});
+  assert.equal(afterNotify.session.selections.find((s) => s.id === "model")?.value, "model-fast");
+
+  await adapter.close();
+});
+
+test("ACP inspectContext probes once and cleanly deletes when agent supports session/delete", async () => {
+  const { adapterConn, mockAgentConn } = createDuplexJsonRpcPair();
+  let newCalls = 0;
+  const deletedIds: string[] = [];
+  const listedIds = new Set<string>();
+
+  mockAgentConn.onRequest(async (method, rawParams) => {
+    const params = (rawParams ?? {}) as Record<string, unknown>;
+    switch (method) {
+      case "initialize":
+        return {
+          protocolVersion: 1,
+          agentInfo: { name: "mock-kimi", version: "2.0.0" },
+          agentCapabilities: { loadSession: true, sessionCapabilities: { list: {}, delete: {}, close: {} } },
+        };
+      case "session/list":
+        return {
+          sessions: [...listedIds].map((id) => ({ sessionId: id, cwd: os.tmpdir(), title: "Empty" })),
+        };
+      case "session/new": {
+        newCalls += 1;
+        const sid = `probe_del_${newCalls}`;
+        listedIds.add(sid);
+        // Simulate asynchronous available_commands_update emitted right after session/new
+        setTimeout(() => {
+          mockAgentConn.notify("session/update", {
+            sessionId: sid,
+            update: {
+              sessionUpdate: "available_commands_update",
+              availableCommands: [{ name: "compact", description: "Compact conversation" }],
+            },
+          });
+        }, 5);
+        return {
+          sessionId: sid,
+          configOptions: [
+            {
+              id: "model",
+              name: "Model",
+              category: "model",
+              currentValue: "k2",
+              options: [
+                { value: "k2", name: "K2" },
+                { value: "k2-think", name: "K2 Think" },
+              ],
+            },
+            {
+              id: "mode",
+              name: "Mode",
+              category: "mode",
+              currentValue: "ask",
+              options: [
+                { value: "ask", name: "Ask" },
+                { value: "yolo", name: "YOLO" },
+              ],
+            },
+          ],
+        };
+      }
+      case "session/delete": {
+        const sid = String(params.sessionId);
+        deletedIds.push(sid);
+        listedIds.delete(sid);
+        return {};
+      }
+      default:
+        return {};
+    }
+  });
+
+  const adapter = await AcpAgentAdapter.connect(adapterConn, { agentId: "kimi", probeSettleMs: 60 });
+  // Concurrent inspectContext calls share a single probe
+  const [first, second] = await Promise.all([
+    adapter.inspectContext({ cwd: os.tmpdir() }, {}),
+    adapter.inspectContext({ cwd: os.tmpdir(), draft_selections: { model: "k2-think", mode: "yolo" } }, {}),
+  ]);
+  assert.equal(newCalls, 1);
+  assert.deepEqual(deletedIds, ["probe_del_1"]);
+  assert.equal(first.selections.find((s) => s.id === "model")?.value, "k2");
+  assert.equal(first.selections.find((s) => s.id === "mode")?.value, "ask");
+  assert.deepEqual(first.commands.map((c) => c.name), ["compact"]);
+  assert.equal(second.selections.find((s) => s.id === "model")?.value, "k2-think");
+  assert.equal(second.selections.find((s) => s.id === "mode")?.value, "yolo");
+
+  // Subsequent inspectContext hits in-memory observed catalog without another session/new, and default mode stays "ask"
+  const third = await adapter.inspectContext({ cwd: os.tmpdir() }, {});
+  assert.equal(newCalls, 1);
+  assert.equal(third.selections.find((s) => s.id === "mode")?.value, "ask");
+
+  const listed = await adapter.getSessions({}, {});
+  assert.equal(listed.sessions.length, 0);
+
+  await adapter.close();
+});
+
+test("ACP inspectContext without session/delete retains hidden promotable draft session and adopts it in createSession", async () => {
+  const { adapterConn, mockAgentConn } = createDuplexJsonRpcPair();
+  let newCalls = 0;
+  const closedIds: string[] = [];
+  const promptedIds: string[] = [];
+  const persistedIds: string[] = [];
+
+  mockAgentConn.onRequest(async (method, rawParams) => {
+    const params = (rawParams ?? {}) as Record<string, unknown>;
+    switch (method) {
+      case "initialize":
+        return {
+          protocolVersion: 1,
+          agentInfo: { name: "mock-opencode", version: "1.19.0" },
+          agentCapabilities: { loadSession: true, sessionCapabilities: { list: {}, close: {} } },
+        };
+      case "session/list":
+        return {
+          sessions: persistedIds.map((id) => ({ sessionId: id, cwd: os.tmpdir(), title: "Untitled" })),
+        };
+      case "session/new": {
+        newCalls += 1;
+        const sid = `draft_${newCalls}`;
+        persistedIds.push(sid);
+        setTimeout(() => {
+          mockAgentConn.notify("session/update", {
+            sessionId: sid,
+            update: {
+              sessionUpdate: "available_commands_update",
+              availableCommands: [{ name: "init", description: "Init project" }],
+            },
+          });
+        }, 5);
+        return {
+          sessionId: sid,
+          configOptions: [
+            {
+              id: "model",
+              name: "Model",
+              category: "model",
+              currentValue: "sonnet",
+              options: [
+                { value: "sonnet", name: "Sonnet" },
+                { value: "opus", name: "Opus" },
+              ],
+            },
+          ],
+        };
+      }
+      case "session/set_config_option":
+        return {};
+      case "session/prompt":
+        promptedIds.push(String(params.sessionId));
+        return { stopReason: "end_turn" };
+      case "session/close":
+        closedIds.push(String(params.sessionId));
+        return {};
+      default:
+        return {};
+    }
+  });
+
+  const adapter = await AcpAgentAdapter.connect(adapterConn, { agentId: "opencode", probeSettleMs: 60 });
+  const inspected = await adapter.inspectContext({ cwd: os.tmpdir() }, {});
+  assert.equal(newCalls, 1);
+  assert.equal(inspected.selections.find((s) => s.id === "model")?.value, "sonnet");
+  assert.deepEqual(inspected.commands.map((c) => c.name), ["init"]);
+
+  // Draft must stay hidden from getSessions before promotion
+  const beforePromote = await adapter.getSessions({}, {});
+  assert.equal(beforePromote.sessions.length, 0);
+
+  // Switching cwd on inspectContext does not spawn a second draft session
+  const inspectedOtherDir = await adapter.inspectContext({ cwd: "/nonexistent-other-dir" }, {});
+  assert.equal(newCalls, 1);
+  assert.equal(inspectedOtherDir.selections.find((s) => s.id === "model")?.value, "sonnet");
+
+  // createSession with matching cwd adopts the exact draft sessionId with zero extra session/new!
+  const created = await adapter.createSession(
+    {
+      cwd: os.tmpdir(),
+      title: "Adopted Chat",
+      selections: { model: "opus" },
+      initial_send: { client_msg_id: "m_adopt", parts: [{ type: "text", text: "hi" }] },
+    },
+    {},
+  );
+  assert.equal(newCalls, 1);
+  assert.equal(created.session.id, "draft_1");
+  assert.equal(created.session.title, "Adopted Chat");
+  assert.equal(created.session.selections.find((s) => s.id === "model")?.value, "opus");
+  assert.deepEqual(created.session.commands.map((c) => c.name), ["init"]);
+  assert.deepEqual(promptedIds, ["draft_1"]);
+
+  // After promotion, session appears in getSessions
+  const afterPromote = await adapter.getSessions({}, {});
+  assert.deepEqual(afterPromote.sessions.map((s) => s.id), ["draft_1"]);
+
+  await adapter.close();
+  // Promoted session was NOT closed as a discarded draft
+  assert.deepEqual(closedIds, []);
+});
+
+test("ACP unpromoted draft session is closed on adapter.close() when supportsClose is true", async () => {
+  const { adapterConn, mockAgentConn } = createDuplexJsonRpcPair();
+  const closedIds: string[] = [];
+
+  mockAgentConn.onRequest(async (method, rawParams) => {
+    const params = (rawParams ?? {}) as Record<string, unknown>;
+    switch (method) {
+      case "initialize":
+        return {
+          protocolVersion: 1,
+          agentInfo: { name: "mock-closeable", version: "1.0.0" },
+          agentCapabilities: { loadSession: true, sessionCapabilities: { list: {}, close: {} } },
+        };
+      case "session/list":
+        return { sessions: [] };
+      case "session/new":
+        return {
+          sessionId: "abandoned_draft_1",
+          configOptions: [
+            { id: "model", name: "Model", category: "model", currentValue: "m1", options: [{ value: "m1", name: "M1" }] },
+          ],
+        };
+      case "session/close":
+        closedIds.push(String(params.sessionId));
+        return {};
+      default:
+        return {};
+    }
+  });
+
+  const adapter = await AcpAgentAdapter.connect(adapterConn, { agentId: "closeable", probeSettleMs: 0 });
+  await adapter.inspectContext({ cwd: os.tmpdir() }, {});
+  await adapter.close();
+  assert.deepEqual(closedIds, ["abandoned_draft_1"]);
+});
+
+test("ACP initialCatalog skips cold probe, passive session/load learns catalog, and auth_required probes fresh after authenticate", async () => {
+  // 1. Seeded initialCatalog skips session/new entirely
+  {
+    const { adapterConn, mockAgentConn } = createDuplexJsonRpcPair();
+    let newCalls = 0;
+    mockAgentConn.onRequest(async (method) => {
+      if (method === "initialize") {
+        return {
+          protocolVersion: 1,
+          agentInfo: { name: "seeded-agent", version: "1.0.0" },
+          agentCapabilities: { loadSession: true, sessionCapabilities: { list: {} } },
+        };
+      }
+      if (method === "session/new") {
+        newCalls += 1;
+        return { sessionId: "unexpected" };
+      }
+      return { sessions: [] };
+    });
+    const adapter = await AcpAgentAdapter.connect(adapterConn, {
+      agentId: "seeded",
+      initialCatalog: {
+        selections: [
+          {
+            id: "model",
+            kind: "single",
+            role: "model",
+            label: "Model",
+            placement: "primary",
+            value: "cached-m1",
+            options: [{ value: "cached-m1", label: "Cached M1" }],
+          },
+        ],
+      },
+    });
+    const res = await adapter.inspectContext({ cwd: os.tmpdir() }, {});
+    assert.equal(newCalls, 0);
+    assert.equal(res.selections[0]?.value, "cached-m1");
+    await adapter.close();
+  }
+
+  // 2. Opening an existing session via session/load teaches inspectContext passively (zero session/new)
+  {
+    const { adapterConn, mockAgentConn } = createDuplexJsonRpcPair();
+    let newCalls = 0;
+    mockAgentConn.onRequest(async (method) => {
+      switch (method) {
+        case "initialize":
+          return {
+            protocolVersion: 1,
+            agentInfo: { name: "passive-agent", version: "1.0.0" },
+            agentCapabilities: { loadSession: true, sessionCapabilities: { list: {} } },
+          };
+        case "session/list":
+          return { sessions: [{ sessionId: "hist_1", cwd: os.tmpdir(), title: "History" }] };
+        case "session/load":
+          return {
+            configOptions: [
+              { id: "model", name: "Model", category: "model", currentValue: "hist-m", options: [{ value: "hist-m", name: "Hist M" }] },
+            ],
+          };
+        case "session/new":
+          newCalls += 1;
+          return { sessionId: "should_not_run" };
+        default:
+          return {};
+      }
+    });
+    const adapter = await AcpAgentAdapter.connect(adapterConn, { agentId: "passive" });
+    await adapter.getSessions({}, {});
+    await adapter.getSnapshot({ session_id: "hist_1" }, {});
+    const res = await adapter.inspectContext({ cwd: os.tmpdir() }, {});
+    assert.equal(newCalls, 0);
+    assert.equal(res.selections.find((s) => s.id === "model")?.value, "hist-m");
+    await adapter.close();
+  }
+
+  // 3. auth_required (-32000) during inspectContext surfaces unauthenticated and re-probes after authenticate
+  {
+    const { adapterConn, mockAgentConn } = createDuplexJsonRpcPair();
+    let authed = false;
+    let newCalls = 0;
+    mockAgentConn.onRequest(async (method) => {
+      switch (method) {
+        case "initialize":
+          return {
+            protocolVersion: 1,
+            agentInfo: { name: "auth-agent", version: "1.0.0" },
+            agentCapabilities: { loadSession: true, sessionCapabilities: { list: {}, delete: {} } },
+            authMethods: [{ id: "login", name: "Sign in" }],
+          };
+        case "authenticate":
+          authed = true;
+          return {};
+        case "session/new":
+          newCalls += 1;
+          if (!authed) {
+            throw new JsonRpcRemoteError({ code: -32000, message: "Authentication required" });
+          }
+          return {
+            sessionId: `authed_${newCalls}`,
+            configOptions: [
+              { id: "model", name: "Model", category: "model", currentValue: "post-auth", options: [{ value: "post-auth", name: "Post Auth" }] },
+            ],
+          };
+        case "session/delete":
+          return {};
+        default:
+          return {};
+      }
+    });
+    const adapter = await AcpAgentAdapter.connect(adapterConn, { agentId: "auth-acp", probeSettleMs: 0 });
+    await assert.rejects(
+      () => adapter.inspectContext({ cwd: os.tmpdir() }, {}),
+      (err: unknown) => (err as { code?: string })?.code === "unauthenticated",
+    );
+    await adapter.authenticate({ method_id: "login" }, {});
+    const res = await adapter.inspectContext({ cwd: os.tmpdir() }, {});
+    assert.equal(res.selections.find((s) => s.id === "model")?.value, "post-auth");
+    await adapter.close();
+  }
+});

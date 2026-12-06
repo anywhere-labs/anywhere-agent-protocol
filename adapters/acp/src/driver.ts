@@ -9,6 +9,7 @@ import type {
 
 export interface AcpDriverCapabilities {
   supportsList: boolean;
+  supportsClose: boolean;
   supportsDelete: boolean;
   supportsRename: boolean;
   supportsFork: boolean;
@@ -57,6 +58,7 @@ export interface AcpVersionDriver {
     signal?: AbortSignal,
   ): Promise<{ setup: AcpSessionSetupResult; resumed: boolean }>;
   attachSession(sessionId: string, cwd: string, signal?: AbortSignal): Promise<AcpSessionSetupResult>;
+  closeSession(sessionId: string, signal?: AbortSignal): Promise<void>;
   deleteSession(sessionId: string, signal?: AbortSignal): Promise<void>;
   renameSession(sessionId: string, title: string, signal?: AbortSignal): Promise<void>;
   forkSession(sessionId: string, cwd: string, signal?: AbortSignal): Promise<{ sessionId: string; setup: AcpSessionSetupResult }>;

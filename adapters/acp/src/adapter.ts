@@ -11,6 +11,7 @@ import {
   type AgentsWatchEvent,
   type AuthenticateResult,
   type CallOptions,
+  type Command,
   type CommandInvocation,
   type ContentPart,
   type CreateSessionRequest,
@@ -40,6 +41,7 @@ import type {
   AcpRequestPermissionParams,
   AcpSessionConfigOption,
   AcpSessionModeState,
+  AcpSessionModelState,
   AcpSessionSetupResult,
   AcpSessionUpdate,
   AcpSessionUpdateNotificationParams,
@@ -122,6 +124,7 @@ interface ManagedSessionState {
   running: boolean;
   configOptions: AcpSessionConfigOption[];
   legacyModes: AcpSessionModeState | null;
+  legacyModels: AcpSessionModelState | null;
   activeTurn: ManagedTurnAccumulator | null;
   subagentTurns: Map<ID, ManagedTurnAccumulator>;
   terminals: Map<string, ManagedTerminalState>;
@@ -131,6 +134,104 @@ interface PendingReverseInteraction {
   sessionId: ID;
   kind: "permission" | "elicitation";
   resolveRpc: (result: unknown) => void;
+}
+
+interface DraftSessionState {
+  sessionId: ID;
+  cwd: string;
+  setup: AcpSessionSetupResult;
+  configOptions: AcpSessionConfigOption[];
+  legacyModes: AcpSessionModeState | null;
+  legacyModels: AcpSessionModelState | null;
+  commands: Command[];
+}
+
+function isPermissionLikeSelection(sel: Pick<Selection, "id" | "role">): boolean {
+  return (
+    sel.role === "mode" ||
+    sel.role === "permission" ||
+    sel.role === "sandbox" ||
+    sel.id === "mode" ||
+    sel.id === "permission" ||
+    sel.id === "sandbox"
+  );
+}
+
+function cloneSelection(sel: Selection): Selection {
+  return {
+    ...sel,
+    ...(sel.options ? { options: sel.options.map((o) => ({ ...o })) } : {}),
+    ...(sel.values ? { values: [...sel.values] } : {}),
+    ...(sel.ext ? { ext: { ...sel.ext } } : {}),
+  };
+}
+
+function cloneSelections(list: readonly Selection[]): Selection[] {
+  return list.map(cloneSelection);
+}
+
+function cloneCommands(list: readonly Command[]): Command[] {
+  return list.map((c) => ({ ...c, ...(c.args ? { args: { ...c.args } } : {}) }));
+}
+
+function valueFitsSelection(sel: Selection, value: SelectionValue): boolean {
+  if (sel.kind === "toggle") return typeof value === "boolean";
+  if (sel.kind === "multi") {
+    return (
+      Array.isArray(value) &&
+      (sel.options === undefined || value.every((v) => sel.options!.some((o) => o.value === v)))
+    );
+  }
+  return typeof value === "string" && (sel.options === undefined || sel.options.some((o) => o.value === value));
+}
+
+function withSelectionValue(sel: Selection, value: SelectionValue): Selection {
+  if (sel.kind === "multi") return { ...cloneSelection(sel), values: [...(value as string[])] };
+  return { ...cloneSelection(sel), value: value as string | boolean };
+}
+
+function applyDraftSelections(
+  selections: readonly Selection[],
+  draft?: Record<string, SelectionValue>,
+): Selection[] {
+  if (!draft || Object.keys(draft).length === 0) return cloneSelections(selections);
+  return selections.map((sel) => {
+    const wanted = draft[sel.id];
+    if (wanted !== undefined && valueFitsSelection(sel, wanted)) {
+      return withSelectionValue(sel, wanted);
+    }
+    return cloneSelection(sel);
+  });
+}
+
+function isSetupRelevantUpdate(update: AcpSessionUpdate): boolean {
+  return (
+    update.sessionUpdate === "config_option_update" ||
+    update.sessionUpdate === "current_mode_update" ||
+    update.sessionUpdate === "current_model_update" ||
+    update.sessionUpdate === "available_commands_update"
+  );
+}
+
+function awaitWithAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return promise;
+  if (signal.aborted) {
+    return Promise.reject(new AapError("cancelled", "Operation cancelled"));
+  }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(new AapError("cancelled", "Operation cancelled"));
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (val) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(val);
+      },
+      (err) => {
+        signal.removeEventListener("abort", onAbort);
+        reject(err);
+      },
+    );
+  });
 }
 
 function tryCanonicalizeCwd(cwd: string): string {
@@ -200,6 +301,20 @@ export interface AcpAdapterOptions {
   preferredVersion?: "auto" | 1 | 2;
   strictHardGate?: boolean;
   clientInfo?: AcpImplementationInfo;
+  /**
+   * Previously cached selections/commands (for example from a host's persistent `agent_caps` cache).
+   * When seeded with non-empty selections, `inspectContext()` returns them immediately without
+   * issuing a `session/new` probe.
+   */
+  initialCatalog?: {
+    selections?: readonly Selection[];
+    commands?: readonly Command[];
+  };
+  /**
+   * Brief window (ms) after a cold `session/new` probe to collect asynchronous trailing
+   * `available_commands_update` / `config_option_update` notifications. Default: 60ms.
+   */
+  probeSettleMs?: number;
 }
 
 /**
@@ -220,6 +335,17 @@ export class AcpAgentAdapter implements AapHandler {
   private readonly managedSessions = new Map<ID, ManagedSessionState>();
   private readonly subagentParentMap = new Map<ID, ID>(); // subagentSessionId -> parentSessionId
   private readonly pendingInteractions = new Map<ID, PendingReverseInteraction>();
+  private catalogObserved = false;
+  private observedSelections: Selection[] = [];
+  private observedCommands: Command[] = [];
+  private draftSession: DraftSessionState | null = null;
+  private activeProbeSession: DraftSessionState | null = null;
+  private activeProbeNotify: (() => void) | null = null;
+  private probingCount = 0;
+  private readonly preSetupUpdates = new Map<ID, AcpSessionUpdate[]>();
+  private readonly hiddenProbeSessionIds = new Set<ID>();
+  private catalogProbeInflight: Promise<void> | null = null;
+  private readonly probeSettleMs: number;
 
   private constructor(
     private readonly rpc: AcpJsonRpcConnection,
@@ -228,6 +354,14 @@ export class AcpAgentAdapter implements AapHandler {
     this.agentId = options.agentId ?? "acp";
     this.agentTitle = options.agentTitle;
     this.defaultCwd = tryCanonicalizeCwd(options.defaultCwd ?? process.cwd());
+    this.probeSettleMs = Math.max(0, options.probeSettleMs ?? 60);
+    if (options.initialCatalog) {
+      this.recordObservedCatalog(
+        options.initialCatalog.selections ?? [],
+        options.initialCatalog.commands,
+        "initial",
+      );
+    }
 
     this.rpc.onNotification((method, params) => {
       if (method === "session/update") {
@@ -377,6 +511,7 @@ export class AcpAgentAdapter implements AapHandler {
         running: false,
         configOptions: [],
         legacyModes: null,
+        legacyModels: null,
         activeTurn: null,
         subagentTurns: new Map(),
         terminals: new Map(),
@@ -415,11 +550,211 @@ export class AcpAgentAdapter implements AapHandler {
     return st;
   }
 
-  private applySetupToSession(st: ManagedSessionState, setup: AcpSessionSetupResult): void {
+  private recordObservedCatalog(
+    selections: readonly Selection[],
+    commands: readonly Command[] | undefined,
+    source: "initial" | "new" | "existing",
+  ): void {
+    if (source === "new") {
+      this.catalogObserved = true;
+      if (selections.length > 0) {
+        this.observedSelections = cloneSelections(selections);
+      }
+      if (commands && commands.length > 0) {
+        this.observedCommands = cloneCommands(commands);
+      }
+      return;
+    }
+
+    if (source === "initial") {
+      if (selections.length > 0) {
+        this.observedSelections = cloneSelections(selections);
+        this.catalogObserved = true;
+      }
+      if (commands && commands.length > 0) {
+        this.observedCommands = cloneCommands(commands);
+      }
+      return;
+    }
+
+    // `existing`: learn passively from hydrated sessions / live updates without overwriting
+    // an already-observed authoritative default permission mode with a historical session override.
+    if (selections.length > 0) {
+      this.catalogObserved = true;
+      const previous = this.observedSelections;
+      this.observedSelections = selections.map((nextSel) => {
+        if (isPermissionLikeSelection(nextSel)) {
+          const prevSel = previous.find((p) => p.id === nextSel.id);
+          const prevVal = prevSel?.kind === "multi" ? prevSel.values : prevSel?.value;
+          if (prevVal !== undefined && valueFitsSelection(nextSel, prevVal)) {
+            return withSelectionValue(nextSel, prevVal);
+          }
+        }
+        return cloneSelection(nextSel);
+      });
+    }
+    if (commands && commands.length > 0) {
+      this.observedCommands = cloneCommands(commands);
+    }
+  }
+
+  private applyUpdateToDraft(draft: DraftSessionState, update: AcpSessionUpdate): boolean {
+    switch (update.sessionUpdate) {
+      case "config_option_update": {
+        draft.configOptions = [...update.configOptions];
+        const selections = mapAcpSelections(draft.configOptions, draft.legacyModes, draft.legacyModels);
+        this.recordObservedCatalog(selections, undefined, "new");
+        return true;
+      }
+      case "current_mode_update": {
+        if (draft.legacyModes) {
+          draft.legacyModes = { ...draft.legacyModes, currentModeId: update.currentModeId };
+          const selections = mapAcpSelections(draft.configOptions, draft.legacyModes, draft.legacyModels);
+          this.recordObservedCatalog(selections, undefined, "new");
+          return true;
+        }
+        return false;
+      }
+      case "current_model_update": {
+        if (draft.legacyModels) {
+          draft.legacyModels = { ...draft.legacyModels, currentModelId: update.currentModelId };
+          const selections = mapAcpSelections(draft.configOptions, draft.legacyModes, draft.legacyModels);
+          this.recordObservedCatalog(selections, undefined, "new");
+          return true;
+        }
+        return false;
+      }
+      case "available_commands_update": {
+        draft.commands = mapAcpCommands(update.availableCommands);
+        this.recordObservedCatalog([], draft.commands, "new");
+        return true;
+      }
+      default:
+        return false;
+    }
+  }
+
+  private async disposeDraftSession(draft: DraftSessionState, timeoutMs = 3_000): Promise<void> {
+    this.hiddenProbeSessionIds.add(draft.sessionId);
+    if (!this.driver) return;
+    if (this.driver.capabilities.supportsDelete) {
+      try {
+        await this.driver.deleteSession(draft.sessionId, AbortSignal.timeout(timeoutMs));
+        return;
+      } catch {
+        // Fall through to best-effort close if delete fails.
+      }
+    }
+    if (this.driver.capabilities.supportsClose) {
+      await this.driver.closeSession(draft.sessionId, AbortSignal.timeout(timeoutMs)).catch(() => undefined);
+    }
+  }
+
+  private ensureCatalogProbed(cwd: string, signal?: AbortSignal): Promise<void> {
+    if (!this.catalogProbeInflight) {
+      this.catalogProbeInflight = this.runCatalogProbe(cwd).finally(() => {
+        this.catalogProbeInflight = null;
+      });
+    }
+    return awaitWithAbort(this.catalogProbeInflight, signal);
+  }
+
+  private async runCatalogProbe(cwd: string): Promise<void> {
+    this.probingCount += 1;
+    try {
+      let created: { sessionId: string; setup: AcpSessionSetupResult };
+      try {
+        created = await this.driver.newSession(cwd, AbortSignal.timeout(30_000));
+      } catch (err) {
+        const domainErr = classifyAcpDomainError(err);
+        if (domainErr.code === "auth_required") {
+          this.authenticated = false;
+          this.syncAgentDescriptor();
+          throw new AapError("unauthenticated", domainErr.message);
+        }
+        throw acpErrorToAapError(err);
+      }
+
+      const probe: DraftSessionState = {
+        sessionId: created.sessionId,
+        cwd,
+        setup: created.setup,
+        configOptions: created.setup.configOptions ? [...created.setup.configOptions] : [],
+        legacyModes: created.setup.modes ?? null,
+        legacyModels: created.setup.models ?? null,
+        commands: created.setup.availableCommands ? mapAcpCommands(created.setup.availableCommands) : [],
+      };
+
+      const buffered = this.preSetupUpdates.get(created.sessionId);
+      if (buffered) {
+        this.preSetupUpdates.delete(created.sessionId);
+        for (const u of buffered) {
+          this.applyUpdateToDraft(probe, u);
+        }
+      }
+
+      this.activeProbeSession = probe;
+      try {
+        const initialSelections = mapAcpSelections(probe.configOptions, probe.legacyModes, probe.legacyModels);
+        const needsSettle =
+          this.probeSettleMs > 0 && (initialSelections.length === 0 || probe.commands.length === 0);
+        if (needsSettle) {
+          const waitMs =
+            initialSelections.length === 0 ? Math.min(this.probeSettleMs * 4, 250) : this.probeSettleMs;
+          await new Promise<void>((resolve) => {
+            let done = false;
+            const finish = () => {
+              if (done) return;
+              done = true;
+              clearTimeout(timer);
+              if (this.activeProbeNotify === onUpdate) this.activeProbeNotify = null;
+              resolve();
+            };
+            const onUpdate = () => {
+              const curSel = mapAcpSelections(probe.configOptions, probe.legacyModes, probe.legacyModels);
+              if (curSel.length > 0 && probe.commands.length > 0) finish();
+            };
+            this.activeProbeNotify = onUpdate;
+            const timer = setTimeout(finish, waitMs);
+            timer.unref?.();
+          });
+        }
+      } finally {
+        if (this.activeProbeSession === probe) this.activeProbeSession = null;
+        this.activeProbeNotify = null;
+      }
+
+      const selections = mapAcpSelections(probe.configOptions, probe.legacyModes, probe.legacyModels);
+      this.recordObservedCatalog(selections, probe.commands, "new");
+
+      if (this.driver.capabilities.supportsDelete) {
+        await this.disposeDraftSession(probe, 5_000);
+      } else if (!this.draftSession) {
+        this.draftSession = probe;
+      } else {
+        await this.disposeDraftSession(probe, 3_000);
+      }
+    } finally {
+      this.probingCount = Math.max(0, this.probingCount - 1);
+      if (this.probingCount === 0) {
+        this.preSetupUpdates.clear();
+      }
+    }
+  }
+
+  private applySetupToSession(
+    st: ManagedSessionState,
+    setup: AcpSessionSetupResult,
+    source: "new" | "existing" = "existing",
+  ): void {
     if (setup.configOptions) st.configOptions = [...setup.configOptions];
     if (setup.modes !== undefined) st.legacyModes = setup.modes ?? null;
-    const selections = mapAcpSelections(st.configOptions, st.legacyModes);
+    if (setup.models !== undefined) st.legacyModels = setup.models ?? null;
+    const selections = mapAcpSelections(st.configOptions, st.legacyModes, st.legacyModels);
     const commands = setup.availableCommands ? mapAcpCommands(setup.availableCommands) : undefined;
+    if (selections.length > 0 || (commands && commands.length > 0)) {
+      this.recordObservedCatalog(selections, commands, source);
+    }
 
     this.engine.updateSession(st.sessionId, (cur) => ({
       ...cur,
@@ -623,7 +958,26 @@ export class AcpAgentAdapter implements AapHandler {
     }
 
     const st = this.managedSessions.get(params.sessionId);
-    if (!st) return;
+    if (!st) {
+      if (this.activeProbeSession && this.activeProbeSession.sessionId === params.sessionId) {
+        if (this.applyUpdateToDraft(this.activeProbeSession, params.update)) {
+          this.activeProbeNotify?.();
+        }
+        return;
+      }
+      if (this.draftSession && this.draftSession.sessionId === params.sessionId) {
+        this.applyUpdateToDraft(this.draftSession, params.update);
+        return;
+      }
+      if (this.probingCount > 0 && isSetupRelevantUpdate(params.update)) {
+        const list = this.preSetupUpdates.get(params.sessionId) ?? [];
+        if (list.length < 64) {
+          list.push(params.update);
+          this.preSetupUpdates.set(params.sessionId, list);
+        }
+      }
+      return;
+    }
     this.applyUpdateToTarget(st, params.update, undefined);
   }
 
@@ -1214,7 +1568,8 @@ export class AcpAgentAdapter implements AapHandler {
 
       case "config_option_update": {
         st.configOptions = [...update.configOptions];
-        const selections = mapAcpSelections(st.configOptions, st.legacyModes);
+        const selections = mapAcpSelections(st.configOptions, st.legacyModes, st.legacyModels);
+        this.recordObservedCatalog(selections, undefined, "existing");
         this.engine.updateSession(st.sessionId, (cur) => ({ ...cur, selections }));
         break;
       }
@@ -1222,7 +1577,18 @@ export class AcpAgentAdapter implements AapHandler {
       case "current_mode_update": {
         if (st.legacyModes) {
           st.legacyModes = { ...st.legacyModes, currentModeId: update.currentModeId };
-          const selections = mapAcpSelections(st.configOptions, st.legacyModes);
+          const selections = mapAcpSelections(st.configOptions, st.legacyModes, st.legacyModels);
+          this.recordObservedCatalog(selections, undefined, "existing");
+          this.engine.updateSession(st.sessionId, (cur) => ({ ...cur, selections }));
+        }
+        break;
+      }
+
+      case "current_model_update": {
+        if (st.legacyModels) {
+          st.legacyModels = { ...st.legacyModels, currentModelId: update.currentModelId };
+          const selections = mapAcpSelections(st.configOptions, st.legacyModes, st.legacyModels);
+          this.recordObservedCatalog(selections, undefined, "existing");
           this.engine.updateSession(st.sessionId, (cur) => ({ ...cur, selections }));
         }
         break;
@@ -1230,6 +1596,7 @@ export class AcpAgentAdapter implements AapHandler {
 
       case "available_commands_update": {
         const commands = mapAcpCommands(update.availableCommands);
+        this.recordObservedCatalog([], commands, "existing");
         this.engine.updateSession(st.sessionId, (cur) => ({ ...cur, commands }));
         break;
       }
@@ -1534,11 +1901,36 @@ export class AcpAgentAdapter implements AapHandler {
   ): Promise<AuthenticateResult> {
     await this.driver.authenticate(params.method_id, ctx.signal);
     this.authenticated = true;
+    this.catalogObserved = false;
+    this.observedSelections = [];
+    this.observedCommands = [];
+    if (this.draftSession) {
+      const stale = this.draftSession;
+      this.draftSession = null;
+      await this.disposeDraftSession(stale, 2_000);
+    }
     this.syncAgentDescriptor();
     return { status: "authenticated" };
   }
 
-  async inspectContext(params: InspectContextRequest, _ctx: CallOptions): Promise<InspectContextResponse> {
+  async inspectContext(params: InspectContextRequest, ctx: CallOptions): Promise<InspectContextResponse> {
+    const cwd = params.cwd ? tryCanonicalizeCwd(params.cwd) : this.defaultCwd;
+    if (!this.catalogObserved) {
+      await this.ensureCatalogProbed(cwd, ctx.signal);
+    }
+
+    let baseSelections = this.observedSelections;
+    let baseCommands = this.observedCommands;
+    if (this.draftSession && this.draftSession.cwd === cwd) {
+      const draftSelections = mapAcpSelections(
+        this.draftSession.configOptions,
+        this.draftSession.legacyModes,
+        this.draftSession.legacyModels,
+      );
+      if (draftSelections.length > 0) baseSelections = draftSelections;
+      if (this.draftSession.commands.length > 0) baseCommands = this.draftSession.commands;
+    }
+
     return {
       agent: {
         id: this.agentId,
@@ -1547,8 +1939,8 @@ export class AcpAgentAdapter implements AapHandler {
       },
       ...(params.cwd ? { cwd: params.cwd } : {}),
       capabilities: this.buildSessionCapabilities(false),
-      selections: [],
-      commands: [],
+      selections: applyDraftSelections(baseSelections, params.draft_selections),
+      commands: cloneCommands(baseCommands),
     };
   }
 
@@ -1569,6 +1961,9 @@ export class AcpAgentAdapter implements AapHandler {
         );
         nextCursor = listed.nextCursor;
         for (const entry of listed.sessions) {
+          if (entry.sessionId === this.draftSession?.sessionId) continue;
+          if (entry.sessionId === this.activeProbeSession?.sessionId) continue;
+          if (this.hiddenProbeSessionIds.has(entry.sessionId)) continue;
           this.ensureManagedSession(entry.sessionId, {
             cwd: entry.cwd,
             title: entry.title ?? undefined,
@@ -1612,20 +2007,37 @@ export class AcpAgentAdapter implements AapHandler {
 
   async createSession(params: CreateSessionRequest, ctx: CallOptions): Promise<CreateSessionResponse> {
     const cwd = params.cwd ? tryCanonicalizeCwd(params.cwd) : this.defaultCwd;
+    if (this.catalogProbeInflight && !this.driver.capabilities.supportsDelete) {
+      await awaitWithAbort(this.catalogProbeInflight.catch(() => undefined), ctx.signal);
+    }
+
     let sessionId: string;
     let setup: AcpSessionSetupResult;
-    try {
-      const created = await this.driver.newSession(cwd, ctx.signal);
-      sessionId = created.sessionId;
-      setup = created.setup;
-    } catch (err) {
-      const domainErr = classifyAcpDomainError(err);
-      if (domainErr.code === "auth_required") {
-        this.authenticated = false;
-        this.syncAgentDescriptor();
-        throw new AapError("unauthenticated", domainErr.message);
+    let adoptedDraft: DraftSessionState | null = null;
+    if (this.draftSession && this.draftSession.cwd === cwd) {
+      adoptedDraft = this.draftSession;
+      this.draftSession = null;
+      sessionId = adoptedDraft.sessionId;
+      setup = {
+        ...adoptedDraft.setup,
+        configOptions: adoptedDraft.configOptions,
+        modes: adoptedDraft.legacyModes,
+        models: adoptedDraft.legacyModels,
+      };
+    } else {
+      try {
+        const created = await this.driver.newSession(cwd, ctx.signal);
+        sessionId = created.sessionId;
+        setup = created.setup;
+      } catch (err) {
+        const domainErr = classifyAcpDomainError(err);
+        if (domainErr.code === "auth_required") {
+          this.authenticated = false;
+          this.syncAgentDescriptor();
+          throw new AapError("unauthenticated", domainErr.message);
+        }
+        throw acpErrorToAapError(err);
       }
-      throw acpErrorToAapError(err);
     }
 
     const st = this.ensureManagedSession(sessionId, {
@@ -1633,7 +2045,13 @@ export class AcpAgentAdapter implements AapHandler {
       title: params.title ?? setup.title ?? undefined,
       hydrated: true,
     });
-    this.applySetupToSession(st, setup);
+    this.applySetupToSession(st, setup, "new");
+    if (adoptedDraft && adoptedDraft.commands.length > 0 && !setup.availableCommands) {
+      this.engine.updateSession(sessionId, (cur) => ({
+        ...cur,
+        commands: cloneCommands(adoptedDraft!.commands),
+      }));
+    }
     this.engine.setLoadState(sessionId, { state: "ready" });
 
     if (params.selections && Object.keys(params.selections).length > 0) {
@@ -2011,7 +2429,15 @@ export class AcpAgentAdapter implements AapHandler {
   ): Promise<{ selections: Selection[] }> {
     const st = await this.ensureHydrated(params.session_id, ctx.signal);
     await this.ensureResumed(st, ctx.signal);
-    for (const [selId, rawVal] of Object.entries(params.values)) {
+    const orderedEntries = Object.entries(params.values).sort(([aId], [bId]) => {
+      const current = this.engine.getSession(params.session_id).selections;
+      const aSel = current.find((s) => s.id === aId);
+      const bSel = current.find((s) => s.id === bId);
+      const aRank = aSel?.role === "model" || aId === "model" ? 0 : 1;
+      const bRank = bSel?.role === "model" || bId === "model" ? 0 : 1;
+      return aRank - bRank;
+    });
+    for (const [selId, rawVal] of orderedEntries) {
       const currentSelections = this.engine.getSession(params.session_id).selections;
       const targetSel = currentSelections.find((s) => s.id === selId);
       if (!targetSel) {
@@ -2023,18 +2449,25 @@ export class AcpAgentAdapter implements AapHandler {
       } catch (err) {
         throw acpErrorToAapError(err);
       }
-      if (updatedSetup && (updatedSetup.configOptions || updatedSetup.modes || updatedSetup.availableCommands)) {
-        this.applySetupToSession(st, updatedSetup);
+      if (updatedSetup && (updatedSetup.configOptions || updatedSetup.modes || updatedSetup.models || updatedSetup.availableCommands)) {
+        this.applySetupToSession(st, updatedSetup, "existing");
       } else if (targetSel.ext?.["acp/source"] === "legacy_modes" && st.legacyModes) {
         st.legacyModes = { ...st.legacyModes, currentModeId: String(rawVal) };
-        const selections = mapAcpSelections(st.configOptions, st.legacyModes);
+        const selections = mapAcpSelections(st.configOptions, st.legacyModes, st.legacyModels);
+        this.recordObservedCatalog(selections, undefined, "existing");
+        this.engine.updateSession(params.session_id, (cur) => ({ ...cur, selections }));
+      } else if (targetSel.ext?.["acp/source"] === "legacy_models" && st.legacyModels) {
+        st.legacyModels = { ...st.legacyModels, currentModelId: String(rawVal) };
+        const selections = mapAcpSelections(st.configOptions, st.legacyModes, st.legacyModels);
+        this.recordObservedCatalog(selections, undefined, "existing");
         this.engine.updateSession(params.session_id, (cur) => ({ ...cur, selections }));
       } else {
         const nextVal = typeof rawVal === "boolean" ? rawVal : String(rawVal);
         st.configOptions = st.configOptions.map((c) =>
           (c.configId ?? c.id) === selId ? { ...c, currentValue: nextVal } : c,
         );
-        const selections = mapAcpSelections(st.configOptions, st.legacyModes);
+        const selections = mapAcpSelections(st.configOptions, st.legacyModes, st.legacyModels);
+        this.recordObservedCatalog(selections, undefined, "existing");
         this.engine.updateSession(params.session_id, (cur) => ({ ...cur, selections }));
       }
     }
@@ -2099,6 +2532,11 @@ export class AcpAgentAdapter implements AapHandler {
   }
 
   async close(): Promise<void> {
+    if (this.draftSession) {
+      const draft = this.draftSession;
+      this.draftSession = null;
+      await this.disposeDraftSession(draft, 2_000).catch(() => undefined);
+    }
     await this.rpc.close();
   }
 }

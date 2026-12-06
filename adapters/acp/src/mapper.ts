@@ -41,6 +41,7 @@ import type {
   AcpRequestPermissionParams,
   AcpSessionConfigOption,
   AcpSessionModeState,
+  AcpSessionModelState,
   AcpToolCall,
 } from "./acp-types.js";
 
@@ -314,7 +315,16 @@ function inferSelectionRole(opt: AcpSessionConfigOption): string {
   const cat = (opt.category ?? "").toLowerCase();
   const id = (resolveConfigOptionId(opt) ?? "").toLowerCase();
   if (cat === "model" || id === "model") return "model";
-  if (cat === "thought_level" || id.includes("effort") || id.includes("thinking")) return "effort";
+  if (
+    cat === "thought_level" ||
+    cat === "reasoning" ||
+    id.includes("effort") ||
+    id.includes("thinking") ||
+    id.includes("thought") ||
+    id.includes("reasoning")
+  ) {
+    return "effort";
+  }
   if (cat === "permission" || id.includes("permission") || id.includes("approval")) return "permission";
   if (id.includes("sandbox")) return "sandbox";
   if (cat === "mode" || id === "mode") return "mode";
@@ -340,6 +350,7 @@ function isGroupOption(entry: AcpConfigSelectOption | AcpConfigSelectGroup): ent
 export function mapAcpSelections(
   configOptions: readonly AcpSessionConfigOption[] | null | undefined,
   legacyModes?: AcpSessionModeState | null,
+  legacyModels?: AcpSessionModelState | null,
 ): Selection[] {
   const selections: Selection[] = [];
 
@@ -399,8 +410,36 @@ export function mapAcpSelections(
     }
   }
 
+  // Legacy ACP v1 models fallback if not already covered by a `model` configOption
+  if (
+    legacyModels &&
+    Array.isArray(legacyModels.availableModels) &&
+    legacyModels.availableModels.length > 0 &&
+    !selections.some((s) => s.id === "model" || s.role === "model")
+  ) {
+    selections.push({
+      id: "model",
+      kind: "single",
+      role: "model",
+      label: "Model",
+      placement: "primary",
+      value: legacyModels.currentModelId,
+      options: legacyModels.availableModels.map((m) => ({
+        value: m.modelId,
+        label: m.name || m.modelId,
+        ...(m.description ? { description: m.description } : {}),
+      })),
+      ext: { "acp/source": "legacy_models" },
+    });
+  }
+
   // Legacy ACP v1 modes fallback if not already covered by a `mode` configOption
-  if (legacyModes && !selections.some((s) => s.id === "mode" || s.role === "mode")) {
+  if (
+    legacyModes &&
+    Array.isArray(legacyModes.availableModes) &&
+    legacyModes.availableModes.length > 0 &&
+    !selections.some((s) => s.id === "mode" || s.role === "mode")
+  ) {
     selections.push({
       id: "mode",
       kind: "single",
