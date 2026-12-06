@@ -747,6 +747,108 @@ describe('ClaudeAgentAdapter — turn completion status & delayed result fallbac
     assert.equal(snap.session.status, 'idle');
     assert.equal(snap.turns[0]?.status, 'completed');
   });
+
+  it('syncs effort selection after a successful /effort slash command and preserves local_command output on transcript reload', async () => {
+    const configRoot = realpathSync(mkdtempSync(path.join(os.tmpdir(), 'claude-config-')));
+    cleanups.push(() => rmSync(configRoot, { recursive: true, force: true }));
+    const h = await setup({ claudeConfigDir: configRoot });
+    const capturedContents: unknown[] = [];
+    h.fake.handler = async (q, user) => {
+      const content = (user as { message?: { content?: unknown } }).message?.content;
+      capturedContents.push(content);
+      const firstText = Array.isArray(content) && content[0] && typeof (content[0] as { text?: unknown }).text === 'string'
+        ? (content[0] as { text: string }).text
+        : '';
+      if (firstText === '/effort low') {
+        q.emit({
+          type: 'assistant',
+          uuid: 'a-eff-ok',
+          parent_tool_use_id: null,
+          message: {
+            id: 'm-eff-ok',
+            content: [{ type: 'text', text: 'Set effort level to low (this session only)' }],
+          },
+          local_command_run: { command: 'effort', args: 'low' },
+        });
+      } else {
+        q.emit({
+          type: 'assistant',
+          uuid: 'a-eff-err',
+          parent_tool_use_id: null,
+          message: {
+            id: 'm-eff-err',
+            content: [{ type: 'text', text: 'Invalid argument: bogus. Valid options are: low, high' }],
+          },
+          local_command_run: { command: 'effort', args: 'bogus' },
+        });
+      }
+      q.emit({ type: 'result', subtype: 'success', is_error: false });
+    };
+
+    const { session } = await h.adapter.createSession({ cwd: h.cwd, selections: { effort: 'high' } }, ctx);
+    await h.adapter.send(
+      {
+        session_id: session.id,
+        client_msg_id: 'c-eff-ok',
+        parts: [],
+        command: { id: 'effort', name: 'effort', args: 'low' },
+      },
+      ctx,
+    );
+    const afterOk = await idle(h, session.id);
+    assert.deepEqual(capturedContents[0], [{ type: 'text', text: '/effort low' }]);
+    assert.equal(afterOk.session.selections.find((s) => s.id === 'effort')?.value, 'low');
+
+    await h.adapter.send(
+      {
+        session_id: session.id,
+        client_msg_id: 'c-eff-err',
+        parts: [],
+        command: { id: 'effort', name: 'effort', args: 'bogus' },
+      },
+      ctx,
+    );
+    const afterErr = await idle(h, session.id);
+    assert.equal(afterErr.session.selections.find((s) => s.id === 'effort')?.value, 'low');
+
+    // Now verify JSONL transcript hydration keeps `<local-command-stdout>` from `system/local_command` records.
+    const projectDir = path.join(configRoot, 'projects', '-local-cmd-proj');
+    mkdirSync(projectDir, { recursive: true });
+    writeFileSync(
+      path.join(projectDir, 's-local-cmd.jsonl'),
+      [
+        JSON.stringify({
+          type: 'user',
+          uuid: 'u-cmd',
+          parentUuid: null,
+          isSidechain: false,
+          message: {
+            role: 'user',
+            content: '<command-name>/effort</command-name>\n<command-message>effort</command-message>\n<command-args>low</command-args>',
+          },
+        }),
+        JSON.stringify({
+          type: 'system',
+          subtype: 'local_command',
+          uuid: 'sys-cmd',
+          parentUuid: 'u-cmd',
+          isSidechain: false,
+          content: '<local-command-stdout>Set effort level to low (this session only)</local-command-stdout>',
+        }),
+      ].join('\n') + '\n',
+      'utf8',
+    );
+    await addDisk(h, { id: 's-local-cmd', cwd: h.cwd, messages: [] });
+    const reloaded = await snapshot(h, 's-local-cmd');
+    assert.equal(reloaded.turns.length, 1);
+    assert.equal(reloaded.turns[0]?.items.length, 2);
+    assert.deepEqual(reloaded.turns[0]?.items[0]?.type === 'user' ? reloaded.turns[0]?.items[0]?.parts : [], [
+      { type: 'text', text: '/effort low' },
+    ]);
+    assert.deepEqual(reloaded.turns[0]?.items[1]?.type === 'message' ? reloaded.turns[0]?.items[1]?.parts : [], [
+      { type: 'text', text: 'Set effort level to low (this session only)' },
+    ]);
+  });
 });
 
 

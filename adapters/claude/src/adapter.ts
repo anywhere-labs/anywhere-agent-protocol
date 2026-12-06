@@ -248,6 +248,12 @@ interface TranscriptRecord {
   isCompactSummary?: boolean;
   parent_tool_use_id?: string | null;
   message?: unknown;
+  content?: unknown;
+}
+
+function isTimelineRecord(rec: TranscriptRecord): boolean {
+  if (rec.isSidechain === true || typeof rec.uuid !== "string") return false;
+  return rec.type === "user" || rec.type === "assistant" || (rec.type === "system" && rec.subtype === "local_command");
 }
 
 /**
@@ -261,7 +267,7 @@ function transcriptMessages(records: TranscriptRecord[]): TranscriptRecord[] {
   let cur: TranscriptRecord | undefined;
   for (let i = records.length - 1; i >= 0; i -= 1) {
     const rec = records[i]!;
-    if ((rec.type === "user" || rec.type === "assistant") && rec.isSidechain !== true && typeof rec.uuid === "string") {
+    if (isTimelineRecord(rec)) {
       cur = rec;
       break;
     }
@@ -270,7 +276,7 @@ function transcriptMessages(records: TranscriptRecord[]): TranscriptRecord[] {
   const seen = new Set<string>();
   while (cur && typeof cur.uuid === "string" && !seen.has(cur.uuid)) {
     seen.add(cur.uuid);
-    if ((cur.type === "user" || cur.type === "assistant") && cur.isSidechain !== true) out.push(cur);
+    if (isTimelineRecord(cur)) out.push(cur);
     const next = cur.parentUuid ?? cur.logicalParentUuid;
     cur = typeof next === "string" ? byUuid.get(next) : undefined;
   }
@@ -757,6 +763,16 @@ export class ClaudeAgentAdapter implements AapHandler {
       for (const rec of transcriptMessages(records)) {
         if (typeof rec.uuid !== "string" || seen.has(rec.uuid)) continue;
         seen.add(rec.uuid);
+        if (rec.type === "system" && rec.subtype === "local_command") {
+          out.push({
+            type: "system",
+            subtype: "local_command",
+            uuid: rec.uuid,
+            message: { content: rec.content },
+            parent_tool_use_id: typeof rec.parent_tool_use_id === "string" ? rec.parent_tool_use_id : null,
+          });
+          continue;
+        }
         const content = isRec(rec.message) ? rec.message.content : undefined;
         const compact = rec.isCompactSummary === true || compactSummaryText(content) !== null;
         out.push({
@@ -2140,6 +2156,22 @@ export class ClaudeAgentAdapter implements AapHandler {
       }
     });
     if (!parent && st.turn) st.lastUuid.set(st.turn.id, uuid);
+    const localCmd = isRec(m.local_command_run) ? m.local_command_run : null;
+    if (!parent && localCmd?.command === "effort" && typeof localCmd.args === "string") {
+      const reply = content
+        .flatMap((b) => (isRec(b) && b.type === "text" && typeof b.text === "string" ? [b.text] : []))
+        .join("\n")
+        .trim();
+      if (!/^invalid argument\b/iu.test(reply)) {
+        const wanted = localCmd.args.trim().toLowerCase();
+        const allowed = this.selectionsFor(st).find((s) => s.id === "effort")?.options ?? [];
+        const matched = allowed.find((o) => o.value.toLowerCase() === wanted);
+        if (matched && matched.value !== st.effort) {
+          st.effort = matched.value;
+          this.syncHeader(st);
+        }
+      }
+    }
   }
 
   protected onUser(st: SessionState, m: Record<string, unknown>): void {

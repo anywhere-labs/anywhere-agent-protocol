@@ -326,7 +326,23 @@ export async function partsToClaudeContent(parts: readonly ContentPart[], comman
 
 const COMMAND_NAME_RE = /<command-name>([\s\S]*?)<\/command-name>/u;
 const COMMAND_ARGS_RE = /<command-args>([\s\S]*?)<\/command-args>/u;
+const LOCAL_CMD_OUT_RE = /<local-command-(?:stdout|stderr)>([\s\S]*?)<\/local-command-(?:stdout|stderr)>/gu;
 const HIDDEN_USER_RE = /^\s*<(local-command-caveat|local-command-stdout|local-command-stderr|system-reminder|task-notification|bash-stdout|bash-stderr)>/u;
+
+/** Extracts visible output from a stored Claude `system/local_command` record (e.g. `<local-command-stdout>...</local-command-stdout>`). */
+export function localCommandOutputText(content: unknown): string | null {
+  const raw =
+    typeof content === "string"
+      ? content
+      : Array.isArray(content)
+        ? content.flatMap((b) => (isRec(b) && b.type === "text" && typeof b.text === "string" ? [b.text] : [])).join("\n")
+        : "";
+  if (!raw.trim()) return null;
+  const matches = [...raw.matchAll(LOCAL_CMD_OUT_RE)].map((m) => m[1]!.trim()).filter(Boolean);
+  if (matches.length > 0) return matches.join("\n\n");
+  if (/<local-command-(?:stdout|stderr)>/u.test(raw)) return null;
+  return raw.trim();
+}
 
 /** What a stored user message shows as: `null` for bookkeeping entries the CLI wrote on the user's behalf. */
 export function userTextToParts(content: unknown): ContentPart[] | null {
@@ -368,6 +384,7 @@ export function compactSummaryText(content: unknown): string | null {
 
 export interface HistoryMessage {
   type: "user" | "assistant" | "system";
+  subtype?: string;
   uuid: string;
   message: unknown;
   parent_tool_use_id: string | null;
@@ -469,6 +486,12 @@ export function buildHistory(messages: readonly HistoryMessage[], at: string): B
           }
         }
       });
+    } else if (msg.type === "system" && msg.subtype === "local_command") {
+      const text = localCommandOutputText(content);
+      if (text) {
+        cur ??= open(msg.uuid);
+        cur.items.push({ id: `m_${msg.uuid}`, seq: cur.items.length, type: "message", parts: [{ type: "text", text }] });
+      }
     }
     if (cur && msg.type !== "system") (cur.ext as Rec)["claude/last_uuid"] = msg.uuid;
   }
