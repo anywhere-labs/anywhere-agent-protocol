@@ -664,6 +664,8 @@ export interface TranscriptCheckpoint {
   userTurnIndex: number;
   /** Cleaned text of the preceding USER_INPUT turn, if any. */
   precedingUserText?: string;
+  /** Cleaned text of the next non-empty USER_INPUT turn after this checkpoint, if any. */
+  followingUserText?: string;
   createdAt?: string;
   summary?: string;
 }
@@ -750,6 +752,7 @@ export function parseTranscriptJsonl(rawJsonl: string, fallbackTimestamp = new D
   let pendingTools: Array<{ item: ToolItem; isSubagent: boolean; role?: string; typeName?: string }> = [];
   let lastModel: string | undefined;
   let userTurnIndex = -1;
+  let lastUserStepIndex: number | null = null;
   let lastUserText: string | undefined;
 
   const ensureTurn = (startedAt: string): Turn => {
@@ -788,7 +791,30 @@ export function parseTranscriptJsonl(rawJsonl: string, fallbackTimestamp = new D
     if (step.type === "USER_INPUT") {
       const text = cleanUserRequestWrapper(typeof step.content === "string" ? step.content : "");
       if (!text) continue;
+      // Antigravity appends a second USER_INPUT line with the same `step_index` when a queued
+      // prompt is edited in place. Update the active user turn instead of double-counting it.
+      if (typeof step.step_index === "number" && lastUserStepIndex === step.step_index && currentTurn) {
+        const firstUser = currentTurn.items.find((it) => it.type === "user");
+        if (firstUser && firstUser.type === "user") {
+          firstUser.parts = [{ type: "text", text }];
+        }
+        for (let i = checkpoints.length - 1; i >= 0; i--) {
+          const cp = checkpoints[i]!;
+          if (cp.userTurnIndex === userTurnIndex - 1 && cp.followingUserText === lastUserText) {
+            cp.followingUserText = text;
+          } else {
+            break;
+          }
+        }
+        lastUserText = text;
+        currentTurn.ended_at = ts;
+        continue;
+      }
+      for (let i = checkpoints.length - 1; i >= 0 && checkpoints[i]!.followingUserText === undefined; i--) {
+        checkpoints[i]!.followingUserText = text;
+      }
       userTurnIndex += 1;
+      lastUserStepIndex = typeof step.step_index === "number" ? step.step_index : null;
       lastUserText = text;
       if (currentTurn) {
         currentTurn.ended_at = currentTurn.ended_at ?? ts;

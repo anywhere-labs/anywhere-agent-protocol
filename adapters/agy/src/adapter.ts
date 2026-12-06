@@ -205,6 +205,45 @@ function isCompactUserItem(item: Turn["items"][number] | undefined): boolean {
   return text.length > 0 && isCompactUserText(text);
 }
 
+function normalizeCompactionMatchText(text: string | undefined): string {
+  if (!text) return "";
+  return text
+    .replace(/@\[[^\]]+\]/gu, " ")
+    .replace(/\s+/gu, " ")
+    .trim();
+}
+
+function compactionUserTextsMatch(a: string | undefined, b: string | undefined): boolean {
+  const na = normalizeCompactionMatchText(a);
+  const nb = normalizeCompactionMatchText(b);
+  if (!na || !nb) return false;
+  if (na === nb) return true;
+  const minLen = Math.min(na.length, nb.length);
+  return minLen >= 12 && (na.includes(nb) || nb.includes(na));
+}
+
+function extractTurnUserTexts(turn: Turn): string[] {
+  const texts: string[] = [];
+  for (const item of turn.items) {
+    if (item.type !== "user") continue;
+    const text = item.parts
+      .filter((p): p is Extract<ContentPart, { type: "text" }> => p.type === "text")
+      .map((p) => p.text)
+      .join("\n")
+      .trim();
+    if (text) texts.push(text);
+  }
+  if (texts.length > 1) {
+    texts.push(texts.join("\n"));
+  }
+  return texts;
+}
+
+function turnMatchesCompactionUserText(turn: Turn, expected: string | undefined): boolean {
+  if (!expected) return false;
+  return extractTurnUserTexts(turn).some((text) => compactionUserTextsMatch(text, expected));
+}
+
 interface PendingReverseInteraction {
   sessionId: ID;
   kind: "permission" | "elicitation";
@@ -1843,23 +1882,35 @@ export class AgyAgentAdapter implements AapHandler {
     const checkpoints: TranscriptCheckpoint[] = transcript?.checkpoints ?? [];
     const usedCheckpoints = new Set<number>();
 
-    // Index turns that begin with a user message to align with `TranscriptCheckpoint.userTurnIndex`.
+    // Index turns that contain a user message. `transcript.jsonl` is append-only (it retains
+    // rewound attempts and separates steered prompts), whereas `session/load` replays only the
+    // active branch and may merge steered messages into a single turn. Match checkpoints by
+    // chronological user text rather than raw array index so unmatched checkpoints never pile up
+    // on the final turn.
     const userTurns: Turn[] = turns.filter((turn) => turn.items.some((it) => it.type === "user"));
 
     const attachNotice = (turn: Turn, cp?: TranscriptCheckpoint): void => {
-      const existing = turn.items.find((it) => it.type === "notice" && it.kind === "compaction");
-      if (existing) {
-        if (cp?.summary && existing.type === "notice" && !existing.detail) {
+      const noticeId = cp ? `cp_${cp.stepIndex}` : `cmp_${turn.id}`;
+      const existingById = turn.items.find((it) => it.id === noticeId);
+      if (existingById) return;
+      const existing = cp
+        ? undefined
+        : turn.items.find((it) => it.type === "notice" && it.kind === "compaction");
+      if (existing) return;
+      if (cp) {
+        const bareExisting = turn.items.find(
+          (it) => it.type === "notice" && it.kind === "compaction" && !it.detail && it.id.startsWith("cmp_"),
+        );
+        if (bareExisting && bareExisting.type === "notice") {
           this.engine.upsertItem(
             st.sessionId,
             turn.id,
-            { ...existing, detail: cp.summary },
+            { ...bareExisting, ...(cp.summary ? { detail: cp.summary } : {}) },
             { silent: true },
           );
+          return;
         }
-        return;
       }
-      const noticeId = cp ? `cp_${cp.stepIndex}` : `cmp_${turn.id}`;
       const seq = this.engine.allocateItemSeq(st.sessionId, turn.id);
       this.engine.upsertItem(
         st.sessionId,
@@ -1876,23 +1927,19 @@ export class AgyAgentAdapter implements AapHandler {
       );
     };
 
-    // 1. Every replayed `/compact` turn must display a compaction notice.
+    // 1. Every replayed `/compact` turn must display a compaction notice, matched chronologically
+    // to `/compact` checkpoints when `transcript.jsonl` is available.
     for (let uIdx = 0; uIdx < userTurns.length; uIdx++) {
       const turn = userTurns[uIdx]!;
       const firstUser = turn.items.find((it) => it.type === "user");
       if (!isCompactUserItem(firstUser)) continue;
 
-      let matchedIdx = checkpoints.findIndex(
-        (cp, idx) => !usedCheckpoints.has(idx) && cp.userTurnIndex === uIdx,
+      const matchedIdx = checkpoints.findIndex(
+        (cp, idx) =>
+          !usedCheckpoints.has(idx) &&
+          cp.precedingUserText !== undefined &&
+          isCompactUserText(cp.precedingUserText),
       );
-      if (matchedIdx === -1) {
-        matchedIdx = checkpoints.findIndex(
-          (cp, idx) =>
-            !usedCheckpoints.has(idx) &&
-            cp.precedingUserText !== undefined &&
-            isCompactUserText(cp.precedingUserText),
-        );
-      }
       if (matchedIdx >= 0) {
         usedCheckpoints.add(matchedIdx);
         attachNotice(turn, checkpoints[matchedIdx]);
@@ -1901,30 +1948,66 @@ export class AgyAgentAdapter implements AapHandler {
       }
     }
 
-    // 2. Remaining checkpoints (auto-compactions during normal turns) attach to their user turn.
+    // 2. Remaining checkpoints (auto-compactions during normal turns) attach ONLY to their
+    // matched replayed user turn, moving monotonically forward. Never fall back to the last turn.
+    let cursor = 0;
     for (let idx = 0; idx < checkpoints.length; idx++) {
       if (usedCheckpoints.has(idx)) continue;
       const cp = checkpoints[idx]!;
-      const targetTurn =
-        cp.userTurnIndex >= 0 && cp.userTurnIndex < userTurns.length
-          ? userTurns[cp.userTurnIndex]
-          : turns[turns.length - 1];
+      if (cp.precedingUserText !== undefined && isCompactUserText(cp.precedingUserText)) {
+        // Explicit `/compact` not present in the replayed branch — do not attach to another turn.
+        continue;
+      }
+
+      const candidates: number[] = [];
+      if (cp.precedingUserText) {
+        for (let i = cursor; i < userTurns.length; i++) {
+          if (turnMatchesCompactionUserText(userTurns[i]!, cp.precedingUserText)) {
+            candidates.push(i);
+          }
+        }
+      }
+
+      let matchedTurnIdx = -1;
+      if (candidates.length === 1) {
+        matchedTurnIdx = candidates[0]!;
+      } else if (candidates.length > 1) {
+        if (cp.followingUserText) {
+          const byNextTurn = candidates.find(
+            (i) =>
+              i + 1 < userTurns.length &&
+              turnMatchesCompactionUserText(userTurns[i + 1]!, cp.followingUserText),
+          );
+          const bySameTurn =
+            byNextTurn ??
+            candidates.find((i) => turnMatchesCompactionUserText(userTurns[i]!, cp.followingUserText));
+          matchedTurnIdx = bySameTurn ?? candidates[0]!;
+        } else {
+          // Trailing checkpoint with no following user turn: prefer the latest matching turn.
+          matchedTurnIdx = candidates[candidates.length - 1]!;
+        }
+      } else if (
+        cp.followingUserText &&
+        normalizeCompactionMatchText(cp.followingUserText).length >= 8
+      ) {
+        // Fallback when the preceding turn had no matchable text (e.g. image-only prompt):
+        // locate the immediately following replayed user turn and attach to the turn before it.
+        const startNext = Math.max(cursor + 1, 1);
+        for (let j = startNext; j < userTurns.length; j++) {
+          if (turnMatchesCompactionUserText(userTurns[j]!, cp.followingUserText)) {
+            matchedTurnIdx = j - 1;
+            break;
+          }
+        }
+      }
+
+      if (matchedTurnIdx < 0) continue;
+      // Keep cursor at matchedTurnIdx (not +1) so multiple compactions inside one long turn
+      // can still attach to that turn without jumping backward.
+      cursor = matchedTurnIdx;
+      const targetTurn = userTurns[matchedTurnIdx];
       if (!targetTurn) continue;
-      if (targetTurn.items.some((it) => it.id === `cp_${cp.stepIndex}`)) continue;
-      const seq = this.engine.allocateItemSeq(st.sessionId, targetTurn.id);
-      this.engine.upsertItem(
-        st.sessionId,
-        targetTurn.id,
-        {
-          id: `cp_${cp.stepIndex}`,
-          seq,
-          type: "notice",
-          kind: "compaction",
-          title: "Conversation compacted",
-          ...(cp.summary ? { detail: cp.summary } : {}),
-        },
-        { silent: true },
-      );
+      attachNotice(targetTurn, cp);
     }
   }
 

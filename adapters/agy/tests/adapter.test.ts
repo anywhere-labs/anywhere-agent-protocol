@@ -1303,4 +1303,75 @@ describe("AgyAgentAdapter — Local Permissions presets & settings.json sync", (
     assert.ok(followUpUser && followUpUser.type === "user");
     assert.equal(followUpUser.parts[0]?.type === "text" ? followUpUser.parts[0].text : "", "？");
   });
+
+  it("matches auto-compactions by chronological user text and never piles unmatched checkpoints onto the last turn", async () => {
+    const { adapter, fake, geminiDir, cwd } = await setup();
+    const sessionId = "replay-long-compactions";
+    const peer = fake.peerFor("antigravity-cli");
+    const transcriptFile = path.join(geminiDir, "antigravity-cli", "brain", sessionId, ".system_generated", "logs", "transcript.jsonl");
+    mkdirSync(path.dirname(transcriptFile), { recursive: true });
+    const ts = "2026-12-06T21:44:00Z";
+    writeFileSync(
+      transcriptFile,
+      [
+        // Older turns outside session/load's replayed history (or rewound away) with checkpoints.
+        JSON.stringify({ step_index: 1, type: "USER_INPUT", created_at: ts, content: "<USER_REQUEST>\nOld archived prompt 1\n</USER_REQUEST>" }),
+        JSON.stringify({ step_index: 2, type: "CHECKPOINT", created_at: ts, content: "<summary>Old checkpoint 1</summary>" }),
+        JSON.stringify({ step_index: 3, type: "USER_INPUT", created_at: ts, content: "<USER_REQUEST>\nOld archived prompt 2\n</USER_REQUEST>" }),
+        JSON.stringify({ step_index: 4, type: "CHECKPOINT", created_at: ts, content: "<summary>Old checkpoint 2</summary>" }),
+        // Repeated short prompt "继续" before a non-compacted turn, then again before a compacted turn.
+        JSON.stringify({ step_index: 10, type: "USER_INPUT", created_at: ts, content: "<USER_REQUEST>\n继续\n</USER_REQUEST>" }),
+        JSON.stringify({ step_index: 11, type: "PLANNER_RESPONSE", created_at: ts, content: "First continue" }),
+        // Duplicate step_index edit of a queued prompt — must not shift indices or duplicate.
+        JSON.stringify({ step_index: 12, type: "USER_INPUT", created_at: ts, content: "<USER_REQUEST>\n看日志旧版\n</USER_REQUEST>" }),
+        JSON.stringify({ step_index: 12, type: "USER_INPUT", created_at: ts, content: "<USER_REQUEST>\n看日志新版\n</USER_REQUEST>" }),
+        JSON.stringify({ step_index: 13, type: "PLANNER_RESPONSE", created_at: ts, content: "Checked logs" }),
+        JSON.stringify({ step_index: 20, type: "USER_INPUT", created_at: ts, content: "<USER_REQUEST>\n继续\n</USER_REQUEST>" }),
+        JSON.stringify({ step_index: 21, type: "CHECKPOINT", created_at: ts, content: "<summary>Second continue compacted</summary>" }),
+        // Prompt with @[mention] prefix that session/load omits from plain text.
+        JSON.stringify({
+          step_index: 30,
+          type: "USER_INPUT",
+          created_at: ts,
+          content: "<USER_REQUEST>\n@[Repo#910:feat]合并 DSH 支持\n</USER_REQUEST>",
+        }),
+        JSON.stringify({ step_index: 31, type: "CHECKPOINT", created_at: ts, content: "<summary>DSH merge compacted</summary>" }),
+        JSON.stringify({ step_index: 40, type: "USER_INPUT", created_at: ts, content: "<USER_REQUEST>\n别让表格全屏了\n</USER_REQUEST>" }),
+        JSON.stringify({ step_index: 41, type: "PLANNER_RESPONSE", created_at: ts, content: "Disabled fullscreen" }),
+      ].join("\n") + "\n",
+    );
+    mkdirSync(path.join(geminiDir, "antigravity-cli", "conversations"), { recursive: true });
+    writeFileSync(path.join(geminiDir, "antigravity-cli", "conversations", `${sessionId}.pb`), "stub");
+
+    peer.sessionListEntries.push({ sessionId, cwd, title: "Long compacted chat", updatedAt: ts });
+    peer.on("session/load", () => {
+      // session/load replays only the active 5 turns (fewer than transcript.jsonl's USER_INPUT lines).
+      peer.update(sessionId, { sessionUpdate: "user_message_chunk", content: { type: "text", text: "继续" } });
+      peer.update(sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "First continue" } });
+      peer.update(sessionId, { sessionUpdate: "user_message_chunk", content: { type: "text", text: "看日志新版" } });
+      peer.update(sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Checked logs" } });
+      peer.update(sessionId, { sessionUpdate: "user_message_chunk", content: { type: "text", text: "继续" } });
+      peer.update(sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Second continue" } });
+      peer.update(sessionId, { sessionUpdate: "user_message_chunk", content: { type: "text", text: "合并 DSH 支持" } });
+      peer.update(sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Merging PR 910" } });
+      peer.update(sessionId, { sessionUpdate: "user_message_chunk", content: { type: "text", text: "别让表格全屏了" } });
+      peer.update(sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Disabled fullscreen" } });
+      return { sessionId, cwd, title: "Long compacted chat" };
+    });
+
+    const snap = await adapter.getSnapshot({ session_id: sessionId }, ctx);
+    assert.equal(snap.turns.length, 5);
+    const compactionsPerTurn = snap.turns.map((t) =>
+      t.items
+        .filter((it): it is Extract<typeof it, { type: "notice" }> => it.type === "notice" && it.kind === "compaction")
+        .map((it) => it.detail),
+    );
+    assert.deepEqual(compactionsPerTurn, [
+      [],
+      [],
+      ["Second continue compacted"],
+      ["DSH merge compacted"],
+      [],
+    ]);
+  });
 });
