@@ -11,6 +11,7 @@ import {
   classifyAcpLikeDomainError,
   formatSlashCommandLine,
   isWindowsPosixShim,
+  killChildProcessTree,
   mapAcpLikeErrorToAapError,
   mapElicitationFields,
   normalizeCommandName,
@@ -155,6 +156,40 @@ describe("@anywhere-labs/aap/adapters shared primitives", () => {
       assert.equal(fromPlain.args[0], "/d");
       assert.equal(fromPlain.args[1], "/s");
       assert.equal(fromPlain.args[2], "/c");
+
+      // Node.js built-in `npx.cmd` uses `%~dp0` (with NO trailing `%`) -> resolves to node + npx-cli.js!
+      const npxCliJs = path.join(dir, "node_modules", "npm", "bin", "npx-cli.js");
+      mkdirSync(path.dirname(npxCliJs), { recursive: true });
+      writeFileSync(npxCliJs, "// npx cli\n");
+      writeFileSync(
+        path.join(dir, "npx.cmd"),
+        '@ECHO OFF\r\nSET "NPM_PREFIX_NPX_CLI_JS=%~dp0\\node_modules\\npm\\bin\\npx-cli.js"\r\n"%NODE_EXE%" "%NPM_PREFIX_NPX_CLI_JS%" %*\r\n',
+      );
+      const fromNpx = resolveWindowsSpawnCommand("npx", ["-y", "@openma/pi-acp"], {
+        platform: "win32",
+        env: { PATH: dir, PATHEXT: ".COM;.EXE;.BAT;.CMD" },
+        nodeExecPath: "C:\\nvm4w\\nodejs\\node.exe",
+      });
+      assert.deepEqual(fromNpx, {
+        command: "C:\\nvm4w\\nodejs\\node.exe",
+        args: [npxCliJs, "-y", "@openma/pi-acp"],
+      });
+
+      // Stopping a Windows cmd.exe-wrapped agent terminates the full process tree via taskkill /T /F.
+      const calls: Array<{ command: string; args: readonly string[] }> = [];
+      let directKills = 0;
+      killChildProcessTree(
+        { pid: 4242, killed: false, exitCode: null, kill: () => { directKills += 1; return true; } },
+        {
+          platform: "win32",
+          spawnFn: (command, args) => {
+            calls.push({ command, args });
+            return { on: () => undefined };
+          },
+        },
+      );
+      assert.deepEqual(calls, [{ command: "taskkill", args: ["/PID", "4242", "/T", "/F"] }]);
+      assert.equal(directKills, 0);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

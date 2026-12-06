@@ -2,7 +2,7 @@ import { spawn, type ChildProcess } from "node:child_process";
 import * as readline from "node:readline";
 
 import { AapError } from "@anywhere-labs/aap";
-import { resolveWindowsSpawnCommand, sanitizeChildEnv } from "@anywhere-labs/aap/adapters";
+import { killChildProcessTree, resolveWindowsSpawnCommand, sanitizeChildEnv } from "@anywhere-labs/aap/adapters";
 
 export type RpcId = number | string;
 
@@ -114,7 +114,7 @@ export class CodexRpc implements CodexRpcLike {
 
   close(): void {
     this.shutdown("closed");
-    if (!this.child.killed) this.child.kill();
+    if (!this.child.killed) killChildProcessTree(this.child);
   }
 
   private write(message: Record<string, unknown>): void {

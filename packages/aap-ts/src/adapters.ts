@@ -86,9 +86,9 @@ export function resolveWindowsCmdShimToJs(cmdPath: string): string | undefined {
     return undefined;
   }
   const dir = path.dirname(cmdPath);
-  // Matches `"%dp0%\node_modules\...\cli.js"`, `"%~dp0\node_modules\npm\bin\npx-cli.js"`,
-  // `SET "NPX_CLI_JS=%~dp0\..."`, and forward-slash variants.
-  const pattern = /%(?:~)?dp0%[\\/]*([^"\r\n<>|?*]+?\.(?:[cm]?js|tsx?|jsx))/giu;
+  // Matches `"%dp0%\node_modules\...\cli.js"` (npm cmd-shim), `"%~dp0\node_modules\npm\bin\npx-cli.js"`
+  // (Node.js npx.cmd / pnpm / yarn — note `%~dp0` has NO trailing `%`), and forward-slash variants.
+  const pattern = /(?:%dp0%|%~dp0)[\\/]*([^"\r\n<>|?*]+?\.(?:[cm]?js|tsx?|jsx))/giu;
   for (const match of content.matchAll(pattern)) {
     const rawRel = match[1]?.trim();
     if (!rawRel) continue;
@@ -219,6 +219,47 @@ export function resolveWindowsSpawnCommand(
   }
 
   return { command: target, args: [...args] };
+}
+
+/**
+ * Terminates a spawned agent child process and, on Windows, its entire descendant process tree
+ * (`taskkill /PID <pid> /T /F`) so `cmd.exe`-wrapped `.cmd`/`.bat` agents never leak grandchild
+ * processes after `close()` / `stop()`.
+ */
+export function killChildProcessTree(
+  child: Pick<ChildProcess, "pid" | "killed" | "exitCode" | "kill">,
+  options?: {
+    signal?: NodeJS.Signals;
+    platform?: NodeJS.Platform;
+    spawnFn?: (command: string, args: readonly string[], opts: { windowsHide: boolean; stdio: "ignore" }) => { on(event: "error", cb: () => void): unknown };
+  },
+): void {
+  if (child.exitCode !== null) return;
+  const platform = options?.platform ?? process.platform;
+  if (platform === "win32" && typeof child.pid === "number" && child.pid > 0) {
+    const runSpawn = options?.spawnFn ?? ((cmd, args, opts) => spawn(cmd, [...args], opts));
+    try {
+      const killer = runSpawn("taskkill", ["/PID", String(child.pid), "/T", "/F"], {
+        windowsHide: true,
+        stdio: "ignore",
+      });
+      killer.on("error", () => {
+        try {
+          if (!child.killed) child.kill();
+        } catch {
+          // ignore
+        }
+      });
+      return;
+    } catch {
+      // fall through to direct kill
+    }
+  }
+  try {
+    child.kill(options?.signal ?? "SIGTERM");
+  } catch {
+    // ignore already-exited child
+  }
 }
 
 // ── Bidirectional NDJSON JSON-RPC 2.0 over stdio ─────────────────────────────────────────────────────────────
@@ -610,10 +651,10 @@ export class StdioJsonRpcConnection {
     this.closed = true;
     this.rl.close();
     if (this.childProcess && this.childProcess.exitCode === null) {
-      this.childProcess.kill("SIGTERM");
+      killChildProcessTree(this.childProcess, { signal: "SIGTERM" });
       await new Promise<void>((resolve) => {
         const timer = setTimeout(() => {
-          this.childProcess?.kill("SIGKILL");
+          if (this.childProcess) killChildProcessTree(this.childProcess, { signal: "SIGKILL" });
           resolve();
         }, 1500);
         timer.unref();
