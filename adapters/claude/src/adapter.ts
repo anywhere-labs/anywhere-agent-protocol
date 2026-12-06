@@ -95,6 +95,8 @@ export interface ClaudeAdapterOptions {
   onStderr?: (line: string) => void;
   /** Close an idle Claude process after this long (default 10 minutes). */
   idleCloseMs?: number;
+  /** Grace delay after top-level `message_stop` (`stop_reason === "end_turn"`) before marking the turn idle if `result` is delayed (default 150ms). */
+  earlyIdleDelayMs?: number;
   /** How many stored sessions to list (default 300). */
   sessionListLimit?: number;
   /** Claude's config root (where `projects/` holds transcripts); defaults to `$CLAUDE_CONFIG_DIR` or `~/.claude`. */
@@ -203,11 +205,17 @@ interface SessionState {
   compactionNotice?: { id: string; seq: number; target: Target };
   /** User messages handed to Claude that no `result` has answered yet. */
   outstanding: Set<string>;
+  /** Early-finished turns (closed after `message_stop` with `stop_reason === "end_turn"`) whose delayed `result` has not arrived yet. */
+  earlyFinishedTurns: Set<ID>;
+  /** User message UUIDs belonging to early-finished turns still awaiting their delayed `result`. */
+  earlyFinishedUuids: Set<string>;
   sent: Set<string>;
   lastUuid: Map<ID, string>;
   resumeAt?: string;
   blocks: Map<string, BlockAcc>;
   currentMessage: Map<string, string>;
+  messageStopReason: Map<string, string>;
+  messageUserUuids: Map<string, string[]>;
   streamed: Set<string>;
   tools: Map<string, ToolRef>;
   agentCalls: Map<string, { description: string; subagentType?: string }>;
@@ -220,6 +228,7 @@ interface SessionState {
   flushTimer: NodeJS.Timeout | null;
   idleTimer: NodeJS.Timeout | null;
   interruptTimer: NodeJS.Timeout | null;
+  endTurnTimer: NodeJS.Timeout | null;
 }
 
 const DEFAULT_TITLE = "New conversation";
@@ -447,10 +456,14 @@ export class ClaudeAgentAdapter implements AapHandler {
       starting: null,
       turn: null,
       outstanding: new Set(),
+      earlyFinishedTurns: new Set(),
+      earlyFinishedUuids: new Set(),
       sent: new Set(),
       lastUuid: new Map(),
       blocks: new Map(),
       currentMessage: new Map(),
+      messageStopReason: new Map(),
+      messageUserUuids: new Map(),
       streamed: new Set(),
       tools: new Map(),
       agentCalls: new Map(),
@@ -463,6 +476,7 @@ export class ClaudeAgentAdapter implements AapHandler {
       flushTimer: null,
       idleTimer: null,
       interruptTimer: null,
+      endTurnTimer: null,
     };
     this.states.set(id, st);
     return st;
@@ -1233,6 +1247,11 @@ export class ClaudeAgentAdapter implements AapHandler {
   }
 
   protected closeLive(st: SessionState): void {
+    this.cancelEndTurnTimer(st);
+    st.earlyFinishedTurns.clear();
+    st.earlyFinishedUuids.clear();
+    st.messageStopReason.clear();
+    st.messageUserUuids.clear();
     if (st.idleTimer) clearTimeout(st.idleTimer);
     st.idleTimer = null;
     const live = st.live;
@@ -1324,6 +1343,7 @@ export class ClaudeAgentAdapter implements AapHandler {
     const live = await this.ensureLive(st);
     const seq = this.engine.allocateTurnSeq(st.id);
     const now = new Date().toISOString();
+    this.cancelEndTurnTimer(st);
     st.turn = { id: uuid, interrupted: false };
     st.outstanding.add(uuid);
     st.sent.add(uuid);
@@ -1366,6 +1386,7 @@ export class ClaudeAgentAdapter implements AapHandler {
     const uuid = randomUUID();
     const message = await this.userMessage(st, uuid, input, "now");
     if (st.turn !== turn) throw new AapError("invalid_argument", "Cannot steer: the turn has just finished");
+    this.cancelEndTurnTimer(st);
     this.flush(st);
     const itemId = `u_${uuid}`;
     this.engine.upsertItem(st.id, turn.id, {
@@ -1649,6 +1670,7 @@ export class ClaudeAgentAdapter implements AapHandler {
         if (kind === "plan") this.setPlanStatus(st, "ready");
         settle({ behavior: "deny", message: "Request cancelled", toolUseID: opts.toolUseID });
       };
+      this.cancelEndTurnTimer(st);
       this.pending.set(id, { sessionId: st.id, kind, input, suggestions, resolve: settle });
       if (opts.signal.aborted) return onAbort();
       opts.signal.addEventListener("abort", onAbort, { once: true });
@@ -1774,7 +1796,7 @@ export class ClaudeAgentAdapter implements AapHandler {
         this.onSystem(st, m);
         return;
       case "stream_event":
-        this.onStreamEvent(st, m.parent_tool_use_id as string | null, m.event);
+        this.onStreamEvent(st, m.parent_tool_use_id as string | null, m.event, m);
         return;
       case "assistant":
         this.onAssistant(st, m);
@@ -1792,7 +1814,11 @@ export class ClaudeAgentAdapter implements AapHandler {
 
   protected ensureTurn(st: SessionState): ID {
     if (st.turn) return st.turn.id;
-    // Claude started working on its own (a background task finished, a queued prompt ran): open a turn for it.
+    // Claude started working on its own (a background task finished, a Stop hook continued, a queued prompt ran):
+    // open a turn for it and let the next `result` close this continuation turn rather than being swallowed as stale.
+    this.cancelEndTurnTimer(st);
+    st.earlyFinishedTurns.clear();
+    st.earlyFinishedUuids.clear();
     const id = `c_${randomUUID()}`;
     st.turn = { id, interrupted: false };
     if (st.idleTimer) clearTimeout(st.idleTimer);
@@ -1888,17 +1914,97 @@ export class ClaudeAgentAdapter implements AapHandler {
     }
   }
 
-  protected onStreamEvent(st: SessionState, parent: string | null, event: unknown): void {
+  protected extractMessageUuids(m: Record<string, unknown>): string[] {
+    if (Array.isArray(m.user_message_uuids)) {
+      return (m.user_message_uuids as unknown[]).filter((u): u is string => typeof u === "string" && u.length > 0);
+    }
+    if (typeof m.user_message_uuid === "string" && m.user_message_uuid.length > 0) {
+      return [m.user_message_uuid];
+    }
+    return [];
+  }
+
+  protected cancelEndTurnTimer(st: SessionState): void {
+    if (st.endTurnTimer) clearTimeout(st.endTurnTimer);
+    st.endTurnTimer = null;
+  }
+
+  protected canFinishTurnEarly(st: SessionState, messageId: string): boolean {
+    if (!st.turn || st.turn.interrupted) return false;
+    if (st.messageStopReason.get(messageId) !== "end_turn") return false;
+    for (const ref of st.tools.values()) {
+      if (!ref.target.slotId && ref.target.turnId === st.turn.id && (ref.item.status === "pending" || ref.item.status === "in_progress")) {
+        return false;
+      }
+    }
+    for (const p of this.pending.values()) {
+      if (p.sessionId === st.id) return false;
+    }
+    for (const [slotId, slot] of st.slots) {
+      if (slot.status === "running" && !st.background.has(slotId)) return false;
+    }
+    const msgUuids = st.messageUserUuids.get(messageId);
+    if (msgUuids && msgUuids.length > 0) {
+      for (const u of st.outstanding) {
+        if (!msgUuids.includes(u)) return false;
+      }
+    } else if (st.outstanding.size > 1) {
+      return false;
+    }
+    return true;
+  }
+
+  protected scheduleEarlyEndTurn(st: SessionState, messageId: string): void {
+    this.cancelEndTurnTimer(st);
+    if (!this.canFinishTurnEarly(st, messageId)) return;
+    const turn = st.turn;
+    if (!turn) return;
+    const delay = Math.max(0, this.options.earlyIdleDelayMs ?? 150);
+    st.endTurnTimer = setTimeout(() => {
+      st.endTurnTimer = null;
+      if (this.closed || st.turn !== turn) return;
+      if (!this.canFinishTurnEarly(st, messageId)) return;
+      st.earlyFinishedTurns.add(turn.id);
+      for (const u of st.outstanding) st.earlyFinishedUuids.add(u);
+      this.finishTurn(st, "completed");
+    }, delay);
+    st.endTurnTimer.unref?.();
+  }
+
+  protected onStreamEvent(
+    st: SessionState,
+    parent: string | null,
+    event: unknown,
+    envelope?: Record<string, unknown>,
+  ): void {
     if (!isRec(event)) return;
     const key = parent ?? "";
     if (event.type === "message_start") {
+      if (!parent) this.cancelEndTurnTimer(st);
       const id = isRec(event.message) && typeof event.message.id === "string" ? event.message.id : randomUUID();
       st.currentMessage.set(key, id);
       st.streamed.add(id);
+      if (!parent) {
+        st.messageStopReason.delete(id);
+        const uuids = envelope ? this.extractMessageUuids(envelope) : [];
+        if (uuids.length > 0) st.messageUserUuids.set(id, uuids);
+      }
       return;
     }
     const messageId = st.currentMessage.get(key);
-    if (!messageId || typeof event.index !== "number") return;
+    if (!messageId) return;
+    if (!parent && event.type === "message_delta") {
+      if (isRec(event.delta) && typeof event.delta.stop_reason === "string") {
+        st.messageStopReason.set(messageId, event.delta.stop_reason);
+      }
+      return;
+    }
+    if (!parent && event.type === "message_stop") {
+      this.flush(st);
+      this.scheduleEarlyEndTurn(st, messageId);
+      return;
+    }
+    if (typeof event.index !== "number") return;
     const blockKey = `${key}|${messageId}:${event.index}`;
 
     if (event.type === "content_block_start" && isRec(event.content_block)) {
@@ -1906,6 +2012,7 @@ export class ClaudeAgentAdapter implements AapHandler {
       if (block.type !== "text" && block.type !== "thinking" && block.type !== "tool_use") return;
       const target = this.target(st, parent);
       if (block.type === "tool_use" && typeof block.id === "string" && typeof block.name === "string") {
+        if (!parent) this.cancelEndTurnTimer(st);
         const ref = this.upsertTool(st, target, block.id, block.name, undefined, "pending");
         st.blocks.set(blockKey, { target, itemId: block.id, seq: ref.item.seq, type: "tool", text: "", json: "", name: block.name, dirty: false });
         return;
@@ -2007,11 +2114,17 @@ export class ClaudeAgentAdapter implements AapHandler {
     const messageId = typeof body.id === "string" ? body.id : undefined;
     const uuid = typeof m.uuid === "string" ? m.uuid : randomUUID();
     const streamed = messageId ? st.streamed.has(messageId) : false;
+    if (!parent && messageId) {
+      const uuids = this.extractMessageUuids(m);
+      if (uuids.length > 0) st.messageUserUuids.set(messageId, uuids);
+      if (typeof body.stop_reason === "string") st.messageStopReason.set(messageId, body.stop_reason);
+    }
     const target = this.target(st, parent);
     this.flush(st);
     content.forEach((block, idx) => {
       if (!isRec(block)) return;
       if (block.type === "tool_use" && typeof block.id === "string" && typeof block.name === "string") {
+        if (!parent) this.cancelEndTurnTimer(st);
         this.upsertTool(st, target, block.id, block.name, block.input ?? {}, "in_progress");
       } else if (streamed) {
         return;
@@ -2056,6 +2169,7 @@ export class ClaudeAgentAdapter implements AapHandler {
         if (slotId && !st.background.has(slotId)) this.finishSlot(st, slotId, block.is_error === true ? "failed" : "completed");
       }
     }
+    if (sawToolResult && !parent) this.cancelEndTurnTimer(st);
     if (parent && !sawToolResult) {
       // The brief a subagent was started with opens its transcript.
       const slotId = this.ensureSubagentSlot(st, parent);
@@ -2105,7 +2219,8 @@ export class ClaudeAgentAdapter implements AapHandler {
       }
       case "session_state_changed": {
         // Safety net: Claude says it is idle, so nothing can still be owed to the open turn.
-        if (m.state === "idle" && st.turn && st.outstanding.size > 0) {
+        if (m.state === "idle" && st.turn) {
+          this.cancelEndTurnTimer(st);
           st.outstanding.clear();
           this.finishTurn(st, st.turn.interrupted ? "interrupted" : "completed");
         }
@@ -2286,7 +2401,26 @@ export class ClaudeAgentAdapter implements AapHandler {
 
   // ── Turn end ──────────────────────────────────────────────────────────────────────────────────
 
+  protected applyLateResultError(st: SessionState, turnId: ID | undefined, m: Record<string, unknown>): void {
+    const failed = m.subtype !== "success" || m.is_error === true;
+    if (!failed || !turnId) return;
+    const turn = this.engine.getTurn(st.id, turnId);
+    if (!turn || turn.status === "error") return;
+    const errors = Array.isArray(m.errors) ? m.errors.filter((e): e is string => typeof e === "string") : [];
+    const text = errors.join("\n") || (typeof m.result === "string" ? m.result : "") || "Claude stopped with an error";
+    this.engine.upsertTurn(st.id, {
+      ...turn,
+      status: "error",
+      error: {
+        code: typeof m.subtype === "string" && m.subtype !== "success" ? m.subtype : "claude_error",
+        message: text,
+        retryable: false,
+      },
+    });
+  }
+
   protected onResult(st: SessionState, m: Record<string, unknown>): void {
+    this.cancelEndTurnTimer(st);
     this.flush(st);
     st.seenModified = Date.now();
     const usage = isRec(m.usage) ? m.usage : {};
@@ -2306,13 +2440,33 @@ export class ClaudeAgentAdapter implements AapHandler {
     }));
     void this.refreshContextUsage(st);
 
-    const answered = Array.isArray(m.user_message_uuids)
-      ? (m.user_message_uuids as unknown[])
-      : typeof m.user_message_uuid === "string"
-        ? [m.user_message_uuid]
-        : null;
-    if (answered) for (const uuid of answered) if (typeof uuid === "string") st.outstanding.delete(uuid);
-    if (!answered) st.outstanding.clear();
+    const answered = this.extractMessageUuids(m);
+    let matchedEarly = false;
+    let matchedActive = false;
+    if (answered.length > 0) {
+      for (const uuid of answered) {
+        if (st.earlyFinishedUuids.delete(uuid)) matchedEarly = true;
+        if (st.outstanding.delete(uuid)) matchedActive = true;
+      }
+      if (matchedEarly) {
+        const first = st.earlyFinishedTurns.values().next().value;
+        if (first !== undefined) st.earlyFinishedTurns.delete(first);
+        if (!matchedActive) {
+          this.applyLateResultError(st, first, m);
+          return;
+        }
+      }
+    } else if (st.earlyFinishedTurns.size > 0) {
+      // A delayed result without UUIDs belongs to the earliest early-finished turn, never a newer active turn.
+      const first = st.earlyFinishedTurns.values().next().value;
+      if (first !== undefined) st.earlyFinishedTurns.delete(first);
+      if (st.earlyFinishedTurns.size === 0) st.earlyFinishedUuids.clear();
+      this.applyLateResultError(st, first, m);
+      return;
+    } else {
+      st.outstanding.clear();
+    }
+
     if (!st.turn) return;
     // A message steered in after this result was produced still has a run coming.
     if (st.outstanding.size > 0 && !st.turn.interrupted) return;
@@ -2406,11 +2560,14 @@ export class ClaudeAgentAdapter implements AapHandler {
   ): void {
     const active = st.turn;
     if (!active) return;
+    this.cancelEndTurnTimer(st);
     this.flush(st);
     st.turn = null;
     st.outstanding.clear();
     st.blocks.clear();
     st.currentMessage.clear();
+    st.messageStopReason.clear();
+    st.messageUserUuids.clear();
     if (st.interruptTimer) clearTimeout(st.interruptTimer);
     st.interruptTimer = null;
     this.denyPending(st, "The turn ended");

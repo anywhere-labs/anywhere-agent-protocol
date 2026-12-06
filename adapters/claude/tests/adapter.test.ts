@@ -617,6 +617,138 @@ describe('ClaudeAgentAdapter — fork & rewind', () => {
   });
 });
 
+describe('ClaudeAgentAdapter — turn completion status & delayed result fallback', () => {
+  it('transitions to idle shortly after top-level message_stop(end_turn) and patches usage when delayed result arrives', async () => {
+    const h = await setup({ earlyIdleDelayMs: 30 });
+    let releaseResult!: () => void;
+    const waitResult = new Promise<void>((resolve) => { releaseResult = resolve; });
+    h.fake.handler = async (q, user) => {
+      const uuid = String((user as { uuid?: string }).uuid ?? '');
+      q.emit({ type: 'stream_event', parent_tool_use_id: null, user_message_uuids: [uuid], event: { type: 'message_start', message: { id: 'm1' } } });
+      q.emit({ type: 'stream_event', parent_tool_use_id: null, event: { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } } });
+      q.emit({ type: 'stream_event', parent_tool_use_id: null, event: { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'OK' } } });
+      q.emit({ type: 'stream_event', parent_tool_use_id: null, event: { type: 'content_block_stop', index: 0 } });
+      q.emit({ type: 'stream_event', parent_tool_use_id: null, event: { type: 'message_delta', delta: { stop_reason: 'end_turn' } } });
+      q.emit({ type: 'stream_event', parent_tool_use_id: null, event: { type: 'message_stop' } });
+      await waitResult;
+      q.emit({
+        type: 'result',
+        subtype: 'success',
+        is_error: false,
+        user_message_uuids: [uuid],
+        total_cost_usd: 0.042,
+        usage: { input_tokens: 100, cache_read_input_tokens: 20, cache_creation_input_tokens: 5, output_tokens: 12 },
+      });
+    };
+
+    const { session } = await h.adapter.createSession({ cwd: h.cwd, initial_send: { client_msg_id: 'c-early-1', parts: text('hi') } }, ctx);
+    // Becomes idle quickly via message_stop fallback BEFORE result is released.
+    const earlySnap = await idle(h, session.id);
+    assert.equal(earlySnap.session.status, 'idle');
+    assert.equal(earlySnap.turns[0]?.status, 'completed');
+    assert.equal(earlySnap.session.usage?.cost_usd, undefined);
+
+    // Release delayed result -> usage/cost gets patched without error.
+    releaseResult();
+    const withUsage = await waitFor(
+      () => snapshot(h, session.id),
+      (s) => s.session.usage?.cost_usd === 0.042 && s.session.usage?.input_tokens === 125 && s.session.usage?.output_tokens === 12,
+      'delayed usage patch',
+    );
+    assert.equal(withUsage.session.status, 'idle');
+    assert.equal(withUsage.turns.length, 1);
+  });
+
+  it('keeps turn 2 running when turn 1 early-finished and its delayed result arrives after turn 2 starts', async () => {
+    const h = await setup({ earlyIdleDelayMs: 25 });
+    let releaseTurn1Result!: () => void;
+    let releaseTurn2Result!: () => void;
+    const wait1 = new Promise<void>((r) => { releaseTurn1Result = r; });
+    const wait2 = new Promise<void>((r) => { releaseTurn2Result = r; });
+    let turnNum = 0;
+    h.fake.handler = async (q, user) => {
+      turnNum += 1;
+      const uuid = String((user as { uuid?: string }).uuid ?? '');
+      if (turnNum === 1) {
+        q.emit({ type: 'stream_event', parent_tool_use_id: null, user_message_uuids: [uuid], event: { type: 'message_start', message: { id: 'm1' } } });
+        q.emit({ type: 'stream_event', parent_tool_use_id: null, event: { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } } });
+        q.emit({ type: 'stream_event', parent_tool_use_id: null, event: { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'ONE' } } });
+        q.emit({ type: 'stream_event', parent_tool_use_id: null, event: { type: 'content_block_stop', index: 0 } });
+        q.emit({ type: 'stream_event', parent_tool_use_id: null, event: { type: 'message_delta', delta: { stop_reason: 'end_turn' } } });
+        q.emit({ type: 'stream_event', parent_tool_use_id: null, event: { type: 'message_stop' } });
+        await wait1;
+        q.emit({ type: 'result', subtype: 'success', is_error: false, user_message_uuids: [uuid], total_cost_usd: 0.01 });
+      } else {
+        await wait2;
+        q.emit({ type: 'assistant', uuid: 'a2', parent_tool_use_id: null, message: { id: 'm2', content: [{ type: 'text', text: 'TWO' }] } });
+        q.emit({ type: 'result', subtype: 'success', is_error: false, user_message_uuids: [uuid], total_cost_usd: 0.02 });
+      }
+    };
+
+    const { session } = await h.adapter.createSession({ cwd: h.cwd, initial_send: { client_msg_id: 'c-t1', parts: text('one') } }, ctx);
+    await idle(h, session.id);
+
+    // Send turn 2 while turn 1's delayed result has NOT arrived yet.
+    await h.adapter.send({ session_id: session.id, client_msg_id: 'c-t2', parts: text('two') }, ctx);
+    const duringTurn2 = await snapshot(h, session.id);
+    assert.equal(duringTurn2.session.status, 'running');
+    assert.equal(duringTurn2.turns.length, 2);
+
+    // Delayed result for turn 1 arrives now: turn 2 MUST remain running!
+    releaseTurn1Result();
+    await new Promise((r) => setTimeout(r, 60));
+    const stillRunning = await snapshot(h, session.id);
+    assert.equal(stillRunning.session.status, 'running');
+    assert.equal(stillRunning.turns[1]?.status, 'running');
+
+    // Now finish turn 2.
+    releaseTurn2Result();
+    const done = await idle(h, session.id);
+    assert.equal(done.session.status, 'idle');
+    assert.equal(done.turns[1]?.status, 'completed');
+  });
+
+  it('does not finish early on tool_use stop_reason or subagent message_stop', async () => {
+    const h = await setup({ earlyIdleDelayMs: 25 });
+    let finish!: () => void;
+    const done = new Promise<void>((r) => { finish = r; });
+    h.fake.handler = async (q, user) => {
+      const uuid = String((user as { uuid?: string }).uuid ?? '');
+      // Tool call step with stop_reason = "tool_use"
+      q.emit({ type: 'stream_event', parent_tool_use_id: null, user_message_uuids: [uuid], event: { type: 'message_start', message: { id: 'mt1' } } });
+      q.emit({ type: 'stream_event', parent_tool_use_id: null, event: { type: 'content_block_start', index: 0, content_block: { type: 'tool_use', id: 'tool1', name: 'Agent' } } });
+      q.emit({ type: 'stream_event', parent_tool_use_id: null, event: { type: 'content_block_stop', index: 0 } });
+      q.emit({ type: 'stream_event', parent_tool_use_id: null, event: { type: 'message_delta', delta: { stop_reason: 'tool_use' } } });
+      q.emit({ type: 'stream_event', parent_tool_use_id: null, event: { type: 'message_stop' } });
+      // Subagent completes with stop_reason = "end_turn" (non-null parent_tool_use_id!)
+      q.emit({ type: 'stream_event', parent_tool_use_id: 'tool1', event: { type: 'message_start', message: { id: 'ms1' } } });
+      q.emit({ type: 'stream_event', parent_tool_use_id: 'tool1', event: { type: 'message_delta', delta: { stop_reason: 'end_turn' } } });
+      q.emit({ type: 'stream_event', parent_tool_use_id: 'tool1', event: { type: 'message_stop' } });
+      await done;
+      q.emit({ type: 'result', subtype: 'success', is_error: false, user_message_uuids: [uuid] });
+    };
+
+    const { session } = await h.adapter.createSession({ cwd: h.cwd, initial_send: { client_msg_id: 'c-tool', parts: text('use tool') } }, ctx);
+    await new Promise((r) => setTimeout(r, 80));
+    const snap = await snapshot(h, session.id);
+    assert.equal(snap.session.status, 'running', 'must stay running while tool_use / subagent is active');
+    finish();
+    await idle(h, session.id);
+  });
+
+  it('finishes turn cleanly when result arrives with empty user_message_uuids array', async () => {
+    const h = await setup({ earlyIdleDelayMs: 500 });
+    h.fake.handler = async (q) => {
+      q.emit({ type: 'assistant', uuid: 'a-empty', parent_tool_use_id: null, message: { id: 'me1', content: [{ type: 'text', text: 'done' }] } });
+      q.emit({ type: 'result', subtype: 'success', is_error: false, user_message_uuids: [] });
+    };
+    const { session } = await h.adapter.createSession({ cwd: h.cwd, initial_send: { client_msg_id: 'c-empty-arr', parts: text('hi') } }, ctx);
+    const snap = await idle(h, session.id);
+    assert.equal(snap.session.status, 'idle');
+    assert.equal(snap.turns[0]?.status, 'completed');
+  });
+});
+
 
 void waitFor;
 void ({} as Interaction);

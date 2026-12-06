@@ -399,3 +399,116 @@ test("runSessionAction reload re-reads thread history when idle and rejects when
     await adapter.close();
   }
 });
+
+test("cold-open watchSession/getSnapshot resolves unknown thread directly via thread/resume without prior getSessions", async () => {
+  const fake = new FakeRpc();
+  fake.willRespond("initialize", {});
+  fake.willRespond("model/list", { data: [{ id: "gpt-6.1-sol", supportedReasoningEfforts: [{ reasoningEffort: "low" }, { reasoningEffort: "high" }], defaultReasoningEffort: "low" }] });
+  fake.willRespond("permissionProfile/list", { data: [] });
+  fake.willRespond("thread/list", { data: [], nextCursor: null });
+  fake.willRespond("thread/resume", {
+    thread: {
+      id: "t-cold",
+      name: "Cold Thread",
+      cwd: "/cold",
+      createdAt: 1700000000,
+      updatedAt: 1700000010,
+      turns: [
+        {
+          id: "turn-cold-1",
+          status: "completed",
+          startedAt: 1700000001,
+          completedAt: 1700000002,
+          items: [
+            { id: "u-cold", type: "userMessage", content: [{ type: "text", text: "cold hi" }] },
+            { id: "m-cold", type: "agentMessage", text: "cold reply" },
+          ],
+        },
+      ],
+    },
+    model: "gpt-6.1-sol",
+    reasoningEffort: "high",
+    approvalPolicy: "never",
+    sandbox: { type: "dangerFullAccess" },
+    cwd: "/cold",
+  });
+  const adapter = await CodexAdapter.connect({ rpc: fake, defaultCwd: "/default" });
+  try {
+    const ctx = { signal: new AbortController().signal };
+    const snap = await adapter.getSnapshot({ session_id: "t-cold" }, ctx);
+    assert.equal(snap.session.id, "t-cold");
+    assert.equal(snap.session.title, "Cold Thread");
+    assert.equal(snap.turns.length, 1);
+    assert.equal(snap.session.selections.find((s) => s.id === "model")?.value, "gpt-6.1-sol");
+    assert.equal(snap.session.selections.find((s) => s.id === "effort")?.value, "high");
+    assert.equal(snap.session.selections.find((s) => s.id === "mode")?.value, "bypass");
+    // Already resumed + hydrated during cold resolve: no extra thread/read needed.
+    assert.equal(fake.calls.filter((c) => c.method === "thread/resume").length, 1);
+    assert.equal(fake.calls.filter((c) => c.method === "thread/read").length, 0);
+  } finally {
+    await adapter.close();
+  }
+});
+
+test("resumed thread that gets unloaded via thread/closed, notLoaded, or silent eviction re-resumes automatically", async () => {
+  const fake = new FakeRpc();
+  fake.willRespond("initialize", {});
+  fake.willRespond("model/list", { data: [{ id: "gpt-6.1-sol" }] });
+  fake.willRespond("permissionProfile/list", { data: [] });
+  fake.willRespond("thread/list", { data: [{ id: "t-evict", cwd: "/ev", name: "Evictable" }], nextCursor: null });
+  // 1. Initial hydrate resumes the thread
+  fake.willRespond("thread/resume", { thread: { id: "t-evict", turns: [] } });
+  const adapter = await CodexAdapter.connect({ rpc: fake, defaultCwd: "/ev" });
+  try {
+    const ctx = { signal: new AbortController().signal };
+    await adapter.getSessions({}, ctx);
+    await adapter.getSnapshot({ session_id: "t-evict" }, ctx);
+    assert.equal(fake.calls.filter((c) => c.method === "thread/resume").length, 1);
+
+    // 2. Server unloads via thread/closed -> next send must re-resume before turn/start
+    fake.push("thread/closed", { threadId: "t-evict" });
+    fake.willRespond("thread/resume", { thread: { id: "t-evict" } });
+    fake.willRespond("turn/start", { turn: { id: "turn-e1" } });
+    await adapter.send({ session_id: "t-evict", client_msg_id: cid(), parts: [{ type: "text", text: "after close" }] }, ctx);
+    assert.equal(fake.calls.filter((c) => c.method === "thread/resume").length, 2);
+    fake.push("turn/completed", { threadId: "t-evict", turn: { id: "turn-e1", status: "completed" } });
+
+    // 3. Server unloads via thread/status/changed -> notLoaded -> next send re-resumes
+    fake.push("thread/status/changed", { threadId: "t-evict", status: { type: "notLoaded" } });
+    fake.willRespond("thread/resume", { thread: { id: "t-evict" } });
+    fake.willRespond("turn/start", { turn: { id: "turn-e2" } });
+    await adapter.send({ session_id: "t-evict", client_msg_id: cid(), parts: [{ type: "text", text: "after notLoaded" }] }, ctx);
+    assert.equal(fake.calls.filter((c) => c.method === "thread/resume").length, 3);
+    fake.push("turn/completed", { threadId: "t-evict", turn: { id: "turn-e2", status: "completed" } });
+
+    // 4. Silent eviction (no notification!): turn/start rejects with "thread not found" -> auto re-resume + retry once
+    fake.willReject("turn/start", "thread not found: t-evict");
+    fake.willRespond("thread/resume", { thread: { id: "t-evict" } });
+    fake.willRespond("turn/start", { turn: { id: "turn-e3" } });
+    const sent = await adapter.send({ session_id: "t-evict", client_msg_id: cid(), parts: [{ type: "text", text: "after silent evict" }] }, ctx);
+    assert.equal(sent.outcome, "started");
+    assert.equal((sent as { turn_id: string }).turn_id, "turn-e3");
+    assert.equal(fake.calls.filter((c) => c.method === "thread/resume").length, 4);
+  } finally {
+    await adapter.close();
+  }
+});
+
+test("cold-open of genuinely nonexistent thread throws not_found", async () => {
+  const fake = new FakeRpc();
+  fake.willRespond("initialize", {});
+  fake.willRespond("model/list", { data: [{ id: "m" }] });
+  fake.willRespond("permissionProfile/list", { data: [] });
+  fake.willRespond("thread/list", { data: [], nextCursor: null });
+  fake.willReject("thread/resume", "no rollout found for thread id missing-id");
+  const adapter = await CodexAdapter.connect({ rpc: fake, defaultCwd: "/x" });
+  try {
+    const ctx = { signal: new AbortController().signal };
+    await assert.rejects(
+      () => adapter.getSnapshot({ session_id: "missing-id" }, ctx),
+      (err: unknown) => (err as { code?: string })?.code === "not_found",
+    );
+  } finally {
+    await adapter.close();
+  }
+});

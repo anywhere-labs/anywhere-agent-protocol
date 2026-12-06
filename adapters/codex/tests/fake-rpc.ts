@@ -5,7 +5,7 @@ export class FakeRpc implements CodexRpcLike {
   readonly calls: Array<{ method: string; params: unknown }> = [];
   isClosed = false;
   private nextId = 1;
-  private readonly responses = new Map<string, unknown[]>();
+  private readonly responses = new Map<string, Array<{ ok: true; value: unknown } | { ok: false; error: Error }>>();
   private readonly listeners = new Set<NotificationHandler>();
   private readonly closeCallbacks = new Set<(reason: string) => void>();
   private serverRequestHandler: ServerRequestHandler | null = null;
@@ -13,7 +13,14 @@ export class FakeRpc implements CodexRpcLike {
   /** Queue one response for the next `request(method)`. */
   willRespond(method: string, result: unknown): void {
     const queue = this.responses.get(method) ?? [];
-    queue.push(result);
+    queue.push({ ok: true, value: result });
+    this.responses.set(method, queue);
+  }
+
+  /** Queue one error rejection for the next `request(method)`. */
+  willReject(method: string, error: string | Error): void {
+    const queue = this.responses.get(method) ?? [];
+    queue.push({ ok: false, error: typeof error === "string" ? new Error(error) : error });
     this.responses.set(method, queue);
   }
 
@@ -21,7 +28,9 @@ export class FakeRpc implements CodexRpcLike {
     this.calls.push({ method, params });
     const queue = this.responses.get(method);
     if (!queue || queue.length === 0) throw new Error(`FakeRpc: no response queued for ${method}`);
-    return queue.shift() as T;
+    const entry = queue.shift()!;
+    if (!entry.ok) throw entry.error;
+    return entry.value as T;
   }
 
   /** Client -> server notification (e.g. `initialized`): nothing to deliver in tests. */
