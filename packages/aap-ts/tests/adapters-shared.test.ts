@@ -1,4 +1,7 @@
 import assert from "node:assert/strict";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { PassThrough } from "node:stream";
 import { describe, it } from "node:test";
 
@@ -7,9 +10,12 @@ import {
   StdioJsonRpcConnection,
   classifyAcpLikeDomainError,
   formatSlashCommandLine,
+  isWindowsPosixShim,
   mapAcpLikeErrorToAapError,
   mapElicitationFields,
   normalizeCommandName,
+  resolveWindowsCmdShimToJs,
+  resolveWindowsSpawnCommand,
   sanitizeChildEnv,
 } from "../src/adapters.js";
 
@@ -84,5 +90,73 @@ describe("@anywhere-labs/aap/adapters shared primitives", () => {
 
     const quota = classifyAcpLikeDomainError(new JsonRpcRemoteError({ code: -32000 + 1, message: "Quota exceeded" }));
     assert.equal(quota.code, "rate_limited");
+  });
+
+  it("resolves Windows npm .cmd shims to node + cli.js and skips extensionless POSIX #! shims", () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "aap-win-shim-"));
+    try {
+      const cliJs = path.join(dir, "node_modules", "@openai", "codex", "bin", "codex.js");
+      mkdirSync(path.dirname(cliJs), { recursive: true });
+      writeFileSync(cliJs, "// codex entrypoint\n");
+      const posixShim = path.join(dir, "codex");
+      writeFileSync(posixShim, "#!/bin/sh\nexec node cli.js \"$@\"\n");
+      const cmdShim = path.join(dir, "codex.cmd");
+      writeFileSync(
+        cmdShim,
+        '@ECHO off\r\n"%_prog%"  "%dp0%\\node_modules\\@openai\\codex\\bin\\codex.js" %*\r\n',
+      );
+      const plainBat = path.join(dir, "custom.cmd");
+      writeFileSync(plainBat, "@echo off\r\necho hello\r\n");
+
+      assert.equal(isWindowsPosixShim(posixShim), true);
+      assert.equal(isWindowsPosixShim(cmdShim), false);
+      assert.equal(resolveWindowsCmdShimToJs(cmdShim), cliJs);
+      assert.equal(resolveWindowsCmdShimToJs(plainBat), undefined);
+
+      // Direct .cmd shim resolves to node + cli.js with zero cmd.exe involvement.
+      const fromCmd = resolveWindowsSpawnCommand(cmdShim, ["app-server"], {
+        platform: "win32",
+        nodeExecPath: "C:\\nvm4w\\nodejs\\node.exe",
+      });
+      assert.deepEqual(fromCmd, {
+        command: "C:\\nvm4w\\nodejs\\node.exe",
+        args: [cliJs, "app-server"],
+      });
+
+      // Extensionless POSIX shim on Windows resolves sibling .cmd -> cli.js instead of spawning #!/bin/sh.
+      const fromPosix = resolveWindowsSpawnCommand(posixShim, ["app-server"], {
+        platform: "win32",
+        env: { PATHEXT: ".COM;.EXE;.BAT;.CMD" },
+        nodeExecPath: "C:\\nvm4w\\nodejs\\node.exe",
+      });
+      assert.deepEqual(fromPosix, {
+        command: "C:\\nvm4w\\nodejs\\node.exe",
+        args: [cliJs, "app-server"],
+      });
+
+      // Bare command on PATH picks .cmd (skipping extensionless POSIX shim) and resolves to node + cli.js.
+      const fromBare = resolveWindowsSpawnCommand("codex", ["app-server"], {
+        platform: "win32",
+        env: { PATH: dir, PATHEXT: ".COM;.EXE;.BAT;.CMD" },
+        nodeExecPath: "C:\\nvm4w\\nodejs\\node.exe",
+      });
+      assert.deepEqual(fromBare, {
+        command: "C:\\nvm4w\\nodejs\\node.exe",
+        args: [cliJs, "app-server"],
+      });
+
+      // Non-JS .cmd falls back to cmd.exe /d /s /c with windowsVerbatimArguments.
+      const fromPlain = resolveWindowsSpawnCommand(plainBat, ["--flag", "a b"], {
+        platform: "win32",
+        env: { COMSPEC: "C:\\Windows\\System32\\cmd.exe" },
+      });
+      assert.equal(fromPlain.command, "C:\\Windows\\System32\\cmd.exe");
+      assert.equal(fromPlain.windowsVerbatimArguments, true);
+      assert.equal(fromPlain.args[0], "/d");
+      assert.equal(fromPlain.args[1], "/s");
+      assert.equal(fromPlain.args[2], "/c");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

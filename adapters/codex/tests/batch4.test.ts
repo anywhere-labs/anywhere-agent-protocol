@@ -4,7 +4,7 @@ import { test } from "node:test";
 import { CodexAdapter } from "../src/adapter.js";
 import { FakeRpc } from "./fake-rpc.js";
 
-test("Codex Batch 4: createSession honors initial_send, run_command is cap(false), and toInput encodes images, files, snippets, and slash commands", async () => {
+test("Codex Batch 4: createSession honors initial_send, exposes /compact command, and toInput encodes images, files, snippets, and slash commands", async () => {
   const fake = new FakeRpc();
   fake.willRespond("initialize", {});
   fake.willRespond("model/list", { data: [{ id: "gpt-6.1-sol", displayName: "GPT-6.1" }] });
@@ -33,7 +33,8 @@ test("Codex Batch 4: createSession honors initial_send, run_command is cap(false
       ctx,
     );
 
-    assert.equal(created.session.capabilities.run_command.supported, false);
+    assert.equal(created.session.capabilities.run_command.supported, true);
+    assert.ok(created.session.commands.some((c) => c.name === "compact" && c.execution === "action"));
     assert.equal(created.send_result?.outcome, "started");
 
     const turnStart = fake.calls.find((c) => c.method === "turn/start");

@@ -1181,4 +1181,126 @@ describe("AgyAgentAdapter — Local Permissions presets & settings.json sync", (
       rmSync(root, { recursive: true, force: true });
     }
   });
+
+  it("emits a live compaction notice during /compact, records token delta, and enriches summary from transcript CHECKPOINT", async () => {
+    const { adapter, fake, geminiDir, cwd } = await setup();
+    const s1 = (await adapter.createSession({ cwd, title: "Compact Live" }, ctx)).session.id;
+    const peer = fake.peerFor("antigravity-cli");
+
+    // Seed pre-compaction context usage.
+    peer.notify("session/update", {
+      sessionId: s1,
+      update: { sessionUpdate: "usage_update", used: 145000, size: 1000000 },
+    });
+
+    let release!: (value: unknown) => void;
+    peer.promptHandler = () => new Promise((resolve) => (release = resolve));
+
+    await adapter.runCommand({ session_id: s1, command_id: "compact" }, ctx);
+
+    // While compacting, the running turn must already have a compaction notice.
+    const during = await adapter.getSnapshot({ session_id: s1 }, ctx);
+    assert.equal(during.session.status, "running");
+    const runningTurn = during.turns.at(-1);
+    assert.ok(runningTurn);
+    const runningNotice = runningTurn.items.find((it) => it.type === "notice" && it.kind === "compaction");
+    assert.ok(runningNotice, "compaction notice should appear while /compact is running");
+
+    // Simulate Antigravity writing CHECKPOINT to transcript.jsonl, updating usage, and settling prompt.
+    const transcriptFile = path.join(geminiDir, "antigravity-cli", "brain", s1, ".system_generated", "logs", "transcript.jsonl");
+    mkdirSync(path.dirname(transcriptFile), { recursive: true });
+    const nowIso = new Date().toISOString();
+    writeFileSync(
+      transcriptFile,
+      [
+        JSON.stringify({ step_index: 1, type: "USER_INPUT", created_at: nowIso, content: "<USER_REQUEST>\n/compact\n</USER_REQUEST>" }),
+        JSON.stringify({
+          step_index: 2,
+          type: "CHECKPOINT",
+          created_at: nowIso,
+          content: "# Resuming from a compaction\n\n<summary>\n1. Task completed\n2. Ready for next prompt\n</summary>\n\n# Logs",
+        }),
+      ].join("\n") + "\n",
+    );
+
+    peer.notify("session/update", {
+      sessionId: s1,
+      update: { sessionUpdate: "usage_update", used: 18000, size: 1000000 },
+    });
+    release({ stopReason: "end_turn" });
+
+    const finalSnap = await waitFor(
+      () => adapter.getSnapshot({ session_id: s1 }, ctx),
+      (snap: Snapshot) => {
+        const notice = snap.turns.at(-1)?.items.find((it) => it.type === "notice" && it.kind === "compaction");
+        return snap.session.status === "idle" && notice?.type === "notice" && Boolean(notice.detail);
+      },
+      "live compaction completed and enriched with transcript summary",
+    );
+
+    const completedTurn = finalSnap.turns.at(-1)!;
+    assert.equal(completedTurn.status, "completed");
+    const notice = completedTurn.items.find((it) => it.type === "notice" && it.kind === "compaction");
+    assert.ok(notice && notice.type === "notice");
+    assert.equal(notice.detail, "1. Task completed\n2. Ready for next prompt");
+    assert.deepEqual(notice.ext?.["aa/compaction"], { tokens_before: 145000, tokens_after: 18000 });
+  });
+
+  it("splits replayed /compact turns on session/load and re-attaches CHECKPOINT compaction summaries from transcript", async () => {
+    const { adapter, fake, geminiDir, cwd } = await setup();
+    const sessionId = "replay-compact-session";
+    const peer = fake.peerFor("antigravity-cli");
+    const transcriptFile = path.join(geminiDir, "antigravity-cli", "brain", sessionId, ".system_generated", "logs", "transcript.jsonl");
+    mkdirSync(path.dirname(transcriptFile), { recursive: true });
+    const ts = "2026-12-06T21:07:51Z";
+    writeFileSync(
+      transcriptFile,
+      [
+        JSON.stringify({ step_index: 1, type: "USER_INPUT", created_at: ts, content: "<USER_REQUEST>\nHello\n</USER_REQUEST>" }),
+        JSON.stringify({ step_index: 2, type: "PLANNER_RESPONSE", created_at: ts, content: "Hi there" }),
+        JSON.stringify({ step_index: 3, type: "USER_INPUT", created_at: ts, content: "<USER_REQUEST>\n/compact\n</USER_REQUEST>" }),
+        JSON.stringify({
+          step_index: 4,
+          type: "CHECKPOINT",
+          created_at: ts,
+          content: "# Resuming from a compaction\n\n<summary>\nSummary of prior greeting.\n</summary>",
+        }),
+        JSON.stringify({ step_index: 5, type: "USER_INPUT", created_at: ts, content: "<USER_REQUEST>\n？\n</USER_REQUEST>" }),
+        JSON.stringify({ step_index: 6, type: "PLANNER_RESPONSE", created_at: ts, content: "Already compacted." }),
+      ].join("\n") + "\n",
+    );
+    mkdirSync(path.join(geminiDir, "antigravity-cli", "conversations"), { recursive: true });
+    writeFileSync(path.join(geminiDir, "antigravity-cli", "conversations", `${sessionId}.pb`), "stub");
+
+    peer.sessionListEntries.push({
+      sessionId,
+      cwd,
+      title: "Compacted chat",
+      updatedAt: ts,
+    });
+    peer.on("session/load", () => {
+      peer.update(sessionId, { sessionUpdate: "user_message_chunk", content: { type: "text", text: "Hello" } });
+      peer.update(sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Hi there" } });
+      // Real `agy acp` replays `/compact` followed immediately by the next user prompt with no CHECKPOINT event.
+      peer.update(sessionId, { sessionUpdate: "user_message_chunk", content: { type: "text", text: "/compact" } });
+      peer.update(sessionId, { sessionUpdate: "user_message_chunk", content: { type: "text", text: "？" } });
+      peer.update(sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Already compacted." } });
+      return { sessionId, cwd, title: "Compacted chat" };
+    });
+
+    const snap = await adapter.getSnapshot({ session_id: sessionId }, ctx);
+    assert.equal(snap.turns.length, 3, "replayed /compact must not fuse with the next user prompt");
+    const compactTurn = snap.turns[1]!;
+    const compactUser = compactTurn.items.find((it) => it.type === "user");
+    assert.ok(compactUser && compactUser.type === "user");
+    assert.equal(compactUser.parts[0]?.type === "text" ? compactUser.parts[0].text : "", "/compact");
+    const compactNotice = compactTurn.items.find((it) => it.type === "notice" && it.kind === "compaction");
+    assert.ok(compactNotice && compactNotice.type === "notice");
+    assert.equal(compactNotice.detail, "Summary of prior greeting.");
+
+    const followUpTurn = snap.turns[2]!;
+    const followUpUser = followUpTurn.items.find((it) => it.type === "user");
+    assert.ok(followUpUser && followUpUser.type === "user");
+    assert.equal(followUpUser.parts[0]?.type === "text" ? followUpUser.parts[0].text : "", "？");
+  });
 });

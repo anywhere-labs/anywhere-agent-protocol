@@ -37,7 +37,13 @@ import {
 } from "@anywhere-labs/aap";
 import { formatSlashCommandLine } from "@anywhere-labs/aap/adapters";
 
-import { CODEX_MODES, buildCodexCapabilities, buildCodexPreSessionSelections, type CodexCatalog } from "./mapper.js";
+import {
+  CODEX_MODES,
+  buildCodexCapabilities,
+  buildCodexCommands,
+  buildCodexPreSessionSelections,
+  type CodexCatalog,
+} from "./mapper.js";
 import { CodexRpc, type CodexRpcLike, type ServerRequestHandler } from "./rpc.js";
 
 export interface CodexAdapterOptions {
@@ -78,6 +84,10 @@ interface SessionState {
   resuming: Promise<ThreadResumeResult | null> | null;
   hydration: Promise<void> | null;
   turn: { id: ID; interrupted: boolean } | null;
+  /** True from `thread/compact/start` until the compaction turn finishes (or fails/closes). */
+  compacting: boolean;
+  /** Context token count captured just before manual compaction, for `aa/compaction` delta display. */
+  pendingCompactTokensBefore?: number;
 }
 
 function canonicalCwd(dir: string): string {
@@ -526,7 +536,14 @@ export class CodexAdapter implements AapHandler {
             st.turn.interrupted ? "interrupted" : "error",
             st.turn.interrupted ? undefined : { code: "thread_closed", message: "Codex thread was closed", retryable: true },
           );
+        } else if (st.compacting) {
+          st.compacting = false;
+          st.pendingCompactTokensBefore = undefined;
+          this.syncHeader(st);
         }
+        return;
+      case "thread/compacted":
+        this.onThreadCompacted(st, typeof p.turnId === "string" && p.turnId ? p.turnId : undefined);
         return;
       case "thread/status/changed": {
         const statusType = typeof p.status === "object" && p.status !== null ? p.status.type : p.status;
@@ -544,9 +561,15 @@ export class CodexAdapter implements AapHandler {
         this.onTurnCompleted(st, p.turn);
         return;
       case "error":
-        if (p.willRetry !== true && st.turn) {
-          this.flush();
-          this.finishTurn(st, "error", { code: "codex_error", message: String(p.error?.message ?? "Codex stopped with an error"), retryable: false });
+        if (p.willRetry !== true) {
+          if (st.turn) {
+            this.flush();
+            this.finishTurn(st, "error", { code: "codex_error", message: String(p.error?.message ?? "Codex stopped with an error"), retryable: false });
+          } else if (st.compacting) {
+            st.compacting = false;
+            st.pendingCompactTokensBefore = undefined;
+            this.syncHeader(st);
+          }
         }
         return;
       default:
@@ -593,6 +616,81 @@ export class CodexAdapter implements AapHandler {
         ...(limit ? { context_limit_tokens: limit } : {}),
       },
     }));
+    if (used !== undefined && st.pendingCompactTokensBefore !== undefined && st.turn) {
+      this.patchCompactionTokenDelta(st, st.turn.id, st.pendingCompactTokensBefore, used);
+    }
+  }
+
+  protected patchCompactionTokenDelta(st: SessionState, turnId: ID, tokensBefore: number, tokensAfter: number): void {
+    const turn = this.engine.getTurn(st.id, turnId);
+    if (!turn) return;
+    const notice = turn.items.find((it) => it.type === "notice" && it.kind === "compaction");
+    if (!notice || notice.type !== "notice") return;
+    this.engine.upsertItem(st.id, turnId, {
+      ...notice,
+      ext: {
+        ...(notice.ext ?? {}),
+        "aa/compaction": { tokens_before: tokensBefore, tokens_after: tokensAfter },
+      },
+    });
+  }
+
+  protected onThreadCompacted(st: SessionState, turnId?: string): void {
+    const activeTurnId = turnId ?? st.turn?.id;
+    const tokensBefore = st.pendingCompactTokensBefore;
+    const tokensAfter = this.engine.getSession(st.id).usage?.context_used_tokens;
+    const ext =
+      tokensBefore != null && tokensAfter != null
+        ? { "aa/compaction": { tokens_before: tokensBefore, tokens_after: tokensAfter } }
+        : undefined;
+    if (st.turn) {
+      const targetTurnId = st.turn.id;
+      const turn = this.engine.getTurn(st.id, targetTurnId);
+      const existing = turn?.items.find((it) => it.type === "notice" && it.kind === "compaction");
+      if (existing) {
+        if (ext) {
+          this.engine.upsertItem(st.id, targetTurnId, { ...existing, ext: { ...(existing.ext ?? {}), ...ext } });
+        }
+      } else {
+        this.engine.upsertItem(st.id, targetTurnId, {
+          id: `cmp_${targetTurnId}`,
+          seq: this.engine.allocateItemSeq(st.id, targetTurnId),
+          type: "notice",
+          kind: "compaction",
+          title: "Context compacted",
+          ...(ext ? { ext } : {}),
+        });
+      }
+      return;
+    }
+    // Compatibility fallback for Codex servers that emit `thread/compacted` without `turn/started` / `turn/completed`.
+    const id = activeTurnId ?? `compact_${randomUUID()}`;
+    const now = new Date().toISOString();
+    if (!this.engine.getTurn(st.id, id)) {
+      this.engine.upsertTurn(st.id, {
+        id,
+        seq: this.engine.allocateTurnSeq(st.id),
+        status: "completed",
+        started_at: now,
+        ended_at: now,
+        checkpoint: { files_restorable: false },
+        items: [],
+      });
+    }
+    const turn = this.engine.getTurn(st.id, id);
+    if (turn && !turn.items.some((it) => it.type === "notice" && it.kind === "compaction")) {
+      this.engine.upsertItem(st.id, id, {
+        id: `cmp_${id}`,
+        seq: this.engine.allocateItemSeq(st.id, id),
+        type: "notice",
+        kind: "compaction",
+        title: "Context compacted",
+        ...(ext ? { ext } : {}),
+      });
+    }
+    st.compacting = false;
+    st.pendingCompactTokensBefore = undefined;
+    this.syncHeader(st, { status: "idle" });
   }
 
   protected onTurnCompleted(st: SessionState, turn: any): void {
@@ -708,9 +806,23 @@ export class CodexAdapter implements AapHandler {
       case "imageView":
         upsert({ id, seq, type: "tool", title: `View ${String(item.path ?? "image")}`, kind: "read", status: "completed", input: { path: item.path } });
         return;
-      case "contextCompaction":
-        if (done) upsert({ id, seq, type: "notice", kind: "compaction", title: "Context compacted" });
+      case "contextCompaction": {
+        const tokensBefore = !this.replay ? st.pendingCompactTokensBefore : undefined;
+        const tokensAfter = done && !this.replay ? this.engine.getSession(st.id).usage?.context_used_tokens : undefined;
+        const ext =
+          tokensBefore != null && tokensAfter != null
+            ? { ...(existing?.ext ?? {}), "aa/compaction": { tokens_before: tokensBefore, tokens_after: tokensAfter } }
+            : existing?.ext;
+        upsert({
+          id,
+          seq,
+          type: "notice",
+          kind: "compaction",
+          title: "Context compacted",
+          ...(ext ? { ext } : {}),
+        });
         return;
+      }
       default:
         return;
     }
@@ -735,7 +847,7 @@ export class CodexAdapter implements AapHandler {
       agent: this.agentRef(),
       capabilities: buildCodexCapabilities({ running: false }),
       selections,
-      commands: [],
+      commands: buildCodexCommands({ running: false, exists: false }),
     };
   }
 
@@ -763,6 +875,7 @@ export class CodexAdapter implements AapHandler {
       resuming: null,
       hydration: null,
       turn: null,
+      compacting: false,
     };
     this.states.set(id, st);
     return st;
@@ -861,7 +974,7 @@ export class CodexAdapter implements AapHandler {
       updated_at: this.toIso(t.updatedAt),
       capabilities: buildCodexCapabilities({ running: false }),
       selections: this.selectionsFor(st),
-      commands: [],
+      commands: buildCodexCommands({ running: false, exists: st.exists }),
       actions: this.sessionActions(st),
     };
   }
@@ -878,7 +991,7 @@ export class CodexAdapter implements AapHandler {
         label: "Archive conversation",
         description: "Archive this conversation in Codex",
         kind: "button",
-        ...(st.turn ? { disabled: true, disabled_reason: "turn_running" } : {}),
+        ...(st.turn || st.compacting ? { disabled: true, disabled_reason: "turn_running" } : {}),
       },
     ];
   }
@@ -980,7 +1093,7 @@ export class CodexAdapter implements AapHandler {
       updated_at: new Date().toISOString(),
       capabilities: buildCodexCapabilities({ running: false }),
       selections,
-      commands: [],
+      commands: buildCodexCommands({ running: false, exists: true }),
       actions: this.sessionActions(st),
     });
     let sendResult: SendResult | undefined;
@@ -1100,7 +1213,7 @@ export class CodexAdapter implements AapHandler {
 
   async deleteSession(params: { session_id: ID }, _ctx: CallOptions): Promise<{ ok: true }> {
     const st = await this.resolveState(params.session_id);
-    if (st.turn) throw new AapError("busy", "A turn is running; interrupt it before deleting the conversation");
+    if (st.turn || st.compacting) throw new AapError("busy", "A turn is running; interrupt it before deleting the conversation");
     if (st.exists) {
       try {
         await this.rpc.request("thread/delete", { threadId: st.threadId });
@@ -1118,7 +1231,7 @@ export class CodexAdapter implements AapHandler {
     _ctx: CallOptions,
   ): Promise<{ session: Session }> {
     const st = await this.resolveState(params.session_id);
-    if (st.turn) throw new AapError("busy", "A turn is running; wait for it to finish before forking");
+    if (st.turn || st.compacting) throw new AapError("busy", "A turn is running; wait for it to finish before forking");
     if (!st.exists) throw new AapError("invalid_argument", "Nothing to fork: the conversation has no messages yet");
     const res = await this.withResumedThread(
       st,
@@ -1154,6 +1267,7 @@ export class CodexAdapter implements AapHandler {
       updated_at: now,
       capabilities: buildCodexCapabilities({ running: false }),
       selections: this.selectionsFor(next),
+      commands: buildCodexCommands({ running: false, exists: true }),
       usage: undefined,
       forked_from: { session_id: st.id, ...(params.upto_turn_id ? { turn_id: params.upto_turn_id } : {}) },
     });
@@ -1179,7 +1293,7 @@ export class CodexAdapter implements AapHandler {
     const st = await this.resolveState(params.session_id);
     if (params.action_id === "archive") {
       const cur = this.engine.getSession(st.id);
-      if (st.turn || cur.status === "running" || cur.status === "waiting_interaction") {
+      if (st.turn || st.compacting || cur.status === "running" || cur.status === "waiting_interaction") {
         throw new AapError("busy", "Wait for the running turn to finish before archiving");
       }
       if (st.exists) {
@@ -1193,11 +1307,18 @@ export class CodexAdapter implements AapHandler {
       this.engine.deleteSession(st.id);
       return { deleted: true, notice: "Conversation archived" };
     }
+    if (params.action_id === "compact_context") {
+      await this.runCommand(
+        { session_id: st.id, command_id: "compact", ...(params.input ? { args: params.input } : {}) },
+        _ctx,
+      );
+      return {};
+    }
     if (params.action_id !== "reload") {
       throw new AapError("unsupported_capability", `Unknown session action: ${params.action_id}`);
     }
     const cur = this.engine.getSession(st.id);
-    if (st.turn || cur.status === "running" || cur.status === "waiting_interaction") {
+    if (st.turn || st.compacting || cur.status === "running" || cur.status === "waiting_interaction") {
       throw new AapError("busy", "Wait for the running turn to finish before reloading");
     }
     for (const slot of this.engine.getSnapshot(st.id, 0).slots) {
@@ -1378,6 +1499,7 @@ export class CodexAdapter implements AapHandler {
       const delivery = params.delivery ?? "auto";
       if (delivery === "queue") return this.enqueue(st, params);
       if (st.turn) return this.steer(st, params);
+      if (st.compacting) throw new AapError("busy", "Compaction is starting; wait or queue your message");
       if (delivery === "steer") throw new AapError("invalid_argument", "Cannot steer: no active turn");
       return this.startTurn(st, params);
     });
@@ -1533,14 +1655,22 @@ export class CodexAdapter implements AapHandler {
     const active = st.turn;
     if (!active) return;
     st.turn = null;
+    st.compacting = false;
+    const tokensBefore = st.pendingCompactTokensBefore;
+    st.pendingCompactTokensBefore = undefined;
     this.cancelPending(st);
     const turn = this.engine.getTurn(st.id, active.id);
     if (turn) {
-      const items = turn.items.map((it) =>
-        it.type === "tool" && (it.status === "pending" || it.status === "in_progress")
-          ? { ...it, status: status === "completed" ? ("completed" as const) : ("failed" as const) }
-          : it,
-      );
+      const tokensAfter = status === "completed" ? this.engine.getSession(st.id).usage?.context_used_tokens : undefined;
+      const items = turn.items.map((it) => {
+        if (it.type === "tool" && (it.status === "pending" || it.status === "in_progress")) {
+          return { ...it, status: status === "completed" ? ("completed" as const) : ("failed" as const) };
+        }
+        if (it.type === "notice" && it.kind === "compaction" && tokensBefore != null && tokensAfter != null && !it.ext?.["aa/compaction"]) {
+          return { ...it, ext: { ...(it.ext ?? {}), "aa/compaction": { tokens_before: tokensBefore, tokens_after: tokensAfter } } };
+        }
+        return it;
+      });
       this.engine.upsertTurn(st.id, { ...turn, items, status, ended_at: new Date().toISOString(), ...(status === "error" && error ? { error } : {}) });
     }
     this.syncHeader(st, { status: "idle" });
@@ -1549,12 +1679,15 @@ export class CodexAdapter implements AapHandler {
 
   /** Re-derives capabilities and selections from the adapter's state and publishes the session header. */
   protected syncHeader(st: SessionState, patch: Partial<Session> = {}): Session {
+    const busy = Boolean(st.turn || st.compacting);
     return this.engine.updateSession(st.id, (cur) => ({
       ...cur,
       ...patch,
-      status: st.turn ? "running" : cur.status === "error" ? "error" : "idle",
-      capabilities: buildCodexCapabilities({ running: Boolean(st.turn) }),
+      status: busy ? "running" : cur.status === "error" ? "error" : "idle",
+      capabilities: buildCodexCapabilities({ running: busy }),
       selections: this.selectionsFor(st),
+      commands: buildCodexCommands({ running: busy, exists: st.exists }),
+      actions: this.sessionActions(st),
     }));
   }
 
@@ -1588,8 +1721,39 @@ export class CodexAdapter implements AapHandler {
     return { selections: this.syncHeader(st).selections };
   }
 
-  async runCommand(): Promise<{ notice?: string }> {
-    throw new AapError("unsupported_capability", "Commands not yet implemented");
+  async runCommand(
+    params: { session_id: ID; command_id: string; args?: string },
+    _ctx: CallOptions,
+  ): Promise<{ notice?: string }> {
+    const st = await this.resolveState(params.session_id);
+    await this.ensureHydrated(st);
+    const cmdId = params.command_id.replace(/^\/+/u, "").toLowerCase();
+    if (cmdId !== "compact") {
+      throw new AapError("invalid_argument", `Unknown Codex command: ${params.command_id}`);
+    }
+    if (params.args?.trim()) {
+      throw new AapError("invalid_argument", "Codex /compact does not accept arguments");
+    }
+    if (st.turn || st.compacting) {
+      throw new AapError("busy", "A turn is running; wait for it to finish before compacting");
+    }
+    if (!st.exists || !st.threadId) {
+      throw new AapError("invalid_argument", "Nothing to compact: the conversation has not started yet");
+    }
+    st.compacting = true;
+    st.pendingCompactTokensBefore = this.engine.getSession(st.id).usage?.context_used_tokens;
+    this.syncHeader(st);
+    try {
+      await this.withResumedThread(st, () =>
+        this.rpc.request("thread/compact/start", { threadId: st.threadId }),
+      );
+    } catch (err) {
+      st.compacting = false;
+      st.pendingCompactTokensBefore = undefined;
+      this.syncHeader(st);
+      throw AapError.fromUnknown(err);
+    }
+    return {};
   }
 
 }

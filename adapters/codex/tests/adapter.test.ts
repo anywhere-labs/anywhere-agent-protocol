@@ -533,3 +533,102 @@ test("cold-open of genuinely nonexistent thread throws not_found", async () => {
     await adapter.close();
   }
 });
+
+test("exposes /compact command and runs thread/compact/start with running and completed compaction notices", async () => {
+  const fake = new FakeRpc();
+  fake.willRespond("initialize", {});
+  fake.willRespond("model/list", { data: [{ id: "gpt-6.1-sol" }] });
+  fake.willRespond("permissionProfile/list", { data: [] });
+  fake.willRespond("thread/start", { thread: { id: "t-compact" } });
+  fake.willRespond("thread/compact/start", {});
+  const adapter = await CodexAdapter.connect({ rpc: fake, defaultCwd: "/c" });
+  try {
+    const ctx = { signal: new AbortController().signal };
+    const created = await adapter.createSession({ cwd: "/c" }, ctx);
+    assert.equal(created.session.capabilities.run_command.available, true);
+    const compactCmd = created.session.commands.find((c) => c.name === "compact");
+    assert.ok(compactCmd, "Codex session should advertise compact command");
+    assert.equal(compactCmd.execution, "action");
+    assert.equal(compactCmd.args?.mode, "none");
+    assert.equal(compactCmd.disabled, undefined);
+
+    // Seed pre-compaction context usage.
+    fake.push("thread/tokenUsage/updated", {
+      threadId: "t-compact",
+      tokenUsage: { last: { totalTokens: 96000 }, modelContextWindow: 200000 },
+    });
+
+    // Reject custom arguments since Codex thread/compact/start takes none.
+    await assert.rejects(
+      () => adapter.runCommand({ session_id: "t-compact", command_id: "compact", args: "keep code" }, ctx),
+      (err: unknown) => (err as { code?: string })?.code === "invalid_argument",
+    );
+
+    await adapter.runCommand({ session_id: "t-compact", command_id: "compact" }, ctx);
+    const compactCall = fake.calls.find((c) => c.method === "thread/compact/start");
+    assert.deepEqual(compactCall?.params, { threadId: "t-compact" });
+
+    // Session transitions to running and disables compact while active.
+    const starting = await adapter.getSnapshot({ session_id: "t-compact" }, ctx);
+    assert.equal(starting.session.status, "running");
+    assert.equal(starting.session.commands.find((c) => c.name === "compact")?.disabled, true);
+
+    fake.push("turn/started", { threadId: "t-compact", turn: { id: "turn-cmp" } });
+    fake.push("item/started", {
+      threadId: "t-compact",
+      turnId: "turn-cmp",
+      item: { id: "cmp-item-1", type: "contextCompaction" },
+    });
+    const during = await adapter.getSnapshot({ session_id: "t-compact" }, ctx);
+    const runningNotice = during.turns[0]?.items.find((i) => i.type === "notice" && i.kind === "compaction");
+    assert.ok(runningNotice, "running compaction notice must appear on item/started");
+    assert.equal(during.turns[0]?.status, "running");
+
+    fake.push("thread/tokenUsage/updated", {
+      threadId: "t-compact",
+      tokenUsage: { last: { totalTokens: 14000 }, modelContextWindow: 200000 },
+    });
+    fake.push("item/completed", {
+      threadId: "t-compact",
+      turnId: "turn-cmp",
+      item: { id: "cmp-item-1", type: "contextCompaction" },
+    });
+    fake.push("thread/compacted", { threadId: "t-compact", turnId: "turn-cmp" });
+    fake.push("turn/completed", { threadId: "t-compact", turn: { id: "turn-cmp", status: "completed" } });
+
+    const done = await adapter.getSnapshot({ session_id: "t-compact" }, ctx);
+    assert.equal(done.session.status, "idle");
+    assert.equal(done.session.commands.find((c) => c.name === "compact")?.disabled, undefined);
+    assert.equal(done.turns.length, 1);
+    assert.equal(done.turns[0]?.status, "completed");
+    const notices = done.turns[0]!.items.filter((i) => i.type === "notice" && i.kind === "compaction");
+    assert.equal(notices.length, 1, "thread/compacted must not duplicate the contextCompaction notice");
+    assert.deepEqual(notices[0]?.ext?.["aa/compaction"], { tokens_before: 96000, tokens_after: 14000 });
+  } finally {
+    await adapter.close();
+  }
+});
+
+test("handles legacy thread/compacted notification without contextCompaction item", async () => {
+  const fake = new FakeRpc();
+  fake.willRespond("initialize", {});
+  fake.willRespond("model/list", { data: [{ id: "gpt-6.1-sol" }] });
+  fake.willRespond("permissionProfile/list", { data: [] });
+  fake.willRespond("thread/start", { thread: { id: "t-legacy-cmp" } });
+  fake.willRespond("thread/compact/start", {});
+  const adapter = await CodexAdapter.connect({ rpc: fake, defaultCwd: "/c" });
+  try {
+    const ctx = { signal: new AbortController().signal };
+    await adapter.createSession({ cwd: "/c" }, ctx);
+    await adapter.runSessionAction({ session_id: "t-legacy-cmp", action_id: "compact_context" }, ctx);
+    fake.push("thread/compacted", { threadId: "t-legacy-cmp", turnId: "legacy-turn-1" });
+    const snap = await adapter.getSnapshot({ session_id: "t-legacy-cmp" }, ctx);
+    assert.equal(snap.session.status, "idle");
+    assert.equal(snap.turns.length, 1);
+    assert.equal(snap.turns[0]?.status, "completed");
+    const notice = snap.turns[0]?.items.find((i) => i.type === "notice" && i.kind === "compaction");
+    assert.ok(notice);
+  } finally {
+    await adapter.close();
+  }
+});

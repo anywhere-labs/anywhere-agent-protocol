@@ -1,5 +1,6 @@
 import {
   cap,
+  type Command,
   type Selection,
   type SelectionValue,
   type SessionCapabilities,
@@ -92,6 +93,22 @@ export function buildCodexPreSessionSelections(
   return selections;
 }
 
+export function buildCodexCommands(flags: { running: boolean; exists?: boolean }): Command[] {
+  const disabled = flags.running || flags.exists === false;
+  const disabledReason = flags.running ? "turn_running" : flags.exists === false ? "no_session" : undefined;
+  return [
+    {
+      id: "compact",
+      name: "compact",
+      description: "Compact the conversation context.",
+      source: "builtin",
+      execution: "action",
+      args: { mode: "none" },
+      ...(disabled ? { disabled: true, ...(disabledReason ? { disabled_reason: disabledReason } : {}) } : {}),
+    },
+  ];
+}
+
 export function buildCodexCapabilities(flags: { running: boolean }): SessionCapabilities {
   const busy = flags.running;
   return {
@@ -104,7 +121,7 @@ export function buildCodexCapabilities(flags: { running: boolean }): SessionCapa
     fork: busy ? cap(true, false, "turn_running") : cap(true, true),
     rewind: cap(false, false, "files_not_supported"),
     set_selections: cap(true, true),
-    run_command: cap(false),
+    run_command: busy ? cap(true, false, "turn_running") : cap(true, true),
     input_image: cap(true, true),
     input_audio: cap(false),
     input_file: cap(true, true),

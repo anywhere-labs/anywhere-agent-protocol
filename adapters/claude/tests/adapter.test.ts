@@ -6,7 +6,7 @@ import { afterEach, describe, it } from 'node:test';
 
 import type { CallOptions, ContentPart, Interaction, Snapshot } from '@anywhere-labs/aap';
 
-import { ClaudeAgentAdapter, type ClaudeAdapterOptions } from '../src/adapter.js';
+import { ClaudeAgentAdapter, resolveClaudeCodeExecutable, type ClaudeAdapterOptions } from '../src/adapter.js';
 import { FakeSdk, assistantMsg, userMsg } from './fake-sdk.js';
 
 const ctx: CallOptions = { signal: new AbortController().signal };
@@ -889,6 +889,42 @@ describe('ClaudeAgentAdapter — turn completion status & delayed result fallbac
     assert.equal(res.deleted, true);
     assert.deepEqual(h.fake.archived, ['sess-archive']);
     assert.ok(!(await h.adapter.getSessions({}, ctx)).sessions.some((s) => s.id === 'sess-archive'));
+  });
+
+  it('resolves Windows npm claude.cmd / extensionless POSIX shims to cli.js or falls back to bundled binary', () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), 'claude-win-exec-'));
+    cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+
+    const cliJs = path.join(dir, 'node_modules', '@anthropic-ai', 'claude-code', 'cli.js');
+    mkdirSync(path.dirname(cliJs), { recursive: true });
+    writeFileSync(cliJs, '// claude cli\n', 'utf8');
+
+    const cmdShim = path.join(dir, 'claude.cmd');
+    writeFileSync(
+      cmdShim,
+      '@ECHO off\r\n"%_prog%"  "%dp0%\\node_modules\\@anthropic-ai\\claude-code\\cli.js" %*\r\n',
+      'utf8',
+    );
+    const posixShim = path.join(dir, 'claude');
+    writeFileSync(posixShim, '#!/bin/sh\nexec node cli.js "$@"\n', 'utf8');
+    const unresolvableCmd = path.join(dir, 'broken.cmd');
+    writeFileSync(unresolvableCmd, '@echo off\r\necho nope\r\n', 'utf8');
+    const orphanPosix = path.join(dir, 'orphan');
+    writeFileSync(orphanPosix, '#!/bin/sh\nexec node missing.js\n', 'utf8');
+    const ps1Shim = path.join(dir, 'claude.ps1');
+    writeFileSync(ps1Shim, '& node cli.js $args\n', 'utf8');
+    const nativeExe = path.join(dir, 'claude.exe');
+    writeFileSync(nativeExe, 'MZ', 'utf8');
+
+    assert.equal(resolveClaudeCodeExecutable(cmdShim, { platform: 'win32' }), cliJs);
+    assert.equal(resolveClaudeCodeExecutable(unresolvableCmd, { platform: 'win32' }), undefined);
+    assert.equal(resolveClaudeCodeExecutable(posixShim, { platform: 'win32' }), nativeExe);
+    rmSync(nativeExe);
+    assert.equal(resolveClaudeCodeExecutable(posixShim, { platform: 'win32' }), cliJs);
+    assert.equal(resolveClaudeCodeExecutable(orphanPosix, { platform: 'win32' }), undefined);
+    assert.equal(resolveClaudeCodeExecutable(ps1Shim, { platform: 'win32' }), undefined);
+    assert.equal(resolveClaudeCodeExecutable(cliJs, { platform: 'win32' }), cliJs);
+    assert.equal(resolveClaudeCodeExecutable(posixShim, { platform: 'darwin' }), posixShim);
   });
 });
 

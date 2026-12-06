@@ -66,6 +66,7 @@ import {
   DEFAULT_SECONDARY_APP_DATA_DIR,
   agySettingsPath,
   deleteIdleConversationFiles,
+  extractAgyCompactionSummary,
   hasPrecompactBackupSync,
   hasSessionContentSync,
   inferSessionAppDataDir,
@@ -81,6 +82,8 @@ import {
   writeAnnotationPatch,
   type AgyPermissionPreset,
   type DiscoveredSubagentRef,
+  type ParsedTranscriptResult,
+  type TranscriptCheckpoint,
 } from "./store.js";
 import type {
   AgyAvailableCommand,
@@ -167,6 +170,39 @@ interface ManagedTurnAccumulator {
   activeThoughtItemId?: ID;
   activeThoughtByNativeId: Map<string, ID>;
   activeToolByToolCallId: Map<string, ID>;
+  /** True when this turn was triggered by `/compact` (or `compact_context`), so we emit & enrich a compaction notice. */
+  isCompactTurn?: boolean;
+  compactionNoticeId?: ID;
+  tokensBeforeCompact?: number;
+  startedAtMs?: number;
+}
+
+function isCompactUserText(text: string): boolean {
+  return /^\/compact(?:\s|$)/iu.test(text.trim());
+}
+
+function isCompactCommandInput(input: Pick<DispatchSendInput, "parts" | "command">): boolean {
+  if (input.command) {
+    const name = input.command.name.replace(/^\/+/u, "").toLowerCase();
+    const id = input.command.id.replace(/^\/+/u, "").toLowerCase();
+    return name === "compact" || id === "compact";
+  }
+  return input.parts.length === 1 && input.parts[0]?.type === "text" && isCompactUserText(input.parts[0].text);
+}
+
+function isCompactUserItem(item: Turn["items"][number] | undefined): boolean {
+  if (!item || item.type !== "user") return false;
+  if (item.command) {
+    const name = item.command.name.replace(/^\/+/u, "").toLowerCase();
+    const id = item.command.id.replace(/^\/+/u, "").toLowerCase();
+    if (name === "compact" || id === "compact") return true;
+  }
+  const text = item.parts
+    .filter((p): p is Extract<ContentPart, { type: "text" }> => p.type === "text")
+    .map((p) => p.text)
+    .join("\n")
+    .trim();
+  return text.length > 0 && isCompactUserText(text);
 }
 
 interface PendingReverseInteraction {
@@ -937,12 +973,19 @@ export class AgyAgentAdapter implements AapHandler {
 
   // ── Brain slots (documents, task logs, subagent timelines) ────────────────────────────────────
 
-  protected async attachBrainSlots(st: ManagedSessionState, signal?: AbortSignal): Promise<void> {
+  protected async attachBrainSlots(
+    st: ManagedSessionState,
+    signal?: AbortSignal,
+    preloadedTranscript?: ParsedTranscriptResult | null,
+  ): Promise<void> {
     if (signal?.aborted || !this.engine.hasSession(st.sessionId)) return;
     const index = this.readIndex();
     const childIds = index.childrenByParent.get(st.sessionId) ?? new Set<string>();
     const subagentMeta = new Map<string, DiscoveredSubagentRef>();
-    const parentTranscript = await readTranscriptFile(this.geminiDir, st.appDataDir, st.sessionId);
+    const parentTranscript =
+      preloadedTranscript !== undefined
+        ? preloadedTranscript
+        : await readTranscriptFile(this.geminiDir, st.appDataDir, st.sessionId);
     if (parentTranscript) {
       for (const ref of parentTranscript.subagents) {
         subagentMeta.set(ref.childSessionId, ref);
@@ -1147,6 +1190,34 @@ export class AgyAgentAdapter implements AapHandler {
         this.handleSubagentUpdate(st, raw, kind);
         break;
       }
+      case "compaction":
+      case "context_compaction":
+      case "checkpoint": {
+        const acc = this.ensureTurnAccumulator(st, slotId);
+        const turn = this.requireTurn(st, acc, slotId);
+        const noticeId = acc.compactionNoticeId ?? `cmp_${acc.turnId}`;
+        const existing = turn.items.find((it) => it.id === noticeId);
+        const seq = existing?.seq ?? this.engine.allocateItemSeq(st.sessionId, acc.turnId, slotId);
+        const summary = extractAgyCompactionSummary(raw.summary ?? raw.detail ?? raw.content);
+        const title =
+          typeof raw.title === "string" && raw.title.trim() ? raw.title.trim() : "Conversation compacted";
+        acc.compactionNoticeId = noticeId;
+        this.engine.upsertItem(
+          st.sessionId,
+          acc.turnId,
+          {
+            id: noticeId,
+            seq,
+            type: "notice",
+            kind: "compaction",
+            title,
+            ...(summary ? { detail: summary } : existing?.type === "notice" && existing.detail ? { detail: existing.detail } : {}),
+            ...(existing?.ext ? { ext: existing.ext } : {}),
+          },
+          { slotId },
+        );
+        break;
+      }
       default:
         break;
     }
@@ -1201,7 +1272,14 @@ export class AgyAgentAdapter implements AapHandler {
     if (!turn) return;
     const hasNonUser = turn.items.some((it) => it.type !== "user");
     const distinct = Boolean(nativeId && acc.activeUserItemId && nativeId !== acc.activeUserItemId);
-    if (!hasNonUser && !distinct) return;
+    // `agy acp`'s `session/load` omits CHECKPOINT steps and replays `/compact` as a bare
+    // `user_message_chunk` with no messageId followed directly by the next user turn's chunk.
+    // Split immediately after a replayed `/compact` user item so the next prompt is not fused into it.
+    const isReplayAfterCompact =
+      st.replaying &&
+      turn.items.length === 1 &&
+      isCompactUserItem(turn.items[0]);
+    if (!hasNonUser && !distinct && !isReplayAfterCompact) return;
     const endedAt = new Date().toISOString();
     if (turn.status === "running") {
       this.engine.upsertTurn(
@@ -1600,7 +1678,9 @@ export class AgyAgentAdapter implements AapHandler {
       const loaded = await this.loadNative(st);
       this.finalizeReplayTurn(st, preservedUpdatedAt);
       this.applySetup(st, loaded);
-      await this.restoreModelFromTranscript(st);
+      const transcript = await this.readTranscriptFallback(st).catch(() => null);
+      this.reconcileCompactionsFromTranscript(st, transcript, preservedUpdatedAt);
+      await this.restoreModelFromTranscript(st, transcript?.lastModel);
       this.engine.updateSession(sessionId, (cur) => ({
         ...cur,
         updated_at: cur.updated_at > preservedUpdatedAt ? cur.updated_at : preservedUpdatedAt,
@@ -1610,7 +1690,7 @@ export class AgyAgentAdapter implements AapHandler {
       st.everHydratedOnce = true;
       st.transcriptFallback = false;
       this.engine.setLoadState(sessionId, { state: "ready" });
-      await this.attachBrainSlots(st).catch(() => undefined);
+      await this.attachBrainSlots(st, undefined, transcript).catch(() => undefined);
       this.persistSessionHeader(st);
     } catch (err) {
       const mapped = agyErrorToAapError(err);
@@ -1746,9 +1826,113 @@ export class AgyAgentAdapter implements AapHandler {
    * `agy acp`'s `session/load` always reports the worker's default (`gemini-4-neon-high`) instead of
    * the model stored in the conversation, so we reconcile both the live ACP session and `st.configOptions`.
    */
-  protected async restoreModelFromTranscript(st: ManagedSessionState): Promise<void> {
+  /**
+   * Re-attaches compaction notices that `agy acp`'s `session/load` omits from its replay stream.
+   * Matches `CHECKPOINT` steps in `transcript.jsonl` to both explicit `/compact` turns and
+   * automatic mid-session compactions, and still synthesizes a compaction notice for `/compact`
+   * turns even when no local transcript file is available.
+   */
+  protected reconcileCompactionsFromTranscript(
+    st: ManagedSessionState,
+    transcript: ParsedTranscriptResult | null,
+    _preservedUpdatedAt: string,
+  ): void {
+    const turns = this.engine.getTurns(st.sessionId);
+    if (turns.length === 0) return;
+
+    const checkpoints: TranscriptCheckpoint[] = transcript?.checkpoints ?? [];
+    const usedCheckpoints = new Set<number>();
+
+    // Index turns that begin with a user message to align with `TranscriptCheckpoint.userTurnIndex`.
+    const userTurns: Turn[] = turns.filter((turn) => turn.items.some((it) => it.type === "user"));
+
+    const attachNotice = (turn: Turn, cp?: TranscriptCheckpoint): void => {
+      const existing = turn.items.find((it) => it.type === "notice" && it.kind === "compaction");
+      if (existing) {
+        if (cp?.summary && existing.type === "notice" && !existing.detail) {
+          this.engine.upsertItem(
+            st.sessionId,
+            turn.id,
+            { ...existing, detail: cp.summary },
+            { silent: true },
+          );
+        }
+        return;
+      }
+      const noticeId = cp ? `cp_${cp.stepIndex}` : `cmp_${turn.id}`;
+      const seq = this.engine.allocateItemSeq(st.sessionId, turn.id);
+      this.engine.upsertItem(
+        st.sessionId,
+        turn.id,
+        {
+          id: noticeId,
+          seq,
+          type: "notice",
+          kind: "compaction",
+          title: "Conversation compacted",
+          ...(cp?.summary ? { detail: cp.summary } : {}),
+        },
+        { silent: true },
+      );
+    };
+
+    // 1. Every replayed `/compact` turn must display a compaction notice.
+    for (let uIdx = 0; uIdx < userTurns.length; uIdx++) {
+      const turn = userTurns[uIdx]!;
+      const firstUser = turn.items.find((it) => it.type === "user");
+      if (!isCompactUserItem(firstUser)) continue;
+
+      let matchedIdx = checkpoints.findIndex(
+        (cp, idx) => !usedCheckpoints.has(idx) && cp.userTurnIndex === uIdx,
+      );
+      if (matchedIdx === -1) {
+        matchedIdx = checkpoints.findIndex(
+          (cp, idx) =>
+            !usedCheckpoints.has(idx) &&
+            cp.precedingUserText !== undefined &&
+            isCompactUserText(cp.precedingUserText),
+        );
+      }
+      if (matchedIdx >= 0) {
+        usedCheckpoints.add(matchedIdx);
+        attachNotice(turn, checkpoints[matchedIdx]);
+      } else {
+        attachNotice(turn);
+      }
+    }
+
+    // 2. Remaining checkpoints (auto-compactions during normal turns) attach to their user turn.
+    for (let idx = 0; idx < checkpoints.length; idx++) {
+      if (usedCheckpoints.has(idx)) continue;
+      const cp = checkpoints[idx]!;
+      const targetTurn =
+        cp.userTurnIndex >= 0 && cp.userTurnIndex < userTurns.length
+          ? userTurns[cp.userTurnIndex]
+          : turns[turns.length - 1];
+      if (!targetTurn) continue;
+      if (targetTurn.items.some((it) => it.id === `cp_${cp.stepIndex}`)) continue;
+      const seq = this.engine.allocateItemSeq(st.sessionId, targetTurn.id);
+      this.engine.upsertItem(
+        st.sessionId,
+        targetTurn.id,
+        {
+          id: `cp_${cp.stepIndex}`,
+          seq,
+          type: "notice",
+          kind: "compaction",
+          title: "Conversation compacted",
+          ...(cp.summary ? { detail: cp.summary } : {}),
+        },
+        { silent: true },
+      );
+    }
+  }
+
+  protected async restoreModelFromTranscript(st: ManagedSessionState, preloadedLastModel?: string): Promise<void> {
     if (st.configOptions.length === 0) return;
-    const lastModel = await readTranscriptLastModel(this.geminiDir, st.appDataDir, st.sessionId, this.appDataDirs());
+    const lastModel =
+      preloadedLastModel ??
+      (await readTranscriptLastModel(this.geminiDir, st.appDataDir, st.sessionId, this.appDataDirs()));
     if (!lastModel) return;
     const parsed = parseAgyModelSlugForConfig(lastModel, st.configOptions);
     if (!parsed.model) return;
@@ -2707,9 +2891,30 @@ export class AgyAgentAdapter implements AapHandler {
       parts: input.parts,
     });
 
+    const isCompact = isCompactCommandInput(input);
+    const tokensBeforeCompact = isCompact
+      ? this.engine.getSession(st.sessionId).usage?.context_used_tokens
+      : undefined;
+    const startedAtMs = Date.now();
+
     const acc = this.newAccumulator(turnId);
     acc.activeUserItemId = userItemId;
     acc.pendingLiveUserEchoItemIds.push(userItemId);
+    acc.startedAtMs = startedAtMs;
+    if (isCompact) {
+      acc.isCompactTurn = true;
+      acc.tokensBeforeCompact = tokensBeforeCompact;
+      const noticeId = `cmp_${turnId}`;
+      const noticeSeq = this.engine.allocateItemSeq(st.sessionId, turnId);
+      this.engine.upsertItem(st.sessionId, turnId, {
+        id: noticeId,
+        seq: noticeSeq,
+        type: "notice",
+        kind: "compaction",
+        title: "Conversation compacted",
+      });
+      acc.compactionNoticeId = noticeId;
+    }
     st.activeTurn = acc;
     const promptKey = `prompt_${randomUUID()}`;
     st.activePrompts.add(promptKey);
@@ -2757,8 +2962,41 @@ export class AgyAgentAdapter implements AapHandler {
       const turn = this.engine.getTurn(st.sessionId, acc.turnId);
       if (turn && turn.status === "running") {
         const cancelled = stopReason === "cancelled" || stopReason === "canceled";
+        if (acc.isCompactTurn && !cancelled) {
+          const noticeId = acc.compactionNoticeId ?? `cmp_${acc.turnId}`;
+          const existing = turn.items.find((it) => it.id === noticeId);
+          const tokensAfter = this.engine.getSession(st.sessionId).usage?.context_used_tokens;
+          const compactionExt =
+            acc.tokensBeforeCompact != null && tokensAfter != null
+              ? {
+                  ...(existing?.ext ?? {}),
+                  "aa/compaction": {
+                    tokens_before: acc.tokensBeforeCompact,
+                    tokens_after: tokensAfter,
+                  },
+                }
+              : existing?.ext;
+          const seq = existing?.seq ?? this.engine.allocateItemSeq(st.sessionId, acc.turnId);
+          this.engine.upsertItem(st.sessionId, acc.turnId, {
+            id: noticeId,
+            seq,
+            type: "notice",
+            kind: "compaction",
+            title: existing?.type === "notice" ? existing.title : "Conversation compacted",
+            ...(existing?.type === "notice" && existing.detail ? { detail: existing.detail } : {}),
+            ...(compactionExt ? { ext: compactionExt } : {}),
+          });
+          void this.enrichLiveCompactionFromTranscript(
+            st,
+            acc.turnId,
+            noticeId,
+            acc.startedAtMs ?? Date.now(),
+            compactionExt,
+          );
+        }
+        const refreshedTurn = this.engine.getTurn(st.sessionId, acc.turnId) ?? turn;
         this.engine.upsertTurn(st.sessionId, {
-          ...turn,
+          ...refreshedTurn,
           status: cancelled ? "interrupted" : "completed",
           ended_at: new Date().toISOString(),
         });
@@ -2769,6 +3007,57 @@ export class AgyAgentAdapter implements AapHandler {
     this.persistSessionHeader(st, undefined, "idle");
     this.maybeRecyclePendingWorker(st);
     void this.drainQueue(st);
+  }
+
+  /**
+   * After a live `/compact` turn resolves, reads the newly written `CHECKPOINT` summary from
+   * `transcript.jsonl` (retrying once if Antigravity flushes the log slightly after the RPC reply)
+   * so the compaction card's expandable summary populates without requiring a session reload.
+   */
+  protected async enrichLiveCompactionFromTranscript(
+    st: ManagedSessionState,
+    turnId: ID,
+    noticeId: ID,
+    startedAtMs: number,
+    compactionExt?: Record<string, unknown>,
+  ): Promise<void> {
+    const pickFreshSummary = (parsed: ParsedTranscriptResult): string | undefined => {
+      for (let i = parsed.checkpoints.length - 1; i >= 0; i--) {
+        const cp = parsed.checkpoints[i]!;
+        if (!cp.summary) continue;
+        const cpTime = cp.createdAt ? Date.parse(cp.createdAt) : Number.NaN;
+        if (Number.isFinite(cpTime) && cpTime >= startedAtMs - 5_000) {
+          return cp.summary;
+        }
+      }
+      return undefined;
+    };
+
+    try {
+      let parsed = await this.readTranscriptFallback(st);
+      if (!parsed) return;
+      let summary = pickFreshSummary(parsed);
+      if (!summary) {
+        await new Promise<void>((resolve) => {
+          const timer = setTimeout(resolve, 250);
+          timer.unref?.();
+        });
+        if (this.managedSessions.get(st.sessionId) !== st) return;
+        parsed = await this.readTranscriptFallback(st);
+        summary = parsed ? pickFreshSummary(parsed) : undefined;
+      }
+      if (!summary || this.managedSessions.get(st.sessionId) !== st) return;
+      const turn = this.engine.getTurn(st.sessionId, turnId);
+      const existing = turn?.items.find((it) => it.id === noticeId);
+      if (!turn || !existing || existing.type !== "notice") return;
+      this.engine.upsertItem(st.sessionId, turnId, {
+        ...existing,
+        detail: summary,
+        ...(compactionExt ? { ext: compactionExt } : {}),
+      });
+    } catch {
+      // Best-effort enrichment: the compaction notice itself is already visible.
+    }
   }
 
   protected failPrompt(st: ManagedSessionState, turnId: ID, promptKey: ID, err: unknown): void {

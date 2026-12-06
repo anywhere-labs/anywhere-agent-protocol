@@ -1,4 +1,6 @@
 import { spawn, type ChildProcess } from "node:child_process";
+import { closeSync, openSync, readFileSync, readSync, readdirSync, statSync } from "node:fs";
+import path from "node:path";
 import * as readline from "node:readline";
 import type { Readable, Writable } from "node:stream";
 
@@ -30,6 +32,193 @@ export function formatSlashCommandLine(command: CommandInvocation): string {
   const cleanName = normalizeCommandName(command.name);
   const trimmedArgs = command.args?.trim();
   return trimmedArgs ? `/${cleanName} ${trimmedArgs}` : `/${cleanName}`;
+}
+
+// ── Windows executable / npm shim spawning helpers ───────────────────────────────────────────────────────────
+
+const WINDOWS_CMD_EXT_RE = /\.(?:cmd|bat)$/iu;
+
+function isRegularFile(filePath: string): boolean {
+  try {
+    return statSync(filePath).isFile();
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Returns true if `filePath` is a POSIX shell script (starts with `#!`), which npm / yarn / pnpm
+ * write alongside `.cmd` shims on Windows for Git Bash / Cygwin and which `CreateProcess` cannot run.
+ */
+export function isWindowsPosixShim(filePath: string): boolean {
+  let fd: number | undefined;
+  try {
+    fd = openSync(filePath, "r");
+    const buf = Buffer.alloc(2);
+    const bytes = readSync(fd, buf, 0, 2, 0);
+    return bytes === 2 && buf[0] === 0x23 && buf[1] === 0x21; // "#!"
+  } catch {
+    return false;
+  } finally {
+    if (fd !== undefined) {
+      try {
+        closeSync(fd);
+      } catch {
+        // ignore close errors
+      }
+    }
+  }
+}
+
+/**
+ * Resolves a Windows npm / nvm4w / pnpm / yarn / npx `.cmd` or `.bat` shim to its underlying
+ * JavaScript / TypeScript entrypoint (e.g. `node_modules/@anthropic-ai/claude-code/cli.js`),
+ * returning the absolute path when the target file exists on disk.
+ */
+export function resolveWindowsCmdShimToJs(cmdPath: string): string | undefined {
+  if (!WINDOWS_CMD_EXT_RE.test(cmdPath)) return undefined;
+  let content: string;
+  try {
+    const stat = statSync(cmdPath);
+    if (!stat.isFile() || stat.size > 64 * 1024) return undefined;
+    content = readFileSync(cmdPath, "utf8");
+  } catch {
+    return undefined;
+  }
+  const dir = path.dirname(cmdPath);
+  // Matches `"%dp0%\node_modules\...\cli.js"`, `"%~dp0\node_modules\npm\bin\npx-cli.js"`,
+  // `SET "NPX_CLI_JS=%~dp0\..."`, and forward-slash variants.
+  const pattern = /%(?:~)?dp0%[\\/]*([^"\r\n<>|?*]+?\.(?:[cm]?js|tsx?|jsx))/giu;
+  for (const match of content.matchAll(pattern)) {
+    const rawRel = match[1]?.trim();
+    if (!rawRel) continue;
+    const normalizedRel = rawRel.replace(/[\\/]+/gu, path.sep);
+    const candidate = path.resolve(dir, normalizedRel);
+    if (isRegularFile(candidate)) return candidate;
+  }
+  return undefined;
+}
+
+function windowsPathExts(env: NodeJS.ProcessEnv): string[] {
+  const raw = Object.entries(env).find(([k]) => k.toUpperCase() === "PATHEXT")?.[1] ?? ".COM;.EXE;.BAT;.CMD";
+  const out: string[] = [];
+  for (const part of raw.split(";")) {
+    const trimmed = part.trim().toLowerCase();
+    if (!trimmed) continue;
+    const ext = trimmed.startsWith(".") ? trimmed : `.${trimmed}`;
+    if (!out.includes(ext)) out.push(ext);
+  }
+  return out.length > 0 ? out : [".com", ".exe", ".bat", ".cmd"];
+}
+
+function resolveWindowsBinaryOnPath(name: string, env: NodeJS.ProcessEnv): string | undefined {
+  const exts = windowsPathExts(env);
+  const lower = name.toLowerCase();
+  const hasPathSep = name.includes("\\") || name.includes("/");
+  const hasKnownExt = exts.some((ext) => lower.endsWith(ext));
+
+  if (hasPathSep) {
+    const resolved = path.resolve(name);
+    if (!hasKnownExt) {
+      for (const ext of exts) {
+        const candidate = `${resolved}${ext}`;
+        if (isRegularFile(candidate)) return candidate;
+      }
+    }
+    if (isRegularFile(resolved) && !isWindowsPosixShim(resolved)) return resolved;
+    return undefined;
+  }
+
+  const pathVar = Object.entries(env).find(([k]) => k.toUpperCase() === "PATH")?.[1] ?? "";
+  const dirs = pathVar.split(";").filter(Boolean);
+  for (const dir of dirs) {
+    let entries: string[];
+    try {
+      entries = readdirSync(dir);
+    } catch {
+      continue;
+    }
+    const lowerMap = new Map<string, string>();
+    for (const entry of entries) {
+      const k = entry.toLowerCase();
+      if (!lowerMap.has(k)) lowerMap.set(k, entry);
+    }
+    const candidates = hasKnownExt ? [lower] : exts.map((ext) => `${lower}${ext}`);
+    for (const key of candidates) {
+      const actual = lowerMap.get(key);
+      if (!actual) continue;
+      const full = path.join(dir, actual);
+      if (isRegularFile(full)) return full;
+    }
+  }
+  return undefined;
+}
+
+function resolveWindowsNodeBinary(env: NodeJS.ProcessEnv, nodeExecPath?: string): string {
+  if (nodeExecPath) return nodeExecPath;
+  if (!process.versions.electron) return process.execPath;
+  return resolveWindowsBinaryOnPath("node.exe", env) ?? "node.exe";
+}
+
+function quoteForCmdExe(token: string): string {
+  if (token.length === 0) return '""';
+  const escaped = token.replace(/"/gu, '""');
+  return /[\s&|<>^%()!"]/u.test(token) ? `"${escaped}"` : escaped;
+}
+
+export interface ResolvedWindowsSpawn {
+  command: string;
+  args: string[];
+  windowsVerbatimArguments?: boolean;
+}
+
+/**
+ * Resolves a command + argv for safe spawning across platforms, specifically preventing Node 22+
+ * `EINVAL` errors on Windows when spawning npm `.cmd`/`.bat` shims or extensionless POSIX shims:
+ * 1. Resolves bare commands or extensionless shims preferring `PATHEXT` (never `#!` shell shims).
+ * 2. When targeting an npm/pnpm/yarn/npx `.cmd`/`.bat` shim with a JS entrypoint, spawns `node <entry.js> ...args`
+ *    directly without `cmd.exe` (clean argv, clean `child.kill()`, zero shell metacharacter injection).
+ * 3. For non-JS `.cmd`/`.bat` batch scripts, delegates to `cmd.exe /d /s /c` with `windowsVerbatimArguments`.
+ */
+export function resolveWindowsSpawnCommand(
+  command: string,
+  args: readonly string[] = [],
+  options?: { platform?: NodeJS.Platform; env?: NodeJS.ProcessEnv; nodeExecPath?: string },
+): ResolvedWindowsSpawn {
+  const platform = options?.platform ?? process.platform;
+  if (platform !== "win32") {
+    return { command, args: [...args] };
+  }
+  const env = options?.env ?? process.env;
+  let target = command;
+
+  // If an explicit extensionless path (e.g. legacy `C:\nvm4w\nodejs\codex`) points to a POSIX `#!` shim,
+  // or if `command` is a bare name like `npx` / `codex` without extension, resolve via PATHEXT first.
+  const lower = target.toLowerCase();
+  const hasExplicitExeOrCmd = /\.(?:exe|com|cmd|bat)$/iu.test(lower);
+  if (!hasExplicitExeOrCmd) {
+    const resolved = resolveWindowsBinaryOnPath(target, env);
+    if (resolved) target = resolved;
+  }
+
+  if (WINDOWS_CMD_EXT_RE.test(target)) {
+    const jsEntry = resolveWindowsCmdShimToJs(target);
+    if (jsEntry) {
+      return {
+        command: resolveWindowsNodeBinary(env, options?.nodeExecPath),
+        args: [jsEntry, ...args],
+      };
+    }
+    const comspec = Object.entries(env).find(([k]) => k.toUpperCase() === "COMSPEC")?.[1] ?? "cmd.exe";
+    const cmdLine = [target, ...args].map(quoteForCmdExe).join(" ");
+    return {
+      command: comspec,
+      args: ["/d", "/s", "/c", `"${cmdLine}"`],
+      windowsVerbatimArguments: true,
+    };
+  }
+
+  return { command: target, args: [...args] };
 }
 
 // ── Bidirectional NDJSON JSON-RPC 2.0 over stdio ─────────────────────────────────────────────────────────────
@@ -219,11 +408,14 @@ export class StdioJsonRpcConnection {
     options?: StdioJsonRpcSpawnOptions,
   ): StdioJsonRpcConnection {
     const label = options?.label ?? "ACP";
-    const child = spawn(command, [...args], {
+    const env = sanitizeChildEnv(process.env, options?.env);
+    const resolved = resolveWindowsSpawnCommand(command, args, { env });
+    const child = spawn(resolved.command, resolved.args, {
       cwd: options?.cwd,
-      env: sanitizeChildEnv(process.env, options?.env),
+      env,
       stdio: ["pipe", "pipe", "pipe"],
       windowsHide: true,
+      ...(resolved.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
     });
     if (!child.stdout || !child.stdin) {
       throw new AapError("internal", `Failed to open stdio pipes for ${label} command: ${command}`);

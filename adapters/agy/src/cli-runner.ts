@@ -1,6 +1,7 @@
 import { execFile } from "node:child_process";
 
 import { AapError } from "@anywhere-labs/aap";
+import { resolveWindowsSpawnCommand } from "@anywhere-labs/aap/adapters";
 
 import { sanitizeChildEnv } from "./jsonrpc.js";
 import type { AgyCustomAgentEntry, AgyModelEntry, AgyModelFamily, AgyUsageReport } from "./types.js";
@@ -140,16 +141,19 @@ function runExecFile(
       reject(new AapError("cancelled", `agy ${args[0] ?? ""} aborted`));
       return;
     }
+    const env = sanitizeChildEnv(process.env, options.env);
+    const resolved = resolveWindowsSpawnCommand(command, args, { env });
     execFile(
-      command,
-      [...args],
+      resolved.command,
+      resolved.args,
       {
         cwd: options.cwd,
-        env: sanitizeChildEnv(process.env, options.env),
+        env,
         timeout: options.timeoutMs ?? 20_000,
         maxBuffer: 4 * 1024 * 1024,
         signal: options.signal,
         windowsHide: true,
+        ...(resolved.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
       },
       (err, stdout, stderr) => {
         if (err) {

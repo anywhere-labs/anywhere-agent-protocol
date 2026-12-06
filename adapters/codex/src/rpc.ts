@@ -2,7 +2,7 @@ import { spawn, type ChildProcess } from "node:child_process";
 import * as readline from "node:readline";
 
 import { AapError } from "@anywhere-labs/aap";
-import { sanitizeChildEnv } from "@anywhere-labs/aap/adapters";
+import { resolveWindowsSpawnCommand, sanitizeChildEnv } from "@anywhere-labs/aap/adapters";
 
 export type RpcId = number | string;
 
@@ -66,11 +66,14 @@ export class CodexRpc implements CodexRpcLike {
   private readonly child: ChildProcess;
 
   constructor(options: CodexRpcOptions = {}) {
-    this.child = spawn(options.executable ?? "codex", options.args ?? ["app-server"], {
+    const env = sanitizeChildEnv(process.env, options.env);
+    const resolved = resolveWindowsSpawnCommand(options.executable ?? "codex", options.args ?? ["app-server"], { env });
+    this.child = spawn(resolved.command, resolved.args, {
       cwd: options.cwd,
-      env: sanitizeChildEnv(process.env, options.env),
+      env,
       stdio: ["pipe", "pipe", "pipe"],
       windowsHide: true,
+      ...(resolved.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
     });
     this.child.on("error", (err) => this.shutdown(`Failed to run codex: ${err.message}`));
     this.child.on("exit", (code, signal) => this.shutdown(`codex app-server exited (${signal ?? code ?? "unknown"})`));

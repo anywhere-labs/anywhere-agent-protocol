@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { realpathSync } from "node:fs";
+import { realpathSync, statSync } from "node:fs";
 import { open, readFile, readdir, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -42,7 +42,12 @@ import {
   type Turn,
   type WatchEvent,
 } from "@anywhere-labs/aap";
-import { normalizeCommandName, sanitizeChildEnv } from "@anywhere-labs/aap/adapters";
+import {
+  isWindowsPosixShim,
+  normalizeCommandName,
+  resolveWindowsCmdShimToJs,
+  sanitizeChildEnv,
+} from "@anywhere-labs/aap/adapters";
 import * as sdk from "@anthropic-ai/claude-agent-sdk";
 import type {
   ModelInfo,
@@ -106,6 +111,66 @@ export interface ClaudeAdapterOptions {
   /** Claude's config root (where `projects/` holds transcripts); defaults to `$CLAUDE_CONFIG_DIR` or `~/.claude`. */
   claudeConfigDir?: string;
   sdk?: ClaudeSdk;
+}
+
+/** Extensions that `@anthropic-ai/claude-agent-sdk` launches via Node instead of as a native binary. */
+const CLAUDE_SDK_SCRIPT_EXTS = [".js", ".mjs", ".tsx", ".ts", ".jsx"] as const;
+
+function isClaudeSdkScriptPath(filePath: string): boolean {
+  return CLAUDE_SDK_SCRIPT_EXTS.some((ext) => filePath.endsWith(ext));
+}
+
+function isRegularFileSync(filePath: string): boolean {
+  try {
+    return statSync(filePath).isFile();
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Normalizes `claudeExecutable` for `@anthropic-ai/claude-agent-sdk`'s `pathToClaudeCodeExecutable`:
+ * On Windows, the SDK spawns any path not ending in `.js`/`.mjs`/`.ts`/`.tsx`/`.jsx` directly as a
+ * native binary without a shell, which fails on npm `.cmd`/`.bat` shims, `.ps1` scripts, and
+ * extensionless `#!/bin/sh` shims (e.g. `C:\nvm4w\nodejs\claude`).
+ * - Resolves `.cmd`/`.bat` npm shims to their underlying `cli.js` when present;
+ * - Resolves extensionless `#!/bin/sh` shims via sibling `.exe` or `.cmd` -> `cli.js`;
+ * - Returns `undefined` when unlaunchable so the SDK falls back cleanly to its bundled `claude.exe`.
+ */
+export function resolveClaudeCodeExecutable(
+  executable: string | undefined,
+  options?: { platform?: NodeJS.Platform },
+): string | undefined {
+  if (!executable) return undefined;
+  const platform = options?.platform ?? process.platform;
+  if (platform !== "win32") return executable;
+
+  if (isClaudeSdkScriptPath(executable)) return executable;
+  const lower = executable.toLowerCase();
+  if (lower.endsWith(".exe") || lower.endsWith(".com")) return executable;
+  if (lower.endsWith(".ps1")) return undefined;
+
+  if (lower.endsWith(".cmd") || lower.endsWith(".bat")) {
+    const jsEntry = resolveWindowsCmdShimToJs(executable);
+    return jsEntry && isClaudeSdkScriptPath(jsEntry) ? jsEntry : undefined;
+  }
+
+  // Extensionless path (e.g. `C:\nvm4w\nodejs\claude` from npm/nvm4w): check sibling `.exe`, then `.cmd`/`.bat` -> `cli.js`.
+  for (const exeExt of [".exe", ".com"]) {
+    const siblingExe = `${executable}${exeExt}`;
+    if (isRegularFileSync(siblingExe)) return siblingExe;
+  }
+  for (const cmdExt of [".cmd", ".bat"]) {
+    const siblingCmd = `${executable}${cmdExt}`;
+    if (isRegularFileSync(siblingCmd)) {
+      const jsEntry = resolveWindowsCmdShimToJs(siblingCmd);
+      if (jsEntry && isClaudeSdkScriptPath(jsEntry)) return jsEntry;
+    }
+  }
+  if (isRegularFileSync(executable) && isWindowsPosixShim(executable)) {
+    return undefined;
+  }
+  return executable;
 }
 
 interface ClaudeCatalog {
@@ -396,9 +461,10 @@ export class ClaudeAgentAdapter implements AapHandler {
 
   protected baseQueryOptions(cwd: string): Record<string, unknown> {
     const needsCleanEnv = Boolean(this.options.env) || process.env.ELECTRON_RUN_AS_NODE !== undefined;
+    const claudeExecutable = resolveClaudeCodeExecutable(this.options.claudeExecutable);
     return {
       cwd,
-      ...(this.options.claudeExecutable ? { pathToClaudeCodeExecutable: this.options.claudeExecutable } : {}),
+      ...(claudeExecutable ? { pathToClaudeCodeExecutable: claudeExecutable } : {}),
       ...(needsCleanEnv ? { env: sanitizeChildEnv(process.env, this.options.env) } : {}),
       ...(this.options.onStderr ? { stderr: (data: string) => this.options.onStderr?.(data.trimEnd()) } : {}),
     };

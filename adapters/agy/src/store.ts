@@ -658,11 +658,38 @@ export interface DiscoveredSubagentRef {
   typeName?: string;
 }
 
+export interface TranscriptCheckpoint {
+  stepIndex: number;
+  /** 0-based index among non-empty USER_INPUT turns preceding this checkpoint (-1 if before any user turn). */
+  userTurnIndex: number;
+  /** Cleaned text of the preceding USER_INPUT turn, if any. */
+  precedingUserText?: string;
+  createdAt?: string;
+  summary?: string;
+}
+
 export interface ParsedTranscriptResult {
   turns: Turn[];
   subagents: DiscoveredSubagentRef[];
+  checkpoints: TranscriptCheckpoint[];
   /** Last non-empty model slug observed in `transcript.jsonl` (e.g. `gemini-4-hydrogen-medium`). */
   lastModel?: string;
+}
+
+/**
+ * Extracts a human-readable summary from an Antigravity `CHECKPOINT` step.
+ * Antigravity wraps the generated progress summary inside `<summary>...</summary>` surrounded by
+ * internal resumption instructions; prefer the inner `<summary>` body when present.
+ */
+export function extractAgyCompactionSummary(raw: unknown): string | undefined {
+  if (typeof raw !== "string") return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  const match = /<summary>\s*([\s\S]*?)\s*<\/summary>/iu.exec(trimmed);
+  if (match && match[1]?.trim()) {
+    return match[1].trim().slice(0, 4000);
+  }
+  return trimmed.slice(0, 4000);
 }
 
 export function cleanUserRequestWrapper(raw: string): string {
@@ -715,12 +742,15 @@ function extractSubagentIdFromOutput(output: string): string | undefined {
 export function parseTranscriptJsonl(rawJsonl: string, fallbackTimestamp = new Date().toISOString()): ParsedTranscriptResult {
   const turns: Turn[] = [];
   const subagents: DiscoveredSubagentRef[] = [];
+  const checkpoints: TranscriptCheckpoint[] = [];
   const seenSubagents = new Set<string>();
 
   let currentTurn: Turn | null = null;
   let nextItemSeq = 0;
   let pendingTools: Array<{ item: ToolItem; isSubagent: boolean; role?: string; typeName?: string }> = [];
   let lastModel: string | undefined;
+  let userTurnIndex = -1;
+  let lastUserText: string | undefined;
 
   const ensureTurn = (startedAt: string): Turn => {
     if (currentTurn) return currentTurn;
@@ -758,6 +788,8 @@ export function parseTranscriptJsonl(rawJsonl: string, fallbackTimestamp = new D
     if (step.type === "USER_INPUT") {
       const text = cleanUserRequestWrapper(typeof step.content === "string" ? step.content : "");
       if (!text) continue;
+      userTurnIndex += 1;
+      lastUserText = text;
       if (currentTurn) {
         currentTurn.ended_at = currentTurn.ended_at ?? ts;
       }
@@ -786,15 +818,21 @@ export function parseTranscriptJsonl(rawJsonl: string, fallbackTimestamp = new D
     if (step.type === "CHECKPOINT") {
       const turn = ensureTurn(ts);
       turn.ended_at = ts;
+      const summary = extractAgyCompactionSummary(step.content);
+      checkpoints.push({
+        stepIndex: stepIdx,
+        userTurnIndex,
+        ...(lastUserText !== undefined ? { precedingUserText: lastUserText } : {}),
+        createdAt: ts,
+        ...(summary ? { summary } : {}),
+      });
       turn.items.push({
         id: `cp_${stepIdx}`,
         seq: nextItemSeq++,
         type: "notice",
         kind: "compaction",
         title: "Conversation compacted",
-        ...(typeof step.content === "string" && step.content.trim()
-          ? { detail: step.content.trim().slice(0, 4000) }
-          : {}),
+        ...(summary ? { detail: summary } : {}),
       });
       continue;
     }
@@ -918,7 +956,7 @@ export function parseTranscriptJsonl(rawJsonl: string, fallbackTimestamp = new D
     }
   }
 
-  return { turns, subagents, ...(lastModel ? { lastModel } : {}) };
+  return { turns, subagents, checkpoints, ...(lastModel ? { lastModel } : {}) };
 }
 
 function candidateTranscriptPaths(
