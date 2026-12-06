@@ -1702,10 +1702,39 @@ export class AcpAgentAdapter implements AapHandler {
   }
 
   async runSessionAction(
-    _params: { session_id: ID; action_id: string; input?: string },
-    _ctx: CallOptions,
+    params: { session_id: ID; action_id: string; input?: string },
+    ctx: CallOptions,
   ): Promise<RunSessionActionResponse> {
-    throw new AapError("unsupported_capability", "No custom session actions registered on ACP adapter");
+    if (params.action_id !== "reload") {
+      throw new AapError("unsupported_capability", `Unknown session action: ${params.action_id}`);
+    }
+    const st = this.managedSessions.get(params.session_id);
+    if (!st) {
+      throw new AapError("not_found", `Session not found: ${params.session_id}`);
+    }
+    const assertIdle = () => {
+      const cur = this.engine.getSession(st.sessionId);
+      if (st.running || cur.status === "running" || cur.status === "waiting_interaction") {
+        throw new AapError("busy", "Wait for the running turn to finish before reloading");
+      }
+    };
+    assertIdle();
+    if (st.hydrating) {
+      st.hydrating.abort.abort();
+      await st.hydrating.promise.catch(() => undefined);
+      assertIdle();
+    }
+    for (const slot of this.engine.getSnapshot(st.sessionId, 0).slots) {
+      this.engine.deleteSlot(st.sessionId, slot.id);
+    }
+    st.hydrated = false;
+    st.resumed = false;
+    st.activeTurn = null;
+    st.subagentTurns.clear();
+    st.terminals.clear();
+    this.engine.resetTimelineEpoch(st.sessionId, []);
+    await this.ensureHydrated(st.sessionId, ctx.signal);
+    return { session: this.engine.getSession(st.sessionId) };
   }
 
   async getSnapshot(params: { session_id: ID; max_turns?: number }, ctx: CallOptions): Promise<Snapshot> {

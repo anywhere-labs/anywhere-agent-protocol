@@ -349,3 +349,53 @@ test("permission levels are the Codex app's three, starting where the user's con
     await adapter.close();
   }
 });
+
+test("runSessionAction reload re-reads thread history when idle and rejects when busy", async () => {
+  const fake = new FakeRpc();
+  fake.willRespond("initialize", {});
+  fake.willRespond("model/list", { data: [{ id: "m" }] });
+  fake.willRespond("permissionProfile/list", { data: [] });
+  fake.willRespond("thread/list", {
+    data: [{ id: "t-reload", cwd: "/rl", name: "Reload Thread", createdAt: 1700000000, updatedAt: 1700000010 }],
+    nextCursor: null,
+  });
+  fake.willRespond("thread/read", {
+    thread: {
+      id: "t-reload",
+      turns: [{ id: "turn-1", status: "completed", startedAt: 1700000001, completedAt: 1700000002, items: [{ id: "u1", type: "userMessage", content: [{ type: "text", text: "hi" }] }] }],
+    },
+  });
+  const adapter = await CodexAdapter.connect({ rpc: fake, defaultCwd: "/rl" });
+  try {
+    const ctx = { signal: new AbortController().signal };
+    await adapter.getSessions({}, ctx);
+    const before = await adapter.getSnapshot({ session_id: "t-reload" }, ctx);
+    assert.equal(before.turns.length, 1);
+
+    // Queue a fresh thread/read response with 2 turns for reload.
+    fake.willRespond("thread/read", {
+      thread: {
+        id: "t-reload",
+        turns: [
+          { id: "turn-1", status: "completed", startedAt: 1700000001, completedAt: 1700000002, items: [{ id: "u1", type: "userMessage", content: [{ type: "text", text: "hi" }] }] },
+          { id: "turn-2", status: "completed", startedAt: 1700000003, completedAt: 1700000004, items: [{ id: "u2", type: "userMessage", content: [{ type: "text", text: "again" }] }] },
+        ],
+      },
+    });
+    const reloaded = await adapter.runSessionAction({ session_id: "t-reload", action_id: "reload" }, ctx);
+    assert.equal(reloaded.session?.id, "t-reload");
+    const after = await adapter.getSnapshot({ session_id: "t-reload" }, ctx);
+    assert.notEqual(after.epoch, before.epoch);
+    assert.equal(after.turns.length, 2);
+
+    // While a turn is running, reload must fail with busy.
+    fake.willRespond("turn/start", { turn: { id: "turn-3" } });
+    await adapter.send({ session_id: "t-reload", client_msg_id: "c-busy", parts: [{ type: "text", text: "go" }] }, ctx);
+    await assert.rejects(
+      () => adapter.runSessionAction({ session_id: "t-reload", action_id: "reload" }, ctx),
+      (err: unknown) => (err as { code?: string })?.code === "busy",
+    );
+  } finally {
+    await adapter.close();
+  }
+});

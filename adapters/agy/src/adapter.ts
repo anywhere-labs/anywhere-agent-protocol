@@ -1541,7 +1541,7 @@ export class AgyAgentAdapter implements AapHandler {
       for (const ref of parsed.subagents) {
         this.subagentParentMap.set(ref.childSessionId, sessionId);
       }
-      this.engine.resetTimelineEpoch(sessionId, parsed.turns, `ep_${sessionId}_transcript`);
+      this.engine.resetTimelineEpoch(sessionId, parsed.turns);
       this.engine.setLoadState(sessionId, { state: "ready" });
       await this.attachBrainSlots(st).catch(() => undefined);
       this.persistSessionHeader(st);
@@ -1647,9 +1647,12 @@ export class AgyAgentAdapter implements AapHandler {
     return parsed;
   }
 
-  /** Drops the in-memory/worker copy so the next read reloads from disk (after `conversations compact --undo`). */
+  /** Drops the in-memory/worker copy so the next read reloads from disk (after `conversations compact --undo` or `reload`). */
   protected async resetSessionRuntime(st: ManagedSessionState): Promise<void> {
     await this.pool.closeSessionOnAllWorkers(st.sessionId);
+    for (const slot of this.engine.getSnapshot(st.sessionId, 0).slots) {
+      this.engine.deleteSlot(st.sessionId, slot.id);
+    }
     st.hydrated = false;
     st.resumed = false;
     st.everHydratedOnce = false;
@@ -1986,6 +1989,40 @@ export class AgyAgentAdapter implements AapHandler {
     params: { session_id: ID; action_id: string; input?: string },
     ctx: CallOptions,
   ): Promise<RunSessionActionResponse> {
+    if (params.action_id === "reload") {
+      const st = await this.stateFromIndex(params.session_id);
+      const assertIdle = () => {
+        const cur = this.engine.getSession(st.sessionId);
+        if (
+          st.running ||
+          st.activePrompts.size > 0 ||
+          cur.status === "running" ||
+          cur.status === "waiting_interaction"
+        ) {
+          throw new AapError("busy", "Wait for the running turn to finish before reloading");
+        }
+      };
+      assertIdle();
+      if (st.hydrating) {
+        await awaitWithAbort(st.hydrating, ctx.signal).catch(() => undefined);
+        assertIdle();
+      }
+      const latest = this.readIndex().summaries.get(st.sessionId);
+      if (latest) {
+        if (latest.cwd) st.cwd = latest.cwd;
+        if (latest.title?.trim()) st.title = latest.title.trim();
+        st.appDataDir = latest.appDataDir;
+        if (latest.updatedAt) {
+          this.engine.updateSession(st.sessionId, (cur) => ({
+            ...cur,
+            updated_at: latest.updatedAt!,
+          }));
+        }
+      }
+      await this.resetSessionRuntime(st);
+      await this.ensureHydrated(st.sessionId, ctx.signal);
+      return { session: this.engine.getSession(st.sessionId) };
+    }
     const st = await this.ensureHydrated(params.session_id, ctx.signal);
     switch (params.action_id) {
       case "compact_context": {

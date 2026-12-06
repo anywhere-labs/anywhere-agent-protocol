@@ -1069,8 +1069,33 @@ export class ClaudeAgentAdapter implements AapHandler {
     params: { session_id: ID; action_id: string; input?: string },
     _ctx: CallOptions,
   ): Promise<RunSessionActionResponse> {
-    this.state(params.session_id);
-    throw new AapError("unsupported_capability", `Unknown session action: ${params.action_id}`);
+    const st = this.state(params.session_id);
+    if (params.action_id !== "reload") {
+      throw new AapError("unsupported_capability", `Unknown session action: ${params.action_id}`);
+    }
+    const assertIdle = (target: SessionState) => {
+      const cur = this.engine.getSession(target.id);
+      if (target.turn || cur.status === "running" || cur.status === "waiting_interaction") {
+        throw new AapError("busy", "Wait for the running turn to finish before reloading");
+      }
+    };
+    assertIdle(st);
+    // Drop only this session's live Claude process (if any) and cached hydration, leaving sibling sessions untouched.
+    this.closeLive(st);
+    st.hydration = null;
+    await this.refreshSessions(true).catch(() => undefined);
+    const refreshed = this.states.get(st.id) ?? st;
+    assertIdle(refreshed);
+    refreshed.hydration = null;
+    if (refreshed.exists) {
+      await this.ensureHydrated(refreshed);
+    } else {
+      for (const slot of this.engine.getSnapshot(refreshed.id, 0).slots) {
+        this.engine.deleteSlot(refreshed.id, slot.id);
+      }
+      this.engine.resetTimelineEpoch(refreshed.id, []);
+    }
+    return { session: this.engine.getSession(refreshed.id) };
   }
 
   // ── AapHandler: snapshot & watch ──────────────────────────────────────────────────────────────

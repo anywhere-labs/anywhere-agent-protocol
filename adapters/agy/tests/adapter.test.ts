@@ -893,3 +893,60 @@ describe("AgyAgentAdapter — catalog disk cache", () => {
     assert.equal(fake.peers.some((peer) => peer.appDataDir === "antigravity-catalog-probe"), false);
   });
 });
+
+describe("AgyAgentAdapter — single-session reload", () => {
+  it("evicts only the target session and reloads fresh turns when idle, while rejecting busy sessions", async () => {
+    const { adapter, fake, cwd } = await setup();
+    const s1 = (await adapter.createSession({ cwd, title: "Reload target" }, ctx)).session.id;
+    const s2 = (await adapter.createSession({ cwd, title: "Sibling session" }, ctx)).session.id;
+
+    let release!: (value: unknown) => void;
+    fake.primary().promptHandler = () => new Promise((resolve) => (release = resolve));
+    await adapter.send({ session_id: s1, client_msg_id: "m-busy", parts: [textPart("working")] }, ctx);
+
+    await assert.rejects(
+      () => adapter.runSessionAction({ session_id: s1, action_id: "reload" }, ctx),
+      (err: unknown) => (err as { code?: string })?.code === "busy",
+    );
+
+    release({ stopReason: "end_turn" });
+    await waitFor(
+      () => adapter.getSnapshot({ session_id: s1 }, ctx),
+      (value: Snapshot) => value.session.status === "idle",
+      "idle before reload",
+    );
+
+    let loadCount = 0;
+    const peer = fake.primary();
+    peer.on("session/load", async (params) => {
+      loadCount += 1;
+      const sid = String(params.sessionId);
+      peer.notify("session/update", {
+        sessionId: sid,
+        update: { sessionUpdate: "user_message_chunk", messageId: "u-reloaded", content: { type: "text", text: "from disk" } },
+      });
+      peer.notify("session/update", {
+        sessionId: sid,
+        update: { sessionUpdate: "agent_message_chunk", messageId: "a-reloaded", content: { type: "text", text: "fresh replay" } },
+      });
+      return {};
+    });
+
+    const beforeEpoch = (await adapter.getSnapshot({ session_id: s1 }, ctx)).epoch;
+    const siblingEpoch = (await adapter.getSnapshot({ session_id: s2 }, ctx)).epoch;
+
+    const reloaded = await adapter.runSessionAction({ session_id: s1, action_id: "reload" }, ctx);
+    assert.equal(reloaded.session?.id, s1);
+    assert.equal(loadCount, 1);
+
+    const afterSnap = await adapter.getSnapshot({ session_id: s1 }, ctx);
+    assert.notEqual(afterSnap.epoch, beforeEpoch);
+    assert.equal(afterSnap.turns.length, 1);
+    const msg = afterSnap.turns[0]!.items.find((it) => it.type === "message");
+    assert.ok(msg && msg.type === "message");
+    assert.deepEqual(msg.parts, [textPart("fresh replay")]);
+
+    // Sibling session remains untouched.
+    assert.equal((await adapter.getSnapshot({ session_id: s2 }, ctx)).epoch, siblingEpoch);
+  });
+});

@@ -1741,3 +1741,71 @@ test("ACP v2 cold hydration & idle state_update preserve historical session.upda
 
   await adapter.close();
 });
+
+test("ACP runSessionAction reload re-hydrates a single idle session via session/load and rejects while running", async () => {
+  const { adapterConn, mockAgentConn } = createDuplexJsonRpcPair();
+  let loadCalls = 0;
+  let releasePrompt: () => void = () => {};
+
+  mockAgentConn.onRequest(async (method, rawParams) => {
+    const params = (rawParams ?? {}) as Record<string, unknown>;
+    switch (method) {
+      case "initialize":
+        return {
+          protocolVersion: 1,
+          agentInfo: { name: "mock-acp-reload", version: "1.0.0" },
+          agentCapabilities: { loadSession: true, sessionCapabilities: { list: {}, load: {} } },
+        };
+      case "session/list":
+        return { sessions: [{ sessionId: "acp_reload_s1", cwd: os.tmpdir(), title: "ACP Reload" }] };
+      case "session/load": {
+        loadCalls += 1;
+        const sid = String(params.sessionId);
+        mockAgentConn.notify("session/update", {
+          sessionId: sid,
+          update: { sessionUpdate: "user_message_chunk", messageId: `u_${loadCalls}`, content: { type: "text", text: `load-${loadCalls}` } },
+        });
+        mockAgentConn.notify("session/update", {
+          sessionId: sid,
+          update: { sessionUpdate: "agent_message_chunk", messageId: `a_${loadCalls}`, content: { type: "text", text: `reply-${loadCalls}` } },
+        });
+        return {};
+      }
+      case "session/prompt":
+        await new Promise<void>((resolve) => {
+          releasePrompt = resolve;
+        });
+        return { stopReason: "end_turn" };
+      default:
+        return {};
+    }
+  });
+
+  const adapter = await AcpAgentAdapter.connect(adapterConn, { agentId: "acp-reload" });
+  await adapter.getSessions({}, {});
+  const before = await adapter.getSnapshot({ session_id: "acp_reload_s1" }, {});
+  assert.equal(loadCalls, 1);
+  assert.equal(before.turns.length, 1);
+
+  const reloaded = await adapter.runSessionAction({ session_id: "acp_reload_s1", action_id: "reload" }, {});
+  assert.equal(reloaded.session?.id, "acp_reload_s1");
+  assert.equal(loadCalls, 2);
+  const after = await adapter.getSnapshot({ session_id: "acp_reload_s1" }, {});
+  assert.notEqual(after.epoch, before.epoch);
+  const msg = after.turns[0]?.items.find((it) => it.type === "message");
+  assert.ok(msg && msg.type === "message");
+  assert.deepEqual(msg.parts, [{ type: "text", text: "reply-2" }]);
+
+  // While running, reload must reject with busy.
+  await adapter.send(
+    { session_id: "acp_reload_s1", client_msg_id: "acp_busy", parts: [{ type: "text", text: "hold" }] },
+    {},
+  );
+  await assert.rejects(
+    () => adapter.runSessionAction({ session_id: "acp_reload_s1", action_id: "reload" }, {}),
+    (err: unknown) => (err as { code?: string })?.code === "busy",
+  );
+  releasePrompt();
+  await new Promise((r) => setTimeout(r, 20));
+  await adapter.close();
+});

@@ -586,6 +586,35 @@ describe('ClaudeAgentAdapter — fork & rewind', () => {
     await idle(h, session.id);
     assert.ok(typeof h.fake.last().options.resumeSessionAt === 'string');
   });
+
+  it('reloads a single idle session from fresh disk messages and rejects busy sessions', async () => {
+    const h = await setup();
+    await addDisk(h, { id: 's-reload', cwd: h.cwd, messages: [userMsg('u1', 'first'), assistantMsg('a1', 'FIRST')] });
+    const before = await snapshot(h, 's-reload');
+    assert.equal(before.turns.length, 1);
+
+    // Append a new turn on disk behind the adapter's back.
+    await addDisk(h, {
+      id: 's-reload',
+      cwd: h.cwd,
+      messages: [userMsg('u1', 'first'), assistantMsg('a1', 'FIRST'), userMsg('u2', 'second'), assistantMsg('a2', 'SECOND')],
+    });
+    const res = await h.adapter.runSessionAction({ session_id: 's-reload', action_id: 'reload' }, ctx);
+    assert.equal(res.session?.id, 's-reload');
+    const after = await snapshot(h, 's-reload');
+    assert.notEqual(after.epoch, before.epoch);
+    assert.equal(after.turns.length, 2);
+
+    // Reject reload while a turn is running.
+    let finish!: () => void;
+    h.fake.handler = async () => new Promise<void>((resolve) => { finish = resolve; });
+    await h.adapter.send({ session_id: 's-reload', client_msg_id: 'c-busy', parts: text('running') }, ctx);
+    await assert.rejects(
+      () => h.adapter.runSessionAction({ session_id: 's-reload', action_id: 'reload' }, ctx),
+      (err: unknown) => (err as { code?: string })?.code === 'busy',
+    );
+    finish();
+  });
 });
 
 

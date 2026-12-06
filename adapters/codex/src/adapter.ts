@@ -863,8 +863,27 @@ export class CodexAdapter implements AapHandler {
     throw new AapError("unsupported_capability", "Codex does not support file rewind");
   }
 
-  async runSessionAction(): Promise<RunSessionActionResponse> {
-    throw new AapError("unsupported_capability", "No session actions available");
+  async runSessionAction(
+    params: { session_id: ID; action_id: string; input?: string },
+    _ctx: CallOptions,
+  ): Promise<RunSessionActionResponse> {
+    const st = this.state(params.session_id);
+    if (params.action_id !== "reload") {
+      throw new AapError("unsupported_capability", `Unknown session action: ${params.action_id}`);
+    }
+    const cur = this.engine.getSession(st.id);
+    if (st.turn || cur.status === "running" || cur.status === "waiting_interaction") {
+      throw new AapError("busy", "Wait for the running turn to finish before reloading");
+    }
+    for (const slot of this.engine.getSnapshot(st.id, 0).slots) {
+      this.engine.deleteSlot(st.id, slot.id);
+    }
+    this.engine.resetTimelineEpoch(st.id, []);
+    st.hydration = null;
+    await this.ensureHydrated(st);
+    // hydrate() replays turns silently; rotate epoch once more so active watchers receive the freshly read turns.
+    this.engine.resetTimelineEpoch(st.id, this.engine.getTurns(st.id));
+    return { session: this.engine.getSession(st.id) };
   }
 
   async getSnapshot(params: { session_id: ID; max_turns?: number }, _ctx: CallOptions): Promise<Snapshot> {
