@@ -196,7 +196,6 @@ export class FakeAgyPeer {
       case "session/set_config_option":
       case "session/set_model":
       case "session/set_mode":
-      case "_session/steering":
         return {};
       case "authenticate":
         return {};

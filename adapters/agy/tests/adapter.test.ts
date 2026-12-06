@@ -283,28 +283,110 @@ describe("AgyAgentAdapter — turns & streaming", () => {
     }
   });
 
-  it("steers a running turn through _session/steering", async () => {
+  it("steers a running turn through concurrent session/prompt without prematurely ending the turn", async () => {
     const { adapter, fake, cwd } = await setup();
     const sessionId = (await adapter.createSession({ cwd, title: "Steer" }, ctx)).session.id;
 
-    let release!: (value: unknown) => void;
-    fake.primary().promptHandler = () => new Promise((resolve) => (release = resolve));
+    const resolvers: Array<{ resolve: (value: unknown) => void; reject: (err: unknown) => void }> = [];
+    fake.primary().promptHandler = () =>
+      new Promise((resolve, reject) => {
+        // Mirror real `agy acp`: receiving a new prompt supersedes the previous in-flight prompt immediately.
+        const prev = resolvers[resolvers.length - 1];
+        resolvers.push({ resolve, reject });
+        if (prev) prev.resolve({ stopReason: "end_turn" });
+      });
+
     await adapter.send({ session_id: sessionId, client_msg_id: "m1", parts: [textPart("first")] }, ctx);
+    fake.primary().update(sessionId, {
+      sessionUpdate: "agent_message_chunk",
+      content: { type: "text", text: "starting..." },
+    });
 
     const steered = await adapter.send(
-      { session_id: sessionId, client_msg_id: "m2", parts: [textPart("redirect")] },
+      { session_id: sessionId, client_msg_id: "m2", parts: [textPart("redirect")], delivery: "steer" },
       ctx,
     );
     assert.equal(steered.outcome, "steered");
-    const steering = fake.primary().requestsOf("_session/steering");
-    assert.equal(steering.length, 1);
-    assert.deepEqual(steering[0]!.prompt, [{ type: "text", text: "redirect" }]);
+    assert.equal(fake.primary().requestsOf("_session/steering").length, 0);
 
-    release({ stopReason: "end_turn" });
     await waitFor(
+      () => fake.primary().requestsOf("session/prompt").length,
+      (count) => count === 2,
+      "steering session/prompt dispatch",
+    );
+    const prompts = fake.primary().requestsOf("session/prompt");
+    assert.deepEqual(prompts[1]!.prompt, [{ type: "text", text: "redirect" }]);
+
+    // Even after the superseded first prompt resolves, the turn must remain running until the steer prompt finishes.
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    const mid = await adapter.getSnapshot({ session_id: sessionId }, ctx);
+    assert.equal(mid.session.status, "running");
+    assert.equal(mid.turns.length, 1);
+    assert.equal(mid.turns[0]!.status, "running");
+
+    // Second steer in the same turn also supersedes cleanly.
+    const steeredAgain = await adapter.send(
+      { session_id: sessionId, client_msg_id: "m3", parts: [textPart("actually banana")] },
+      ctx,
+    );
+    assert.equal(steeredAgain.outcome, "steered");
+    await waitFor(
+      () => fake.primary().requestsOf("session/prompt").length,
+      (count) => count === 3,
+      "second steering session/prompt dispatch",
+    );
+
+    // Output after steering starts a fresh assistant message item below the steered user bubble.
+    fake.primary().update(sessionId, {
+      sessionUpdate: "agent_message_chunk",
+      content: { type: "text", text: "BANANA" },
+    });
+
+    resolvers[2]!.resolve({ stopReason: "end_turn", usage: { inputTokens: 120, outputTokens: 15 } });
+    const done = await waitFor(
       () => adapter.getSnapshot({ session_id: sessionId }, ctx),
       (value: Snapshot) => value.session.status === "idle",
       "idle after steer",
+    );
+    assert.equal(done.session.usage?.input_tokens, 120);
+    assert.equal(done.session.usage?.output_tokens, 15);
+    assert.deepEqual(
+      done.turns[0]!.items.map((it) => it.type),
+      ["user", "message", "user", "user", "message"],
+    );
+  });
+
+  it("ignores a superseded prompt rejection while a steering prompt owns the turn", async () => {
+    const { adapter, fake, cwd } = await setup();
+    const sessionId = (await adapter.createSession({ cwd, title: "SteerReject" }, ctx)).session.id;
+
+    const resolvers: Array<{ resolve: (value: unknown) => void; reject: (err: unknown) => void }> = [];
+    fake.primary().promptHandler = () =>
+      new Promise((resolve, reject) => {
+        resolvers.push({ resolve, reject });
+      });
+
+    await adapter.send({ session_id: sessionId, client_msg_id: "m1", parts: [textPart("first")] }, ctx);
+    await adapter.send(
+      { session_id: sessionId, client_msg_id: "m2", parts: [textPart("redirect")], delivery: "steer" },
+      ctx,
+    );
+    await waitFor(
+      () => resolvers.length,
+      (count) => count === 2,
+      "two active prompt handlers",
+    );
+
+    resolvers[0]!.reject(new Error("superseded"));
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    const stillRunning = await adapter.getSnapshot({ session_id: sessionId }, ctx);
+    assert.equal(stillRunning.session.status, "running");
+
+    resolvers[1]!.resolve({ stopReason: "end_turn" });
+    await waitFor(
+      () => adapter.getSnapshot({ session_id: sessionId }, ctx),
+      (value: Snapshot) => value.session.status === "idle" && value.turns[0]!.status === "completed",
+      "completed after final steer settles",
     );
   });
 

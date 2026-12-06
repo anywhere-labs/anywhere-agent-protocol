@@ -192,7 +192,7 @@ interface ManagedSessionState {
   replaying: boolean;
   hydratingUpdatedAt: string | null;
   running: boolean;
-  /** Turn ids of in-flight `session/prompt` calls (a replaced turn stays tracked until its promise settles). */
+  /** Request keys of in-flight `session/prompt` calls (steering supersedes the earlier prompt on the same turn). */
   activePrompts: Set<ID>;
   configOptions: AgySessionConfigOption[];
   legacyModes: AgySessionModeState | null;
@@ -2637,9 +2637,16 @@ export class AgyAgentAdapter implements AapHandler {
     const worker = await this.pool.ensureWorker(st.appDataDir, st.agentPersona);
     await this.ensureSessionOpenOnWorker(st, worker, signal);
     const blocks = await aapPartsToAgyPrompt(input.parts, input.command, this.promptEncodingOptions());
+    if (!st.running || st.activeTurn !== acc) {
+      throw new AapError("invalid_argument", "Cannot steer: no active turn");
+    }
+    if (worker.rpc.isClosed) {
+      throw new AapError("internal", "Antigravity ACP worker connection is closed", { retryable: true });
+    }
+    const turnId = acc.turnId;
     const itemId = `usr_${randomUUID()}`;
-    const seq = this.engine.allocateItemSeq(st.sessionId, acc.turnId);
-    this.engine.upsertItem(st.sessionId, acc.turnId, {
+    const seq = this.engine.allocateItemSeq(st.sessionId, turnId);
+    this.engine.upsertItem(st.sessionId, turnId, {
       id: itemId,
       seq,
       type: "user",
@@ -2647,14 +2654,34 @@ export class AgyAgentAdapter implements AapHandler {
       ...(input.command ? { command: input.command } : {}),
       parts: input.parts,
     });
+    acc.activeUserItemId = itemId;
+    acc.activeMessageItemId = undefined;
+    acc.activeThoughtItemId = undefined;
     acc.pendingLiveUserEchoItemIds.push(itemId);
-    try {
-      await this.rpcRequest(worker, "_session/steering", { sessionId: st.sessionId, prompt: blocks }, signal);
-    } catch (err) {
-      acc.pendingLiveUserEchoItemIds = acc.pendingLiveUserEchoItemIds.filter((id) => id !== itemId);
-      throw err;
-    }
-    return { outcome: "steered", turn_id: acc.turnId, item_id: itemId };
+
+    // `agy acp` steers an active turn by accepting another `session/prompt` on the same session:
+    // the server immediately resolves the superseded prompt with `end_turn` and transfers turn
+    // ownership (and final usage reporting) to this request.
+    const promptKey = `prompt_${randomUUID()}`;
+    st.activePrompts.add(promptKey);
+    void worker.rpc.request<AgyPromptResult>("session/prompt", { sessionId: st.sessionId, prompt: blocks }).then(
+      (res) => {
+        try {
+          this.settlePrompt(st, turnId, promptKey, res);
+        } catch {
+          // Never let a settled prompt tear down the notification pipeline.
+        }
+      },
+      (err: unknown) => {
+        try {
+          this.failPrompt(st, turnId, promptKey, err);
+        } catch {
+          // Same: keep the session reachable even if bookkeeping fails.
+        }
+      },
+    );
+
+    return { outcome: "steered", turn_id: turnId, item_id: itemId };
   }
 
   protected async startTurn(
@@ -2684,21 +2711,22 @@ export class AgyAgentAdapter implements AapHandler {
     acc.activeUserItemId = userItemId;
     acc.pendingLiveUserEchoItemIds.push(userItemId);
     st.activeTurn = acc;
-    st.activePrompts.add(turnId);
+    const promptKey = `prompt_${randomUUID()}`;
+    st.activePrompts.add(promptKey);
     st.running = true;
     this.persistSessionHeader(st, undefined, "running");
 
     void worker.rpc.request<AgyPromptResult>("session/prompt", { sessionId: st.sessionId, prompt: blocks }).then(
       (res) => {
         try {
-          this.settlePrompt(st, turnId, res);
+          this.settlePrompt(st, turnId, promptKey, res);
         } catch {
           // Never let a settled prompt tear down the notification pipeline.
         }
       },
       (err: unknown) => {
         try {
-          this.failPrompt(st, turnId, err);
+          this.failPrompt(st, turnId, promptKey, err);
         } catch {
           // Same: keep the session reachable even if bookkeeping fails.
         }
@@ -2708,8 +2736,13 @@ export class AgyAgentAdapter implements AapHandler {
     return { outcome: "started", turn_id: turnId, item_id: userItemId };
   }
 
-  protected settlePrompt(st: ManagedSessionState, turnId: ID, res: AgyPromptResult | undefined): void {
-    st.activePrompts.delete(turnId);
+  protected settlePrompt(
+    st: ManagedSessionState,
+    turnId: ID,
+    promptKey: ID,
+    res: AgyPromptResult | undefined,
+  ): void {
+    st.activePrompts.delete(promptKey);
     this.applyPromptUsage(st.sessionId, res?.usage);
     if (st.activeTurn?.turnId !== turnId) return;
     if (st.activePrompts.size > 0) return;
@@ -2738,9 +2771,10 @@ export class AgyAgentAdapter implements AapHandler {
     void this.drainQueue(st);
   }
 
-  protected failPrompt(st: ManagedSessionState, turnId: ID, err: unknown): void {
-    st.activePrompts.delete(turnId);
+  protected failPrompt(st: ManagedSessionState, turnId: ID, promptKey: ID, err: unknown): void {
+    st.activePrompts.delete(promptKey);
     if (st.activeTurn?.turnId !== turnId) return;
+    if (st.activePrompts.size > 0) return;
     const acc = st.activeTurn;
     st.activeTurn = null;
     const mapped = agyErrorToAapError(err);
