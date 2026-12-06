@@ -891,13 +891,39 @@ export class ClaudeAgentAdapter implements AapHandler {
     return { status: "authenticated" };
   }
 
+  /** Reads `permissions.defaultMode` from Claude user & project settings (project-local > project > user). */
+  protected async readDefaultPermissionMode(cwd: string): Promise<PermissionMode> {
+    const configRoot = this.options.claudeConfigDir ?? process.env.CLAUDE_CONFIG_DIR ?? join(homedir(), ".claude");
+    const candidates = [
+      join(configRoot, "settings.json"),
+      join(cwd, ".claude", "settings.json"),
+      join(cwd, ".claude", "settings.local.json"),
+    ];
+    let resolved: PermissionMode = "default";
+    for (const file of candidates) {
+      try {
+        const raw = JSON.parse(await readFile(file, "utf8")) as unknown;
+        if (!isRec(raw)) continue;
+        const perms = isRec(raw.permissions) ? raw.permissions : null;
+        if (perms && isMode(perms.defaultMode)) {
+          resolved = perms.defaultMode;
+        }
+      } catch {
+        // Missing or unreadable settings file; keep current default.
+      }
+    }
+    return resolved;
+  }
+
   async inspectContext(params: InspectContextRequest, _ctx: CallOptions): Promise<InspectContextResponse> {
     const catalog = await this.loadCatalog();
+    const cwd = params.cwd ? canonicalCwd(params.cwd) : this.defaultCwd;
+    const defaultMode = await this.readDefaultPermissionMode(cwd);
     return {
       agent: this.agentRef(),
-      cwd: params.cwd ? canonicalCwd(params.cwd) : this.defaultCwd,
+      cwd,
       capabilities: buildClaudeCapabilities({ running: false, checkpointing: true }),
-      selections: buildPreSessionSelections(catalog.models, params.draft_selections ?? {}),
+      selections: buildPreSessionSelections(catalog.models, params.draft_selections ?? {}, defaultMode),
       commands: catalog.commands,
     };
   }
@@ -938,9 +964,11 @@ export class ClaudeAgentAdapter implements AapHandler {
   async createSession(params: CreateSessionRequest, ctx: CallOptions): Promise<CreateSessionResponse> {
     const catalog = await this.loadCatalog();
     const id = randomUUID();
-    const st = this.newState(id, params.cwd ? canonicalCwd(params.cwd) : this.defaultCwd, false);
+    const cwd = params.cwd ? canonicalCwd(params.cwd) : this.defaultCwd;
+    const st = this.newState(id, cwd, false);
+    const defaultMode = await this.readDefaultPermissionMode(cwd);
     const wanted = params.selections ?? {};
-    const selections = buildPreSessionSelections(catalog.models, wanted);
+    const selections = buildPreSessionSelections(catalog.models, wanted, defaultMode);
     const pick = (sid: string): string | undefined => {
       const value = selections.find((s) => s.id === sid)?.value;
       return typeof value === "string" ? value : undefined;

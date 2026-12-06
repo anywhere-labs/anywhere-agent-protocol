@@ -849,6 +849,33 @@ describe('ClaudeAgentAdapter — turn completion status & delayed result fallbac
       { type: 'text', text: 'Set effort level to low (this session only)' },
     ]);
   });
+
+  it('reads permissions.defaultMode from user and project settings.json for inspectContext and createSession', async () => {
+    const configRoot = realpathSync(mkdtempSync(path.join(os.tmpdir(), 'claude-perm-cfg-')));
+    cleanups.push(() => rmSync(configRoot, { recursive: true, force: true }));
+    writeFileSync(
+      path.join(configRoot, 'settings.json'),
+      JSON.stringify({ permissions: { defaultMode: 'acceptEdits' } }),
+      'utf8',
+    );
+    const h = await setup({ claudeConfigDir: configRoot });
+    const inspectedUser = await h.adapter.inspectContext({ cwd: h.cwd }, ctx);
+    assert.equal(inspectedUser.selections.find((s) => s.id === 'mode')?.value, 'acceptEdits');
+
+    // Project-local settings override user settings.
+    const localClaudeDir = path.join(h.cwd, '.claude');
+    mkdirSync(localClaudeDir, { recursive: true });
+    writeFileSync(
+      path.join(localClaudeDir, 'settings.local.json'),
+      JSON.stringify({ permissions: { defaultMode: 'bypassPermissions' } }),
+      'utf8',
+    );
+    const inspectedLocal = await h.adapter.inspectContext({ cwd: h.cwd }, ctx);
+    assert.equal(inspectedLocal.selections.find((s) => s.id === 'mode')?.value, 'bypassPermissions');
+
+    const created = await h.adapter.createSession({ cwd: h.cwd }, ctx);
+    assert.equal(created.session.selections.find((s) => s.id === 'mode')?.value, 'bypassPermissions');
+  });
 });
 
 

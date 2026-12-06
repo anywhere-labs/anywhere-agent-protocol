@@ -56,6 +56,7 @@ export function modelLabel(m: ModelInfo): string {
 export function buildPreSessionSelections(
   models: readonly ModelInfo[],
   draft: Record<string, SelectionValue> = {},
+  defaultMode: string = "default",
 ): Selection[] {
   const selections: Selection[] = [];
   // "default" means "follow the CLI's configured default", which a picker cannot show; a session always names a
@@ -94,7 +95,8 @@ export function buildPreSessionSelections(
     }
   }
   const wantedMode = typeof draft.mode === "string" ? draft.mode : undefined;
-  const mode = CLAUDE_MODES.some((m) => m.value === wantedMode) ? wantedMode! : "default";
+  const fallbackMode = CLAUDE_MODES.some((m) => m.value === defaultMode) ? defaultMode : "default";
+  const mode = CLAUDE_MODES.some((m) => m.value === wantedMode) ? wantedMode! : fallbackMode;
   selections.push({
     id: "mode",
     kind: "single",
