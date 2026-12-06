@@ -1004,13 +1004,14 @@ describe("AgyAgentAdapter — Local Permissions presets & settings.json sync", (
     const s1 = (await adapter.createSession({ cwd, title: "Perms" }, ctx)).session.id;
     assert.equal(fake.peers.length, 1);
 
-    // Switch idle session to Turbo -> updates settings.json preserving unrelated keys, recycles worker cleanly.
+    // Switch idle session to Turbo -> updates settings.json preserving unrelated keys, recycles & immediately respawns worker.
     const { selections: turboSelections } = await adapter.setSelections(
       { session_id: s1, values: { mode: "turbo" } },
       ctx,
     );
     assert.equal(turboSelections.find((s) => s.id === "mode")?.value, "turbo");
     assert.deepEqual(exits, [], "intentional settings recycle must not fire fatal onExit");
+    assert.equal(fake.peers.length, 2, "recycled primary worker must respawn immediately instead of staying cold");
     const savedTurbo = JSON.parse(readFileSync(settingsFile, "utf8")) as Record<string, unknown>;
     assert.equal(savedTurbo.toolPermission, "always-proceed");
     assert.equal(savedTurbo.enableTerminalSandbox, false);
@@ -1018,18 +1019,11 @@ describe("AgyAgentAdapter — Local Permissions presets & settings.json sync", (
     assert.equal(savedTurbo.editor, "code");
     assert.deepEqual(savedTurbo.trustedWorkspaces, ["/tmp"]);
 
-    // Sending a prompt spawns a fresh worker, resumes s1 on it, and auto-approves reverse permission requests in Turbo.
+    // Sending a prompt resumes s1 on the already-respawned worker and auto-approves reverse permission requests in Turbo.
     let release!: (value: unknown) => void;
-    const origPush = fake.peers.push.bind(fake.peers);
-    fake.peers.push = (...items) => {
-      for (const peer of items) {
-        peer.promptHandler = () => new Promise((resolve) => (release = resolve));
-      }
-      return origPush(...items);
-    };
-    await adapter.send({ session_id: s1, client_msg_id: "m-turbo", parts: [textPart("run")] }, ctx);
-    assert.equal(fake.peers.length, 2);
     const freshPeer = fake.peers[1]!;
+    freshPeer.promptHandler = () => new Promise((resolve) => (release = resolve));
+    await adapter.send({ session_id: s1, client_msg_id: "m-turbo", parts: [textPart("run")] }, ctx);
     assert.equal(freshPeer.requestsOf("session/resume").length, 1);
     await waitFor(
       () => typeof release === "function",
@@ -1063,5 +1057,46 @@ describe("AgyAgentAdapter — Local Permissions presets & settings.json sync", (
       "idle after turbo turn",
     );
     assert.deepEqual(exits, [], "deferred recycle must not fire fatal onExit");
+  });
+
+  it("pre-warms existing secondary appDataDir on connect and keeps disk-only refreshes free of session/list RPCs", async () => {
+    const root = mkdtempSync(path.join(os.tmpdir(), "agy-prewarm-"));
+    const geminiDir = path.join(root, "gemini");
+    const cwd = path.join(root, "cwd");
+    mkdirSync(path.join(geminiDir, "antigravity", "conversations"), { recursive: true });
+    mkdirSync(cwd, { recursive: true });
+
+    const fake = new FakeAgy();
+    const adapter = await AgyAgentAdapter.connect({
+      geminiDir,
+      defaultCwd: cwd,
+      cliRunner: makeCli(),
+      spawner: fake.spawner,
+    });
+    try {
+      await waitFor(
+        () => fake.peers.length,
+        (n) => n === 2,
+        "secondary antigravity worker pre-warmed on connect",
+      );
+      const primary = fake.peerFor("antigravity-cli");
+      const secondary = fake.peerFor("antigravity");
+      await waitFor(
+        () => primary.requestsOf("session/list").length > 0 && secondary.requestsOf("session/list").length > 0,
+        (ready) => ready,
+        "both primary and secondary backends warmed via session/list",
+      );
+
+      const beforeCount = primary.requestsOf("session/list").length;
+      await adapter.refreshSessionIndex(undefined, { includeServerList: false });
+      assert.equal(
+        primary.requestsOf("session/list").length,
+        beforeCount,
+        "disk-only refresh must never invoke session/list (breaks fs.watch feedback loop)",
+      );
+    } finally {
+      await adapter.close();
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 });

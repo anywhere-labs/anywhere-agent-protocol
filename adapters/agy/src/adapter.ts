@@ -308,6 +308,8 @@ export class AgyAgentAdapter implements AapHandler {
   /** Cross-restart copy of the last known model catalog, so the first inspect after a restart needs no probe. */
   private readonly catalogCacheFile: string;
   protected refreshing: Promise<void> | null = null;
+  protected refreshingIncludesServer = false;
+  protected closed = false;
 
   protected constructor(protected readonly options: AgyAdapterOptions) {
     this.agentId = options.agentId ?? "antigravity";
@@ -359,9 +361,42 @@ export class AgyAgentAdapter implements AapHandler {
     }
     this.fatalError = undefined;
     this.syncAgentDescriptor();
+    // `agy acp initialize` returns without booting its internal language server backend; kick off a
+    // lightweight warm-up RPC on the primary worker and any secondary app-data dir present on disk so
+    // opening the first conversation does not wait ~2–3s for cold backend boot + OAuth + model fetch.
+    void this.warmWorkerBackend(primary);
+    for (const secDir of this.secondaryAppDataDirs) {
+      if (this.hasLocalAppDataDir(secDir)) {
+        void this.ensureAndWarmWorker(secDir);
+      }
+    }
+  }
+
+  protected hasLocalAppDataDir(appDataDir: string): boolean {
+    const base = path.join(this.geminiDir, appDataDir);
+    return (
+      existsSync(path.join(base, "conversation_summaries.db")) ||
+      existsSync(path.join(base, "conversations"))
+    );
+  }
+
+  protected async warmWorkerBackend(worker: AgyWorkerInstance): Promise<void> {
+    if (this.closed || worker.rpc.isClosed) return;
+    await worker.rpc.request("session/list", {}).catch(() => undefined);
+  }
+
+  protected async ensureAndWarmWorker(appDataDir: string, agentPersona?: string): Promise<void> {
+    if (this.closed) return;
+    try {
+      const worker = await this.pool.ensureWorker(appDataDir, agentPersona);
+      void this.warmWorkerBackend(worker);
+    } catch {
+      // Best-effort warm-up; subsequent direct calls surface real errors.
+    }
   }
 
   async close(): Promise<void> {
+    this.closed = true;
     await this.pool.close();
   }
 
@@ -754,16 +789,30 @@ export class AgyAgentAdapter implements AapHandler {
     return readStoreIndex(this.geminiDir, this.appDataDirs());
   }
 
-  async refreshSessionIndex(signal?: AbortSignal): Promise<void> {
-    if (this.refreshing) return this.refreshing;
-    const promise = this.doRefreshSessionIndex(signal).finally(() => {
-      if (this.refreshing === promise) this.refreshing = null;
+  async refreshSessionIndex(
+    signal?: AbortSignal,
+    options: { includeServerList?: boolean } = {},
+  ): Promise<void> {
+    const includeServerList = options.includeServerList !== false;
+    if (this.refreshing && (!includeServerList || this.refreshingIncludesServer)) {
+      return this.refreshing;
+    }
+    const prior = this.refreshing;
+    const promise = (async () => {
+      if (prior) await prior.catch(() => undefined);
+      await this.doRefreshSessionIndex(signal, includeServerList);
+    })().finally(() => {
+      if (this.refreshing === promise) {
+        this.refreshing = null;
+        this.refreshingIncludesServer = false;
+      }
     });
     this.refreshing = promise;
+    this.refreshingIncludesServer = includeServerList;
     return promise;
   }
 
-  protected async doRefreshSessionIndex(signal?: AbortSignal): Promise<void> {
+  protected async doRefreshSessionIndex(signal?: AbortSignal, includeServerList = true): Promise<void> {
     const index = this.readIndex();
     const seen = new Set<string>();
 
@@ -801,59 +850,64 @@ export class AgyAgentAdapter implements AapHandler {
     }
 
     // Merge server-side `session/list` (covers conversations not yet flushed into SQLite).
-    try {
-      const worker = await this.pool.ensureWorker();
-      let cursor: string | undefined;
-      for (let page = 0; page < 10; page++) {
-        const res = await worker.rpc.request<{ sessions?: AgySessionListEntry[]; nextCursor?: string }>(
-          "session/list",
-          cursor ? { cursor } : {},
-          signal,
-        );
-        for (const entry of res?.sessions ?? []) {
-          const id = entry.sessionId;
-          if (!id) continue;
-          seen.add(id);
-          if (this.childIds.has(id) || this.archivedIds.has(id) || this.deletedIds.has(id)) continue;
-          const summary = index.summaries.get(id);
-          // The server lists the same placeholders the summary rows hold; drop them here too.
-          if (
-            summary &&
-            summary.stepCount === 0 &&
-            !summary.title?.trim() &&
-            !summary.preview?.trim() &&
-            !hasSessionContentSync(this.geminiDir, [summary.appDataDir, this.primaryAppDataDir, ...this.secondaryAppDataDirs], id) &&
-            !this.engine.hasSession(id)
-          ) {
-            continue;
+    // Skipped for local fs.watch callbacks because `session/list` itself touches `conversation_summaries.db`,
+    // which would otherwise re-trigger the watcher in a tight 300ms feedback loop.
+    if (includeServerList) {
+      try {
+        const worker = await this.pool.ensureWorker();
+        let cursor: string | undefined;
+        for (let page = 0; page < 10; page++) {
+          const res = await worker.rpc.request<{ sessions?: AgySessionListEntry[]; nextCursor?: string }>(
+            "session/list",
+            cursor ? { cursor } : {},
+            signal,
+          );
+          for (const entry of res?.sessions ?? []) {
+            const id = entry.sessionId;
+            if (!id) continue;
+            seen.add(id);
+            if (this.childIds.has(id) || this.archivedIds.has(id) || this.deletedIds.has(id)) continue;
+            const summary = index.summaries.get(id);
+            // The server lists the same placeholders the summary rows hold; drop them here too.
+            if (
+              summary &&
+              summary.stepCount === 0 &&
+              !summary.title?.trim() &&
+              !summary.preview?.trim() &&
+              !hasSessionContentSync(this.geminiDir, [summary.appDataDir, this.primaryAppDataDir, ...this.secondaryAppDataDirs], id) &&
+              !this.engine.hasSession(id)
+            ) {
+              continue;
+            }
+            const serverTitle = typeof entry.title === "string" ? entry.title : undefined;
+            const title = this.listTitleFor(id, summary?.title?.trim() || serverTitle, summary?.preview);
+            const updatedAt = entry.updatedAt ?? summary?.updatedAt;
+            this.ensureManagedSession(id, {
+              appDataDir: summary?.appDataDir ?? this.primaryAppDataDir,
+              ...(entry.cwd ?? summary?.cwd ? { cwd: entry.cwd ?? summary?.cwd } : {}),
+              ...(title ? { title } : {}),
+              ...(updatedAt ? { updatedAt } : {}),
+            });
+            this.listedIds.add(id);
           }
-          const serverTitle = typeof entry.title === "string" ? entry.title : undefined;
-          const title = this.listTitleFor(id, summary?.title?.trim() || serverTitle, summary?.preview);
-          const updatedAt = entry.updatedAt ?? summary?.updatedAt;
-          this.ensureManagedSession(id, {
-            appDataDir: summary?.appDataDir ?? this.primaryAppDataDir,
-            ...(entry.cwd ?? summary?.cwd ? { cwd: entry.cwd ?? summary?.cwd } : {}),
-            ...(title ? { title } : {}),
-            ...(updatedAt ? { updatedAt } : {}),
-          });
-          this.listedIds.add(id);
+          if (!res?.nextCursor) break;
+          cursor = res.nextCursor;
         }
-        if (!res?.nextCursor) break;
-        cursor = res.nextCursor;
+      } catch (err) {
+        if (err instanceof AapError && err.code === "cancelled") throw err;
+        const mapped = agyErrorToAapError(err);
+        if (mapped.code === "unauthenticated") {
+          this.authenticated = false;
+          this.syncAgentDescriptor();
+        }
+        // Listing must still work from the local index when the worker is unavailable or signed out.
       }
-    } catch (err) {
-      if (err instanceof AapError && err.code === "cancelled") throw err;
-      const mapped = agyErrorToAapError(err);
-      if (mapped.code === "unauthenticated") {
-        this.authenticated = false;
-        this.syncAgentDescriptor();
-      }
-      // Listing must still work from the local index when the worker is unavailable or signed out.
     }
 
     if (signal?.aborted) return;
     for (const id of [...this.listedIds]) {
-      if (seen.has(id)) continue;
+      const removedLocally = this.archivedIds.has(id) || this.deletedIds.has(id);
+      if (!removedLocally && (!includeServerList || seen.has(id))) continue;
       const st = this.managedSessions.get(id);
       if (st?.running) continue;
       this.removeManagedSession(id);
@@ -969,9 +1023,14 @@ export class AgyAgentAdapter implements AapHandler {
       const base = path.join(this.geminiDir, appDir);
       targets.push(path.join(base, "annotations"), path.join(base, "conversations"), path.join(base, "conversation_summaries.db"));
     }
-    return watchDirectoriesDebounced(targets, () => {
-      void this.refreshSessionIndex().catch(() => undefined);
-    });
+    return watchDirectoriesDebounced(
+      targets,
+      () => {
+        // Read-only disk refresh only: calling `session/list` here causes agy acp to touch the DB and re-trigger fs.watch forever.
+        void this.refreshSessionIndex(undefined, { includeServerList: false }).catch(() => undefined);
+      },
+      500,
+    );
   }
   // @@SECTION worker-notifications-and-reverse-requests
   // ── Inbound ACP updates → AAP turns/items/slots ──────────────────────────────────────────────
@@ -2223,6 +2282,11 @@ export class AgyAgentAdapter implements AapHandler {
     signal: AbortSignal | undefined,
   ): Promise<void> {
     await writeAgySettingsPreset(this.geminiDir, this.primaryAppDataDir, preset);
+    for (const secDir of this.secondaryAppDataDirs) {
+      if (this.hasLocalAppDataDir(secDir)) {
+        await writeAgySettingsPreset(this.geminiDir, secDir, preset);
+      }
+    }
     const changed = this.permissionPreset !== preset;
     this.permissionPreset = preset;
 
@@ -2233,6 +2297,10 @@ export class AgyAgentAdapter implements AapHandler {
         } else {
           this.workersPendingRecycle.delete(worker.key);
           await this.pool.recycleWorker(worker.appDataDir, worker.agentPersona);
+          // Eagerly restart the recycled worker with the new settings.json instead of waiting lazily.
+          if (!worker.agentPersona) {
+            await this.ensureAndWarmWorker(worker.appDataDir);
+          }
         }
       }
     }
@@ -2312,7 +2380,13 @@ export class AgyAgentAdapter implements AapHandler {
     }
     if (this.hasRunningSessionOnWorker(worker)) return;
     this.workersPendingRecycle.delete(key);
-    void this.pool.recycleWorker(worker.appDataDir, worker.agentPersona).catch(() => undefined);
+    void this.pool
+      .recycleWorker(worker.appDataDir, worker.agentPersona)
+      .then(() => {
+        if (!worker.agentPersona) return this.ensureAndWarmWorker(worker.appDataDir);
+        return undefined;
+      })
+      .catch(() => undefined);
   }
 
   protected async applyOneSelection(
