@@ -202,9 +202,61 @@ export async function serveHttpSse(
   };
 }
 
-export function connectHttpSse(baseUrl: string): AapClient {
+/**
+ * Client options for {@link connectHttpSse}. AAP itself defines no connection authentication; these hooks let an
+ * outer system (reverse proxy, API gateway, mTLS-enabled dispatcher) supply credentials on every request.
+ */
+export interface HttpSseClientOptions {
+  /**
+   * Extra request headers, e.g. `{ Authorization: "Bearer ..." }`. A function is evaluated before every request,
+   * so short-lived tokens can be refreshed without reconnecting.
+   */
+  headers?: HeadersInit | (() => HeadersInit | Promise<HeadersInit>);
+  /** Custom `fetch` implementation, e.g. one bound to an undici `Agent` carrying a client certificate. */
+  fetch?: typeof fetch;
+}
+
+async function resolveHeaders(
+  source: HttpSseClientOptions["headers"],
+  base: Record<string, string>,
+): Promise<Headers> {
+  const extra = typeof source === "function" ? await source() : source;
+  const headers = new Headers(extra);
+  // Protocol framing headers always win over caller-supplied ones.
+  for (const [k, v] of Object.entries(base)) headers.set(k, v);
+  return headers;
+}
+
+/**
+ * Converts a non-2xx HTTP response into an `AapError`. AAP servers answer with `{ ok: false, error }`; responses
+ * from intermediaries (auth proxies, gateways) usually do not, so they are mapped by HTTP status instead.
+ */
+async function errorFromHttpResponse(res: Response): Promise<AapError> {
+  const text = await res.text().catch(() => "");
+  try {
+    const body = JSON.parse(text) as { ok?: boolean; error?: RpcErrorShape };
+    if (body && body.ok === false && body.error && typeof body.error.code === "string") {
+      return AapError.fromShape(body.error);
+    }
+  } catch {
+    // Not an AAP JSON body; fall through to status mapping.
+  }
+  const details = { http_status: res.status };
+  const message = `HTTP ${res.status}${res.statusText ? ` ${res.statusText}` : ""}`;
+  if (res.status === 401 || res.status === 403) {
+    return new AapError("unauthenticated", message, { details });
+  }
+  if (res.status === 413) {
+    return new AapError("payload_too_large", message, { details });
+  }
+  const retryable = res.status === 429 || res.status === 502 || res.status === 503 || res.status === 504;
+  return new AapError("internal", message, { retryable, details });
+}
+
+export function connectHttpSse(baseUrl: string, clientOptions: HttpSseClientOptions = {}): AapClient {
   const normalizedBase = baseUrl.replace(/\/+$/, "");
   const activeControllers = new Set<AbortController>();
+  const doFetch = clientOptions.fetch ?? fetch;
 
   const transport: AapTransportClient = {
     async unary<TRes>(method: string, params: Record<string, unknown>, options?: CallOptions): Promise<TRes> {
@@ -214,12 +266,15 @@ export function connectHttpSse(baseUrl: string): AapClient {
       options?.signal?.addEventListener("abort", onCallerAbort, { once: true });
 
       try {
-        const res = await fetch(`${normalizedBase}/${encodeURIComponent(method)}`, {
+        const res = await doFetch(`${normalizedBase}/${encodeURIComponent(method)}`, {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
+          headers: await resolveHeaders(clientOptions.headers, { "Content-Type": "application/json" }),
           body: JSON.stringify(params),
           signal: ac.signal,
         });
+        if (!res.ok) {
+          throw await errorFromHttpResponse(res);
+        }
         const body = (await res.json()) as { ok: true; result: TRes } | { ok: false; error: RpcErrorShape };
         if (!body.ok) {
           throw AapError.fromShape(body.error);
@@ -251,18 +306,17 @@ export function connectHttpSse(baseUrl: string): AapClient {
           }
 
           try {
-            const res = await fetch(`${normalizedBase}/${encodeURIComponent(method)}`, {
+            const res = await doFetch(`${normalizedBase}/${encodeURIComponent(method)}`, {
               method: "POST",
-              headers: {
+              headers: await resolveHeaders(clientOptions.headers, {
                 "Content-Type": "application/json",
                 Accept: "text/event-stream",
-              },
+              }),
               body: JSON.stringify(params),
               signal: ac.signal,
             });
             if (!res.ok) {
-              const errBody = (await res.json()) as { ok: false; error: RpcErrorShape };
-              throw AapError.fromShape(errBody.error);
+              throw await errorFromHttpResponse(res);
             }
             if (!res.body) return;
 

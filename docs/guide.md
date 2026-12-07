@@ -131,9 +131,29 @@ try {
 | 传输 | 服务端 | 客户端 | 适用场景 |
 | --- | --- | --- | --- |
 | **`stdio`（NDJSON）** | `serveStdio(handler, { input, output })` | `connectStdio({ input, output })` | 桌面应用或 CLI 以子进程方式启动本机 Agent / 适配器 |
-| **`WebSocket`** | `serveWebSocket(handler, { host, port })` | `connectWebSocket(url)` | 本机或局域网内的守护进程与前端通信 |
-| **`HTTP + SSE`** | `serveHttpSse(handler, { port, basePath, heartbeatIntervalMs })` | `connectHttpSse(baseUrl)` | 需要经过 Nginx、Cloudflare 等 HTTP 反向代理 |
+| **`WebSocket`** | `serveWebSocket(handler, { host, port })` | `connectWebSocket(url, { headers, protocols, ws })` | 本机或局域网内的守护进程与前端通信 |
+| **`HTTP + SSE`** | `serveHttpSse(handler, { port, basePath, heartbeatIntervalMs })` | `connectHttpSse(baseUrl, { headers, fetch })` | 需要经过 Nginx、Cloudflare 等 HTTP 反向代理 |
 | **`MeshCall`** | `createAapMeshServices(handler)` + `mesh.mount(..., { instanceId })` | `connectMeshCall(mesh, { instance })` | 跨语言调用、通过 Router 访问多台机器、需要访问控制或端到端加密 |
+
+### 接入外层鉴权
+
+AAP 本身不定义连接认证与传输加密，这些由承载它的系统负责。SDK 在两端都留了接入点：
+
+- **服务端**：`createHttpSseListener(handler)` 返回普通的 `(req, res)` 监听函数，可以挂到自己的 HTTP 服务或中间件链后面；WebSocket 可以在自己的 `upgrade` 处理中校验请求，再用 `createWebSocketFramePeer(ws)` + `new MultiplexedFrameServer(peer, handler)` 接管连接。
+- **客户端**：`connectHttpSse` 的 `headers` 可以是函数，每次请求前重新取值，便于刷新短期 token；`fetch` 可替换为携带客户端证书的实现。`connectWebSocket` 的 `headers` 随升级请求发送，`ws` 透传 TLS 证书、`agent` 等原始选项。
+- **错误**：中间层返回的非 AAP 响应按 HTTP 状态映射为 `AapError`：401 / 403 为 `unauthenticated`，429 / 502 / 503 / 504 为可重试的 `internal`，原始状态码放在 `details.http_status`。
+
+```typescript
+const client = connectHttpSse("https://agent.example.com/v0.1", {
+  headers: async () => ({ Authorization: `Bearer ${await tokens.current()}` }),
+});
+
+const wsClient = await connectWebSocket("wss://agent.example.com", {
+  headers: { Authorization: `Bearer ${token}` },
+});
+```
+
+完整用法见 [`conformance/tests/client-auth-passthrough.test.ts`](../conformance/tests/client-auth-passthrough.test.ts)。
 
 ### MeshCall 端到端加密示例
 

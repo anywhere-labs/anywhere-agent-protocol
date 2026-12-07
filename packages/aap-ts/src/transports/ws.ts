@@ -1,5 +1,6 @@
-import { WebSocket, WebSocketServer } from "ws";
+import { WebSocket, WebSocketServer, type ClientOptions as WsClientOptions } from "ws";
 
+import { AapError } from "../errors.js";
 import { AapClient, type AapHandler } from "../protocol.js";
 import {
   MultiplexedFrameClient,
@@ -149,11 +150,43 @@ export async function serveWebSocket(
   };
 }
 
-export async function connectWebSocket(url: string): Promise<AapClient> {
-  const ws = new WebSocket(url);
+/**
+ * Client options for {@link connectWebSocket}. AAP itself defines no connection authentication; these are passed
+ * straight to the `ws` client so an outer system can authenticate the upgrade request.
+ */
+export interface WebSocketClientOptions {
+  /** Extra headers on the HTTP upgrade request, e.g. `{ Authorization: "Bearer ..." }`. */
+  headers?: Record<string, string>;
+  /** Subprotocols for `Sec-WebSocket-Protocol`. */
+  protocols?: string | string[];
+  /**
+   * Raw `ws` client options (TLS `ca` / `cert` / `key`, `agent`, `handshakeTimeout`, ...). `headers` above is merged
+   * on top of `ws.headers`.
+   */
+  ws?: WsClientOptions;
+}
+
+export async function connectWebSocket(url: string, options: WebSocketClientOptions = {}): Promise<AapClient> {
+  const headers = { ...options.ws?.headers, ...options.headers };
+  const ws = new WebSocket(url, options.protocols, { ...options.ws, headers });
   await new Promise<void>((resolve, reject) => {
     ws.once("open", () => resolve());
-    ws.once("error", reject);
+    ws.once("error", (err) => reject(AapError.fromUnknown(err)));
+    // Rejected upgrades (e.g. an auth proxy answering 401) surface as a structured AapError instead of a bare
+    // "Unexpected server response" message.
+    ws.once("unexpected-response", (_req, res) => {
+      const status = res.statusCode ?? 0;
+      res.resume();
+      ws.terminate();
+      const message = `WebSocket upgrade rejected: HTTP ${status}${res.statusMessage ? ` ${res.statusMessage}` : ""}`;
+      const details = { http_status: status };
+      if (status === 401 || status === 403) {
+        reject(new AapError("unauthenticated", message, { details }));
+      } else {
+        const retryable = status === 429 || status === 502 || status === 503 || status === 504;
+        reject(new AapError("internal", message, { retryable, details }));
+      }
+    });
   });
   const peer = createWebSocketFramePeer(ws);
   return new AapClient(new MultiplexedFrameClient(peer));
