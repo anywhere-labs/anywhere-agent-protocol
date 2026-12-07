@@ -1,5 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import type { CreateSessionRequest } from "@anywhere-labs/aap";
 import { CodexAdapter } from "../src/adapter.js";
 import { FakeRpc } from "./fake-rpc.js";
 
@@ -19,6 +20,58 @@ test("createSession starts a thread and returns the thread id as session id", as
     const res = await adapter.createSession({ cwd: "/tmp/test" }, ctx);
     assert.equal(res.session.id, "t1");
     assert.equal(res.session.status, "idle");
+  } finally {
+    await adapter.close();
+  }
+});
+
+test("Concurrent and sequential create retries reuse the thread and initial send", async () => {
+  const fake = new FakeRpc();
+  fake.willRespond("initialize", {});
+  fake.willRespond("model/list", { data: [] });
+  fake.willRespond("permissionProfile/list", { data: [] });
+  fake.willRespond("thread/start", { thread: { id: "create-once" } });
+  fake.willRespond("turn/start", { turn: { id: "initial-turn" } });
+  const adapter = await CodexAdapter.connect({ rpc: fake, defaultCwd: "/tmp/test" });
+  try {
+    const request: CreateSessionRequest = {
+      client_request_id: "new-session",
+      initial_send: { client_msg_id: "initial", parts: [{ type: "text", text: "Hello" }] },
+    };
+    const [first, concurrent] = await Promise.all([
+      adapter.createSession(request, {}),
+      adapter.createSession(request, {}),
+    ]);
+    assert.equal(first.session.id, "create-once");
+    assert.equal(first.send_result?.outcome, "started");
+    assert.deepEqual(concurrent, first);
+    assert.deepEqual(await adapter.createSession(request, {}), first);
+    assert.equal(fake.calls.filter((call) => call.method === "thread/start").length, 1);
+    assert.equal(fake.calls.filter((call) => call.method === "turn/start").length, 1);
+  } finally {
+    await adapter.close();
+  }
+});
+
+test("A retry after initial send fails reuses the thread that was already created", async () => {
+  const fake = new FakeRpc();
+  fake.willRespond("initialize", {});
+  fake.willRespond("model/list", { data: [] });
+  fake.willRespond("permissionProfile/list", { data: [] });
+  fake.willRespond("thread/start", { thread: { id: "retry-thread" } });
+  fake.willReject("turn/start", "Agent busy");
+  fake.willRespond("turn/start", { turn: { id: "retry-turn" } });
+  const adapter = await CodexAdapter.connect({ rpc: fake, defaultCwd: "/tmp/test" });
+  try {
+    const request: CreateSessionRequest = {
+      client_request_id: "new-session",
+      initial_send: { client_msg_id: "initial", parts: [{ type: "text", text: "Hello" }] },
+    };
+    await assert.rejects(adapter.createSession(request, {}), /Agent busy/);
+    const retried = await adapter.createSession(request, {});
+    assert.equal(retried.session.id, "retry-thread");
+    assert.equal(retried.send_result?.outcome, "started");
+    assert.equal(fake.calls.filter((call) => call.method === "thread/start").length, 1);
   } finally {
     await adapter.close();
   }

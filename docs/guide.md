@@ -116,7 +116,7 @@ try {
 实现一个 AAP Agent 或新的适配器时，需要实现 `AapHandler` 接口；会话的内存状态可以交给 `AapSessionEngine` 管理。
 
 - **轮次与条目**：用 `engine.allocateTurnSeq(sessionId)` 和 `engine.allocateItemSeq(sessionId, turnId)` 分配序号，用 `engine.upsertTurn` / `engine.upsertItem` 推送实体的完整最新状态。流式文本更新很频繁时，可以在适配器里攒 16–50ms 再调用一次 `upsertItem`。
-- **发送去重**：在 `send` 的实现中用 `engine.deduplicateSend(sessionId, client_msg_id, async () => { ... })` 包住实际逻辑，同一 `client_msg_id` 的重试会直接返回第一次的结果（每个会话保留最近 256 条记录，超出后淘汰最早的）。
+- **发送去重**。在 `send` 的实现中用 `engine.deduplicateSend(sessionId, client_msg_id, async () => { ... })` 包住实际逻辑。同一会话中使用相同 `client_msg_id` 的并发请求共享一次接纳操作。接纳成功后，最近 256 条结果可供后续重试复用。
 - **Slot**：用 `engine.upsertTimelineSlot`（如子代理对话）、`engine.upsertDocumentSlot`（如 Markdown 计划）、`engine.upsertChecklistSlot` 或 `engine.upsertLogSlot` 维护二级内容，`engine.deleteSlot` 删除。
 - **交互**：
   - `engine.putInteraction(sessionId, interaction)` 添加或更新一个交互。引擎会重新计算会话的 `pending_interaction_count`；如果交互是阻塞式的，会话状态（以及 `slot_id` 对应的 Slot 摘要）会显示为 `"waiting_interaction"`。

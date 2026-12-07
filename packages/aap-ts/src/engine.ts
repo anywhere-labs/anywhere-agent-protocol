@@ -29,17 +29,19 @@ class PushQueue<T> implements AsyncIterable<T> {
   private readonly buffer: T[] = [];
   private waiter: ((res: IteratorResult<T>) => void) | null = null;
   private closed = false;
-  private readonly onClose?: () => void;
+  private removeAbortListener?: () => void;
 
-  constructor(signal?: AbortSignal, onClose?: () => void) {
-    this.onClose = onClose;
-    if (signal) {
-      if (signal.aborted) {
-        this.close();
-      } else {
-        signal.addEventListener("abort", () => this.close(), { once: true });
-      }
+  constructor(private readonly onClose: () => void) {}
+
+  observeAbort(signal?: AbortSignal): void {
+    if (!signal) return;
+    if (signal.aborted) {
+      this.close();
+      return;
     }
+    const onAbort = () => this.close();
+    signal.addEventListener("abort", onAbort, { once: true });
+    this.removeAbortListener = () => signal.removeEventListener("abort", onAbort);
   }
 
   push(value: T): void {
@@ -61,7 +63,8 @@ class PushQueue<T> implements AsyncIterable<T> {
       this.waiter = null;
       resolve({ value: undefined as unknown as T, done: true });
     }
-    this.onClose?.();
+    this.removeAbortListener?.();
+    this.onClose();
   }
 
   [Symbol.asyncIterator](): AsyncIterator<T> {
@@ -131,6 +134,7 @@ interface SessionRecord {
   slots: Map<ID, SlotRecord>;
   slotBaseStatus: Map<ID, SlotSummary["status"]>;
   clientMsgCache: Map<string, SendResult>;
+  pendingSends: Map<string, Promise<SendResult>>;
   watchers: Set<{ queue: PushQueue<WatchEvent>; maxTurns: number }>;
   slotWatchers: Map<ID, Set<{ queue: PushQueue<SlotWatchEvent>; maxTurns: number }>>;
 }
@@ -201,10 +205,11 @@ export class AapSessionEngine {
   }
 
   watchAgents(signal?: AbortSignal): AsyncIterable<AgentsWatchEvent> {
-    const queue = new PushQueue<AgentsWatchEvent>(signal, () => {
+    const queue = new PushQueue<AgentsWatchEvent>(() => {
       this.agentWatchers.delete(queue);
     });
     this.agentWatchers.add(queue);
+    queue.observeAbort(signal);
     queue.push({ type: "agents_snapshot", agents: this.getAgents() });
     return queue;
   }
@@ -230,6 +235,7 @@ export class AapSessionEngine {
       slots: new Map(),
       slotBaseStatus: new Map(),
       clientMsgCache: new Map(),
+      pendingSends: new Map(),
       watchers: new Set(),
       slotWatchers: new Map(),
     };
@@ -301,13 +307,14 @@ export class AapSessionEngine {
 
   watchSessions(filter: { agent?: string; cwd?: string } = {}, signal?: AbortSignal): AsyncIterable<SessionsWatchEvent> {
     const entry = {
-      queue: new PushQueue<SessionsWatchEvent>(signal, () => {
+      queue: new PushQueue<SessionsWatchEvent>(() => {
         this.sessionsWatchers.delete(entry);
       }),
       agent: filter.agent,
       cwd: filter.cwd,
     };
     this.sessionsWatchers.add(entry);
+    entry.queue.observeAbort(signal);
     entry.queue.push({ type: "sessions_snapshot", sessions: this.listSessions(filter) });
     return entry.queue;
   }
@@ -418,11 +425,12 @@ export class AapSessionEngine {
     const rec = this.requireRecord(sessionId);
     const watcher = {
       maxTurns,
-      queue: new PushQueue<WatchEvent>(signal, () => {
+      queue: new PushQueue<WatchEvent>(() => {
         rec.watchers.delete(watcher);
       }),
     };
     rec.watchers.add(watcher);
+    watcher.queue.observeAbort(signal);
     watcher.queue.push({ type: "snapshot", snapshot: this.getSnapshot(sessionId, maxTurns) });
     return watcher.queue;
   }
@@ -650,14 +658,22 @@ export class AapSessionEngine {
     const rec = this.requireRecord(sessionId);
     const cached = rec.clientMsgCache.get(clientMsgId);
     if (cached) return structuredClone(cached);
-    const result = await execute();
-    rec.clientMsgCache.set(clientMsgId, structuredClone(result));
-    // Cap short-lived dedup cache to 256 entries per session
-    if (rec.clientMsgCache.size > 256) {
-      const oldestKey = rec.clientMsgCache.keys().next().value;
-      if (oldestKey !== undefined) rec.clientMsgCache.delete(oldestKey);
+    const inFlight = rec.pendingSends.get(clientMsgId);
+    if (inFlight) return structuredClone(await inFlight);
+
+    const pending = Promise.resolve().then(execute);
+    rec.pendingSends.set(clientMsgId, pending);
+    try {
+      const result = await pending;
+      rec.clientMsgCache.set(clientMsgId, structuredClone(result));
+      if (rec.clientMsgCache.size > 256) {
+        const oldestKey = rec.clientMsgCache.keys().next().value;
+        if (oldestKey !== undefined) rec.clientMsgCache.delete(oldestKey);
+      }
+      return result;
+    } finally {
+      rec.pendingSends.delete(clientMsgId);
     }
-    return result;
   }
 
   getQueued(sessionId: ID): QueuedMessage[] {
@@ -877,11 +893,12 @@ export class AapSessionEngine {
     }
     const watcher = {
       maxTurns,
-      queue: new PushQueue<SlotWatchEvent>(signal, () => {
+      queue: new PushQueue<SlotWatchEvent>(() => {
         set?.delete(watcher);
       }),
     };
     set.add(watcher);
+    watcher.queue.observeAbort(signal);
     watcher.queue.push({ type: "slot_snapshot", snapshot: this.buildSlotSnapshot(slotRec, maxTurns) });
     return watcher.queue;
   }

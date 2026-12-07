@@ -35,7 +35,7 @@ function eventCoalesceKey(data: unknown): string | null {
     case "item_upsert": {
       const item = ev.item as Record<string, unknown> | undefined;
       if (typeof ev.turn_id === "string" && item && typeof item.id === "string") {
-        return `item:${ev.turn_id}:${item.id}`;
+        return JSON.stringify(["item", ev.turn_id, item.id]);
       }
       return null;
     }
@@ -61,52 +61,43 @@ function eventCoalesceKey(data: unknown): string | null {
 }
 
 class SubscriptionCoalescingOutbox {
-  private readonly queue: { key: string | null; frame: AgentFrame }[] = [];
-  private readonly indexByKey = new Map<string, number>();
+  private readonly queue = new Map<string | symbol, AgentFrame>();
+  private coalescingGroup = 0;
+  private ending = false;
 
   constructor(private readonly maxBufferedFrames = 1024) {}
 
-  get size(): number {
-    return this.queue.length;
+  get hasEvents(): boolean {
+    return this.queue.size > 0;
+  }
+
+  get finished(): boolean {
+    return this.ending && this.queue.size === 0;
   }
 
   enqueueEvent(subId: string, data: unknown): boolean {
-    const key = eventCoalesceKey(data);
-    const frame: AgentFrame = { t: "ev", id: subId, data };
-    if (key !== null) {
-      const existingIdx = this.indexByKey.get(key);
-      if (existingIdx !== undefined) {
-        this.queue[existingIdx] = { key, frame };
-        return true;
-      }
-    }
-    if (this.queue.length >= this.maxBufferedFrames) {
-      return false;
-    }
-    const idx = this.queue.length;
-    this.queue.push({ key, frame });
-    if (key !== null) this.indexByKey.set(key, idx);
+    const coalesceKey = eventCoalesceKey(data);
+    const key = coalesceKey === null ? Symbol() : `${this.coalescingGroup}:${coalesceKey}`;
+    // Delete before setting so the replacement stays in arrival order with other updates.
+    this.queue.delete(key);
+    if (this.queue.size >= this.maxBufferedFrames) return false;
+    this.queue.set(key, { t: "ev", id: subId, data });
+    // Snapshots and deletions bound the range in which events can be combined.
+    if (coalesceKey === null) this.coalescingGroup++;
     return true;
+  }
+
+  enqueueEnd(id: string, error?: RpcErrorShape): void {
+    this.ending = true;
+    this.queue.set(Symbol(), { t: "end", id, ...(error ? { error } : {}) });
   }
 
   drain(send: (frame: AgentFrame) => boolean): boolean {
-    while (this.queue.length > 0) {
-      const head = this.queue.shift()!;
-      // Rebuild index map after shifting
-      this.indexByKey.clear();
-      for (let i = 0; i < this.queue.length; i++) {
-        const k = this.queue[i]!.key;
-        if (k !== null) this.indexByKey.set(k, i);
-      }
-      const ok = send(head.frame);
-      if (!ok) return false;
+    for (const [key, frame] of this.queue) {
+      this.queue.delete(key);
+      if (!send(frame)) return false;
     }
     return true;
-  }
-
-  clear(): void {
-    this.queue.length = 0;
-    this.indexByKey.clear();
   }
 }
 
@@ -151,10 +142,13 @@ export class MultiplexedFrameServer {
   }
 
   private flushSubOutboxes(): void {
-    for (const [, outbox] of this.subOutboxes) {
-      if (!outbox.drain((f) => this.sendAgentFrame(f))) {
-        return;
+    for (const [id, outbox] of this.subOutboxes) {
+      const writable = outbox.drain((frame) => this.sendAgentFrame(frame));
+      if (outbox.finished) {
+        this.inFlight.delete(id);
+        this.subOutboxes.delete(id);
       }
+      if (!writable) return;
     }
   }
 
@@ -182,25 +176,14 @@ export class MultiplexedFrameServer {
     this.inFlight.set(frame.id, ac);
     this.subOutboxes.set(frame.id, outbox);
 
+    let error: RpcErrorShape | undefined;
     try {
       const iterable = dispatchStream(this.handler, frame.method, frame.params ?? {}, { signal: ac.signal });
       for await (const item of iterable) {
-        if (ac.signal.aborted || this.closed) break;
-        // Snapshot frames always flush before coalescing; replaceable upserts coalesce while backpressured
-        const isSnapshot =
-          item !== null &&
-          typeof item === "object" &&
-          (((item as Record<string, unknown>).type === "snapshot") ||
-            ((item as Record<string, unknown>).type === "slot_snapshot"));
-
-        if (isSnapshot) {
-          outbox.clear();
-          this.sendAgentFrame({ t: "ev", id: frame.id, data: item });
-        } else if (this.backpressured || outbox.size > 0) {
-          const accepted = outbox.enqueueEvent(frame.id, item);
-          if (!accepted) {
-            ac.abort();
-            outbox.clear();
+        if (ac.signal.aborted || this.closed) return;
+        if (this.backpressured || outbox.hasEvents) {
+          if (!outbox.enqueueEvent(frame.id, item)) {
+            this.handleCancel(frame.id);
             this.sendAgentFrame({
               t: "end",
               id: frame.id,
@@ -212,19 +195,12 @@ export class MultiplexedFrameServer {
           this.sendAgentFrame({ t: "ev", id: frame.id, data: item });
         }
       }
-      if (!ac.signal.aborted && !this.closed) {
-        outbox.drain((f) => this.sendAgentFrame(f));
-        this.sendAgentFrame({ t: "end", id: frame.id });
-      }
     } catch (err) {
-      if (!ac.signal.aborted && !this.closed) {
-        const aapErr = AapError.fromUnknown(err);
-        this.sendAgentFrame({ t: "end", id: frame.id, error: aapErr.toJSON() });
-      }
-    } finally {
-      this.inFlight.delete(frame.id);
-      this.subOutboxes.delete(frame.id);
+      error = AapError.fromUnknown(err).toJSON();
     }
+    if (ac.signal.aborted || this.closed) return;
+    outbox.enqueueEnd(frame.id, error);
+    if (!this.backpressured) this.flushSubOutboxes();
   }
 
   private handleCancel(id: string): void {

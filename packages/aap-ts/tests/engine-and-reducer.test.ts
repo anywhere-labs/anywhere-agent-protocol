@@ -9,6 +9,7 @@ import {
   createClientSessionView,
   mergeTimelineSlice,
   resolveItemRenderKey,
+  type SendResult,
   type Session,
 } from "../src/index.js";
 
@@ -218,4 +219,67 @@ test("Slot interaction bubbling & first-responder atomic closure without revisio
   assert.equal(snapAfter.session.status, "running");
   assert.equal(snapAfter.session.pending_interaction_count, 0);
   assert.equal(snapAfter.slots[0]?.status, "running");
+});
+
+test("Concurrent sends share one acceptance and later retries return the cached result", async () => {
+  const engine = new AapSessionEngine();
+  engine.registerSession(sampleSession());
+  let accept!: (result: SendResult) => void;
+  const acceptance = new Promise<SendResult>((resolve) => { accept = resolve; });
+  let executions = 0;
+  const execute = () => {
+    executions++;
+    return acceptance;
+  };
+  const first = engine.deduplicateSend("s1", "same", execute);
+  const second = engine.deduplicateSend("s1", "same", execute);
+  const expected: SendResult = { outcome: "queued", queue_id: "q1" };
+  accept(expected);
+
+  assert.deepEqual(await Promise.all([first, second]), [expected, expected]);
+  assert.deepEqual(await engine.deduplicateSend("s1", "same", execute), expected);
+  assert.equal(executions, 1);
+});
+
+test("Rejected concurrent send attempts can be retried", async () => {
+  const engine = new AapSessionEngine();
+  engine.registerSession(sampleSession());
+  const error = new AapError("busy", "Try again");
+  const first = engine.deduplicateSend("s1", "same", () => Promise.reject(error));
+  const second = engine.deduplicateSend("s1", "same", () => Promise.resolve({ outcome: "queued", queue_id: "wrong" }));
+  await Promise.all([assert.rejects(first, error), assert.rejects(second, error)]);
+
+  const expected: SendResult = { outcome: "queued", queue_id: "q1" };
+  assert.deepEqual(await engine.deduplicateSend("s1", "same", async () => expected), expected);
+});
+
+test("The four engine subscriptions close cleanly on pre-aborted and later-aborted signals", async () => {
+  const engine = new AapSessionEngine();
+  engine.registerSession(sampleSession());
+  engine.upsertTimelineSlot("s1", {
+    id: "slot",
+    kind: "timeline",
+    role: "subagent",
+    title: "Worker",
+    status: "running",
+    updated_at: "2026-12-01T10:00:00Z",
+  });
+
+  const watch = [
+    (signal: AbortSignal) => engine.watchAgents(signal),
+    (signal: AbortSignal) => engine.watchSessions({}, signal),
+    (signal: AbortSignal) => engine.watchSession("s1", 10, signal),
+    (signal: AbortSignal) => engine.watchSlot("s1", "slot", 10, signal),
+  ];
+  for (const subscribe of watch) {
+    const closed = subscribe(AbortSignal.abort())[Symbol.asyncIterator]();
+    assert.equal((await closed.next()).done, true);
+
+    const abort = new AbortController();
+    const live = subscribe(abort.signal)[Symbol.asyncIterator]();
+    assert.equal((await live.next()).done, false);
+    const pending = live.next();
+    abort.abort();
+    assert.equal((await pending).done, true);
+  }
 });

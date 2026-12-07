@@ -50,7 +50,9 @@ AAP 的全部业务交互由客户端发起的一元调用（Unary）与服务�
 - `session_upsert` 按 `session.id` 保留最新一帧；
 - `slot_summary_upsert` 按 `slot.id` 保留最新一帧；
 - `interactions_upsert` 与 `queued_upsert` 各自按整表最新态保留一帧；
-- `snapshot`、`slot_deleted`、`session_deleted` 等结构性边界事件保持先后顺序原样排队。
+- `snapshot`、`slot_deleted`、`session_deleted` 等结构性边界事件按顺序排队，事件合并以这些帧为边界。
+
+合并后保留的最新帧按其原始发送顺序出队。若整轮更新和单条更新交错，客户端依次应用保留帧所得的结果必须与按原顺序应用全部帧一致。订阅正常结束时，服务端先发送待发事件，再发送 `end`。
 
 当底层通道恢复可写（`drain`）时，客户端直接收到折叠后的最新状态而无需追赶积压的历史中间帧。若极端情况下单条订阅队列的独立帧数仍达到上限（默认 `1024` 帧），服务端发送 `{ t: "end", id, error: { code: "internal", message: "Subscription slow consumer overflow", retryable: true } }` 结束该慢订阅；客户端重开订阅即可通过首帧 `snapshot` 恢复同步。
 

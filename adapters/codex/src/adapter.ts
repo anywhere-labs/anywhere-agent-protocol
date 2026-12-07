@@ -204,6 +204,11 @@ export class CodexAdapter implements AapHandler {
   protected catalogInflight: Promise<CodexCatalog> | null = null;
   protected readonly states = new Map<ID, SessionState>();
   protected readonly resolving = new Map<ID, Promise<SessionState>>();
+  private readonly createRequests = new Map<string, {
+    sessionId?: ID;
+    pending?: Promise<CreateSessionResponse>;
+    response?: CreateSessionResponse;
+  }>();
   protected closed = false;
 
   protected constructor(protected readonly options: CodexAdapterOptions) {
@@ -1148,6 +1153,37 @@ export class CodexAdapter implements AapHandler {
   }
 
   async createSession(params: CreateSessionRequest, ctx: CallOptions): Promise<CreateSessionResponse> {
+    const requestId = params.client_request_id;
+    if (!requestId) {
+      return this.completeCreateSession(await this.createThread(params), params, ctx);
+    }
+
+    const request = this.createRequests.get(requestId) ?? {};
+    if (request.response) return structuredClone(request.response);
+    if (request.pending) return structuredClone(await request.pending);
+
+    request.pending = Promise.resolve().then(async () => {
+      // Remember the thread even if accepting initial_send fails after creation.
+      request.sessionId ??= await this.createThread(params);
+      const response = await this.completeCreateSession(request.sessionId, params, ctx);
+      request.response = structuredClone(response);
+      return response;
+    });
+    this.createRequests.set(requestId, request);
+
+    try {
+      return await request.pending;
+    } finally {
+      delete request.pending;
+      if (request.sessionId === undefined) this.createRequests.delete(requestId);
+      for (const [id, entry] of this.createRequests) {
+        if (this.createRequests.size <= 128) break;
+        if (!entry.pending) this.createRequests.delete(id);
+      }
+    }
+  }
+
+  private async createThread(params: CreateSessionRequest): Promise<ID> {
     const catalog = await this.loadCatalog();
     const cwd = params.cwd ? canonicalCwd(params.cwd) : this.defaultCwd;
     const wantedModel = params.selections?.model;
@@ -1182,6 +1218,10 @@ export class CodexAdapter implements AapHandler {
       commands: buildCodexCommands({ running: false, exists: true }),
       actions: this.sessionActions(st),
     });
+    return id;
+  }
+
+  private async completeCreateSession(id: ID, params: CreateSessionRequest, ctx: CallOptions): Promise<CreateSessionResponse> {
     let sendResult: SendResult | undefined;
     if (params.initial_send) {
       sendResult = await this.send(
