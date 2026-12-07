@@ -6,6 +6,7 @@ First-party native AAP adapter for Codex, driven through the `codex app-server` 
 - Send / queue / steer / interrupt, fork, rename, delete
 - Command and file-change approvals become AAP interactions
 - Model, effort and permission-mode selections, applied per turn
+- `sessions.create` retries with the same `client_request_id` reuse the original thread. The adapter retains up to 128 recent request records in memory, plus any requests still in progress.
 
 ```ts
 import { CodexAdapter } from "@anywhere-labs/aap-adapter-codex";
