@@ -36,7 +36,7 @@ flowchart TB
 
   subgraph Runtimes["Agent 运行时与适配器"]
     Native["原生实现 AAP 的 Agent"]
-    Direct["原生协议适配器（计划中）<br/>Codex · Claude Code · ..."]
+    Direct["原生协议适配器<br/>Claude Code（Agent SDK）· Codex（app-server）· Antigravity（agy acp + 本地数据）"]
     AcpBridge["ACP 适配器<br/>@anywhere-labs/aap-adapter-acp（ACP v2 / v1）"]
   end
 

@@ -2,7 +2,7 @@
 
 [English](./README.en.md) · **简体中文**
 
-**Anywhere Agent Protocol（AAP）** 是一个面向编程类和通用 AI Agent 的会话协议，附带 TypeScript SDK、几种传输层实现和一个 ACP 适配器。
+**Anywhere Agent Protocol（AAP）** 是一个面向编程类和通用 AI Agent 的会话协议，附带 TypeScript SDK、几种传输层实现，以及 ACP、Claude Code、Codex 和 Antigravity（`agy`）的适配器。
 
 它要解决的场景是：同一个 Agent 会话需要被多个客户端访问——比如在桌面端发起一个长任务，之后在手机上查看进度、处理权限审批。这时会话的生命周期通常比任何一条连接都长，客户端会断线重连、会经过 HTTP 反向代理，而不同 Agent 的模型选项、斜杠命令、子代理和计划流程也各不相同。
 
@@ -13,7 +13,7 @@
 - **分页时间线与三类标识**：时间线按 `epoch` 和 `(turn.seq, item.seq)` 排序。快照只包含最近 `max_turns` 轮，更早的历史通过 `sessions.get_timeline` 分页获取。条目标识分为 `id`（会话内主键）、`stable_id`（跨重启的持久 ID，可以晚于条目创建再补上）和 `client_msg_id`（发送端幂等键），这样乐观发送的消息能对上服务端条目，补填持久 ID 时渲染主键也不会变。
 - **二级内容放在 Slot 里**：子代理对话、长文档、步骤清单和日志放在独立的 `Slot` 中，快照里只有摘要（`SlotSummary`），客户端需要时再读取或订阅。子 Slot 中出现的阻塞式交互会带上 `slot_id` 出现在父会话的交互列表里。
 - **由服务端描述能力**：服务端通过 `CapabilityState { supported, available, reason }` 说明哪些操作可用，通过 `Selections`（模型、模式、权限等配置项）和 `Commands`（斜杠命令）描述 Agent 的选项；新建会话前可用 `agents.inspect_context` 预先获取。客户端据此渲染界面，不必针对具体 Agent 写分支逻辑。
-- **多种传输层**：同一个 `AapHandler` 可以通过 `stdio`（NDJSON）、`WebSocket`、`HTTP + SSE` 或 [MeshCall](https://github.com/t4wefan/meshcall) 提供服务；MeshCall 绑定支持按实例路由和 `Noise_IK` 端到端加密。`@anywhere-labs/aap-adapter-acp` 可以把现有的 ACP v2 / v1 Agent 接入 AAP。
+- **多种传输层**：同一个 `AapHandler` 可以通过 `stdio`（NDJSON）、`WebSocket`、`HTTP + SSE` 或 [MeshCall](https://github.com/t4wefan/meshcall) 提供服务；MeshCall 绑定支持按实例路由和 `Noise_IK` 端到端加密。`@anywhere-labs/aap-adapter-acp` 可以把现有的 ACP v2 / v1 Agent 接入 AAP；Claude Code、Codex 和 Antigravity 另有直接对接其原生接口的适配器。
 
 ---
 
@@ -36,7 +36,11 @@ yarn test
 | --- | --- | --- |
 | `@anywhere-labs/aap` | [`packages/aap-ts/`](packages/aap-ts/README.md) | 协议 Schema（Zod）、客户端归约函数、`AapSessionEngine`、`stdio` / `WebSocket` / `HTTP + SSE` 传输 |
 | `@anywhere-labs/aap/meshcall` | [`packages/aap-ts/src/meshcall.ts`](packages/aap-ts/src/meshcall.ts) | MeshCall 绑定：`aap.v1.Agents` 与 `aap.v1.Sessions` 服务及对应客户端 |
+| `@anywhere-labs/aap/adapters` | [`packages/aap-ts/src/adapters.ts`](packages/aap-ts/src/adapters.ts) | 适配器共用工具：子进程环境隔离与 Windows 启动、stdio JSON-RPC 连接、ACP 风格错误与表单映射 |
 | `@anywhere-labs/aap-adapter-acp` | [`adapters/acp/`](adapters/acp/README.md) | ACP v2 / v1 适配器 |
+| `@anywhere-labs/aap-adapter-claude` | [`adapters/claude/`](adapters/claude/README.md) | Claude Code 适配器，通过 Claude Agent SDK 驱动 |
+| `@anywhere-labs/aap-adapter-codex` | [`adapters/codex/`](adapters/codex/README.md) | Codex 适配器，通过 `codex app-server` JSON-RPC 驱动 |
+| `@anywhere-labs/aap-adapter-agy` | [`adapters/agy/`](adapters/agy/README.md) | Antigravity 适配器，通过 `agy acp` 驱动并读取本地数据目录 |
 
 ---
 
@@ -136,7 +140,7 @@ await serveWebSocket(adapter, { port: 8788 });
 | --- | --- |
 | [`spec/`](spec/README.md) | v0.1 协议规范、不变量、传输绑定，以及导出的 [`schema.json`](spec/v0.1/schema.json) |
 | [`packages/aap-ts/`](packages/aap-ts/README.md) | TypeScript SDK `@anywhere-labs/aap` |
-| [`adapters/acp/`](adapters/acp/README.md) | ACP v2 / v1 适配器 |
+| [`adapters/`](adapters/README.md) | ACP、Claude Code、Codex、Antigravity 适配器 |
 | [`examples/meshcall/`](examples/meshcall/README.md) | 基于 MeshCall `LocalRouter` 的可运行示例 |
 | [`conformance/`](conformance/README.md) | 在四种传输上运行的一致性测试 |
 | [`docs/`](docs/README.md) | 设计说明与 SDK 使用指南 |
@@ -154,7 +158,7 @@ yarn verify
 # 修改 packages/aap-ts/src/schema.ts 后重新生成 spec/v0.1/schema.json
 yarn schema:export
 
-# 运行 SDK 单测、ACP 适配器测试和传输一致性测试
+# 运行 SDK 单测、各适配器测试和传输一致性测试
 yarn test
 
 # 以 MESHCALL_STRICT=1 运行 MeshCall 示例
@@ -181,9 +185,11 @@ yarn --cwd examples/meshcall start
 | `stdio` / `WebSocket` / `HTTP + SSE` 传输 | 已完成 | 多路复用帧、慢消费者时按实体合并待发帧、WebSocket ping 与 SSE 心跳 |
 | MeshCall 绑定 | 已完成 | 通过 `MESHCALL_STRICT=1` 检查，支持按实例路由、错误码往返和 `Noise_IK` 加密 |
 | `@anywhere-labs/aap-adapter-acp` | 已完成 | ACP v2 / v1 协商、计划与子代理映射为 Slot、子 Slot 审批冒泡 |
+| `@anywhere-labs/aap-adapter-claude` | 已完成 | 基于 Claude Agent SDK；发送 / 排队 / 插话 / 中断、fork、rewind（对话与文件）、计划审阅、模型 / 思考强度 / 权限模式 |
+| `@anywhere-labs/aap-adapter-codex` | 已完成 | 基于 `codex app-server`；复用 Codex CLI / App 的线程与历史，命令与文件改动审批转为 `Interaction`，被其他进程占用时降级只读 |
+| `@anywhere-labs/aap-adapter-agy` | 已完成 | 基于 `agy acp`；CLI 与 Desktop 双数据目录、本地 transcript 兜底水合、计划 / 子代理 / 文档映射为 Slot |
 | `conformance` | 已完成 | 同一组测试在四种传输上运行（含加密隧道） |
 | `packages/aap-py`（Python SDK） | 计划中 | 基于 `uv` 与 Pydantic v2 |
-| `adapters/codex` · `adapters/claude` | 计划中 | Codex 与 Claude Code 的原生协议适配器 |
 
 ---
 

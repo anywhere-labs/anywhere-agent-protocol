@@ -2,7 +2,7 @@
 
 **English** · [简体中文](./README.md)
 
-**Anywhere Agent Protocol (AAP)** is a session protocol for coding and general-purpose AI agents, together with a TypeScript SDK, several transport implementations, and an ACP adapter.
+**Anywhere Agent Protocol (AAP)** is a session protocol for coding and general-purpose AI agents, together with a TypeScript SDK, several transport implementations, and adapters for ACP, Claude Code, Codex, and Antigravity (`agy`).
 
 The use case it targets: one agent session accessed from several clients — for example, you start a long task on your desktop and later check progress or answer a permission prompt from your phone. A session in this setting usually outlives any single connection, clients reconnect and may sit behind HTTP reverse proxies, and different agents have different model options, slash commands, subagents, and planning flows.
 
@@ -13,7 +13,7 @@ The use case it targets: one agent session accessed from several clients — for
 - **Paged timeline and three kinds of IDs**: the timeline is ordered by `epoch` and `(turn.seq, item.seq)`. A snapshot contains only the last `max_turns` turns; older history is paged with `sessions.get_timeline`. Items carry an `id` (primary key within the session), a `stable_id` (persistent ID that may be filled in later), and a `client_msg_id` (sender idempotency key), so optimistic messages line up with server items and filling in a persistent ID does not change the render key.
 - **Secondary content in Slots**: subagent conversations, long documents, checklists, and logs live in separate `Slot`s. The snapshot only includes a `SlotSummary` for each; clients fetch or watch the details when needed. A blocking interaction raised inside a child slot also shows up in the parent session's interaction list, tagged with `slot_id`.
 - **Server-described capabilities**: the server reports which operations are available through `CapabilityState { supported, available, reason }`, and describes agent options through `Selections` (model, mode, permission, etc.) and `Commands` (slash commands). `agents.inspect_context` returns the same information before a session exists. Clients render from this data rather than branching on agent names.
-- **Multiple transports**: one `AapHandler` can be served over `stdio` (NDJSON), `WebSocket`, `HTTP + SSE`, or [MeshCall](https://github.com/t4wefan/meshcall); the MeshCall binding supports per-instance routing and `Noise_IK` end-to-end encryption. `@anywhere-labs/aap-adapter-acp` connects existing ACP v2 / v1 agents to AAP.
+- **Multiple transports**: one `AapHandler` can be served over `stdio` (NDJSON), `WebSocket`, `HTTP + SSE`, or [MeshCall](https://github.com/t4wefan/meshcall); the MeshCall binding supports per-instance routing and `Noise_IK` end-to-end encryption. `@anywhere-labs/aap-adapter-acp` connects existing ACP v2 / v1 agents to AAP; Claude Code, Codex, and Antigravity have dedicated adapters that talk to their native interfaces directly.
 
 ---
 
@@ -36,7 +36,11 @@ Packages:
 | --- | --- | --- |
 | `@anywhere-labs/aap` | [`packages/aap-ts/`](packages/aap-ts/README.md) | Protocol schemas (Zod), client reducers, `AapSessionEngine`, `stdio` / `WebSocket` / `HTTP + SSE` transports |
 | `@anywhere-labs/aap/meshcall` | [`packages/aap-ts/src/meshcall.ts`](packages/aap-ts/src/meshcall.ts) | MeshCall binding: `aap.v1.Agents` and `aap.v1.Sessions` services plus a client |
+| `@anywhere-labs/aap/adapters` | [`packages/aap-ts/src/adapters.ts`](packages/aap-ts/src/adapters.ts) | Shared adapter utilities: child-process env isolation and Windows launching, stdio JSON-RPC connection, ACP-style error and form mapping |
 | `@anywhere-labs/aap-adapter-acp` | [`adapters/acp/`](adapters/acp/README.md) | ACP v2 / v1 adapter |
+| `@anywhere-labs/aap-adapter-claude` | [`adapters/claude/`](adapters/claude/README.md) | Claude Code adapter, driven through the Claude Agent SDK |
+| `@anywhere-labs/aap-adapter-codex` | [`adapters/codex/`](adapters/codex/README.md) | Codex adapter, driven through the `codex app-server` JSON-RPC protocol |
+| `@anywhere-labs/aap-adapter-agy` | [`adapters/agy/`](adapters/agy/README.md) | Antigravity adapter, driven through `agy acp` plus the local data directory |
 
 ---
 
@@ -136,7 +140,7 @@ await serveWebSocket(adapter, { port: 8788 });
 | --- | --- |
 | [`spec/`](spec/README.md) | v0.1 protocol spec, invariants, transport bindings, and the exported [`schema.json`](spec/v0.1/schema.json) |
 | [`packages/aap-ts/`](packages/aap-ts/README.md) | TypeScript SDK `@anywhere-labs/aap` |
-| [`adapters/acp/`](adapters/acp/README.md) | ACP v2 / v1 adapter |
+| [`adapters/`](adapters/README.md) | ACP, Claude Code, Codex, and Antigravity adapters |
 | [`examples/meshcall/`](examples/meshcall/README.md) | Runnable example on a MeshCall `LocalRouter` |
 | [`conformance/`](conformance/README.md) | Conformance tests run over all four transports |
 | [`docs/`](docs/README.md) | Design notes and SDK guide (Chinese) |
@@ -154,7 +158,7 @@ yarn verify
 # Regenerate spec/v0.1/schema.json after editing packages/aap-ts/src/schema.ts
 yarn schema:export
 
-# Run SDK unit tests, ACP adapter tests, and transport conformance tests
+# Run SDK unit tests, adapter tests, and transport conformance tests
 yarn test
 
 # Run the MeshCall example with MESHCALL_STRICT=1
@@ -181,9 +185,11 @@ yarn --cwd examples/meshcall start
 | `stdio` / `WebSocket` / `HTTP + SSE` transports | Done | Multiplexed frames, per-entity merging of pending frames for slow consumers, WebSocket ping and SSE heartbeat |
 | MeshCall binding | Done | Passes `MESHCALL_STRICT=1`; per-instance routing, error-code round-trip, `Noise_IK` encryption |
 | `@anywhere-labs/aap-adapter-acp` | Done | ACP v2 / v1 negotiation, plans and subagents mapped to slots, child-slot approval bubbling |
+| `@anywhere-labs/aap-adapter-claude` | Done | Built on the Claude Agent SDK; send / queue / steer / interrupt, fork, rewind (conversation and files), plan review, model / effort / permission-mode selections |
+| `@anywhere-labs/aap-adapter-codex` | Done | Built on `codex app-server`; reuses Codex CLI / app threads and history, command and file-change approvals become `Interaction`s, read-only fallback when another process holds the thread |
+| `@anywhere-labs/aap-adapter-agy` | Done | Built on `agy acp`; CLI and Desktop data directories, local transcript fallback hydration, plans / subagents / documents mapped to slots |
 | `conformance` | Done | One test suite run over four transports (including the encrypted tunnel) |
 | `packages/aap-py` (Python SDK) | Planned | Based on `uv` and Pydantic v2 |
-| `adapters/codex` · `adapters/claude` | Planned | Native protocol adapters for Codex and Claude Code |
 
 ---
 
