@@ -38,6 +38,7 @@ import {
 import { formatSlashCommandLine } from "@anywhere-labs/aap/adapters";
 
 import {
+  CODEX_LOCKED_REASON,
   CODEX_MODES,
   buildCodexCapabilities,
   buildCodexCommands,
@@ -81,7 +82,10 @@ interface SessionState {
   exists: boolean;
   /** True while `codex app-server` has this thread loaded in memory; cleared on `thread/closed`, `notLoaded`, or eviction errors. */
   resumed: boolean;
+  /** True when another Codex process holds this thread's exclusive writer lock (read-only fallback via `thread/read`). */
+  lockedByOtherWriter: boolean;
   resuming: Promise<ThreadResumeResult | null> | null;
+  syncing: Promise<{ unlocked: boolean; changed: boolean }> | null;
   hydration: Promise<void> | null;
   turn: { id: ID; interrupted: boolean } | null;
   /** True from `thread/compact/start` until the compaction turn finishes (or fails/closes). */
@@ -130,6 +134,41 @@ function isMethodUnsupportedError(err: unknown): boolean {
     msg.includes("-32601") ||
     msg.includes("no response queued for thread/resume")
   );
+}
+
+/** True when another Codex process (e.g. Codex Desktop or another CLI) holds this thread's exclusive writer lock. */
+function isThreadLockedError(err: unknown): boolean {
+  const msg = rpcErrorMessage(err).toLowerCase();
+  if (msg.includes("already has an active writer") || msg.includes("active writer")) return true;
+  if (err && typeof err === "object" && "data" in err) {
+    const data = (err as { data?: unknown }).data;
+    if (data && typeof data === "object" && (data as Record<string, unknown>).reason === "thread_active_writer") {
+      return true;
+    }
+  }
+  return false;
+}
+
+function lockedByOtherWriterError(): AapError {
+  return new AapError(
+    "busy",
+    "This Codex conversation is currently active in another Codex client. Close or release it there and retry.",
+    { retryable: true, details: { reason: CODEX_LOCKED_REASON } },
+  );
+}
+
+function turnsContentEqual(prev: readonly Turn[], next: readonly Turn[]): boolean {
+  if (prev.length !== next.length) return false;
+  for (let i = 0; i < prev.length; i += 1) {
+    const a = prev[i]!;
+    const b = next[i]!;
+    if (a.id !== b.id || a.status !== b.status) return false;
+    if ((a.error?.code ?? "") !== (b.error?.code ?? "") || (a.error?.message ?? "") !== (b.error?.message ?? "")) {
+      return false;
+    }
+    if (JSON.stringify(a.items) !== JSON.stringify(b.items)) return false;
+  }
+  return true;
 }
 
 /** The permission level a Codex config already sets, so a new session starts where the user's settings put it. */
@@ -864,7 +903,7 @@ export class CodexAdapter implements AapHandler {
     return one.length > max ? `${one.slice(0, max - 1)}…` : one;
   }
 
-  protected newState(id: ID, cwd: string, exists: boolean, resumed = false): SessionState {
+  protected newState(id: ID, cwd: string, exists: boolean, resumed = false, lockedByOtherWriter = false): SessionState {
     const st: SessionState = {
       id,
       threadId: exists ? id : "",
@@ -872,13 +911,42 @@ export class CodexAdapter implements AapHandler {
       mode: this.catalog?.defaultMode ?? "default",
       exists,
       resumed,
+      lockedByOtherWriter,
       resuming: null,
+      syncing: null,
       hydration: null,
       turn: null,
       compacting: false,
     };
     this.states.set(id, st);
     return st;
+  }
+
+  protected markLocked(st: SessionState): void {
+    st.resumed = false;
+    if (!st.lockedByOtherWriter) {
+      st.lockedByOtherWriter = true;
+      if (this.engine.hasSession(st.id)) this.syncHeader(st);
+    }
+  }
+
+  protected applyThreadReadMeta(st: SessionState, thread: any): Partial<Session> {
+    const patch: Partial<Session> = {};
+    if (!thread || typeof thread !== "object") return patch;
+    if (typeof thread.cwd === "string" && thread.cwd) {
+      st.cwd = canonicalCwd(thread.cwd);
+      patch.cwd = st.cwd;
+    }
+    if (!st.model && typeof thread.model === "string" && thread.model) st.model = thread.model;
+    if (!st.effort && typeof thread.reasoningEffort === "string" && thread.reasoningEffort) st.effort = thread.reasoningEffort;
+    const rawTitle = thread.name || thread.preview;
+    if (typeof rawTitle === "string" && rawTitle.trim()) {
+      patch.title = this.clipText(rawTitle, 80);
+    }
+    if (typeof thread.updatedAt === "number" && Number.isFinite(thread.updatedAt)) {
+      patch.updated_at = this.toIso(thread.updatedAt);
+    }
+    return patch;
   }
 
   protected applyResumeMeta(st: SessionState, res: ThreadResumeResult): void {
@@ -913,6 +981,7 @@ export class CodexAdapter implements AapHandler {
           ...(opts.excludeTurns ? { excludeTurns: true } : {}),
         });
         st.resumed = true;
+        st.lockedByOtherWriter = false;
         this.applyResumeMeta(st, res);
         return res;
       } catch (err) {
@@ -939,17 +1008,29 @@ export class CodexAdapter implements AapHandler {
     opts: { eager?: boolean } = {},
   ): Promise<T> {
     const eager = opts.eager ?? true;
-    if (eager && st.exists && !st.resumed) {
-      await this.ensureResumed(st, { excludeTurns: true });
-    }
     try {
+      if (eager && st.exists && !st.resumed) {
+        await this.ensureResumed(st, { excludeTurns: true });
+      }
       return await fn();
     } catch (err) {
+      if (isThreadLockedError(err)) {
+        this.markLocked(st);
+        throw lockedByOtherWriterError();
+      }
       if (!st.exists || !isThreadUnloadedError(err)) throw err;
       st.resumed = false;
-      const resumed = await this.ensureResumed(st, { force: true, excludeTurns: true });
-      if (!resumed) throw err;
-      return await fn();
+      try {
+        const resumed = await this.ensureResumed(st, { force: true, excludeTurns: true });
+        if (!resumed) throw err;
+        return await fn();
+      } catch (retryErr) {
+        if (isThreadLockedError(retryErr)) {
+          this.markLocked(st);
+          throw lockedByOtherWriterError();
+        }
+        throw retryErr;
+      }
     }
   }
 
@@ -972,9 +1053,9 @@ export class CodexAdapter implements AapHandler {
       status: "idle",
       created_at: this.toIso(t.createdAt),
       updated_at: this.toIso(t.updatedAt),
-      capabilities: buildCodexCapabilities({ running: false }),
+      capabilities: buildCodexCapabilities({ running: false, locked: st.lockedByOtherWriter }),
       selections: this.selectionsFor(st),
-      commands: buildCodexCommands({ running: false, exists: st.exists }),
+      commands: buildCodexCommands({ running: false, exists: st.exists, locked: st.lockedByOtherWriter }),
       actions: this.sessionActions(st),
     };
   }
@@ -985,13 +1066,18 @@ export class CodexAdapter implements AapHandler {
    */
   protected sessionActions(st: SessionState): SessionAction[] {
     if (!st.exists) return [];
+    const disabledReason = st.lockedByOtherWriter
+      ? CODEX_LOCKED_REASON
+      : st.turn || st.compacting
+        ? "turn_running"
+        : undefined;
     return [
       {
         id: "archive",
         label: "Archive conversation",
         description: "Archive this conversation in Codex",
         kind: "button",
-        ...(st.turn || st.compacting ? { disabled: true, disabled_reason: "turn_running" } : {}),
+        ...(disabledReason ? { disabled: true, disabled_reason: disabledReason } : {}),
       },
     ];
   }
@@ -1140,12 +1226,14 @@ export class CodexAdapter implements AapHandler {
       let resumedRes: ThreadResumeResult | null = null;
       let thread: any = null;
       let wasResumed = false;
+      let lockedByOtherWriter = false;
       try {
         resumedRes = await this.rpc.request<ThreadResumeResult>("thread/resume", { threadId: sessionId });
         thread = resumedRes?.thread ?? null;
         wasResumed = Boolean(thread);
       } catch (err) {
-        if (isMethodUnsupportedError(err)) {
+        if (isMethodUnsupportedError(err) || isThreadLockedError(err)) {
+          lockedByOtherWriter = isThreadLockedError(err);
           try {
             const read = await this.rpc.request<{ thread?: any }>("thread/read", { threadId: sessionId, includeTurns: true });
             thread = read?.thread ?? null;
@@ -1166,10 +1254,15 @@ export class CodexAdapter implements AapHandler {
       const existing = this.states.get(sessionId);
       if (existing) {
         existing.exists = true;
+        existing.lockedByOtherWriter = lockedByOtherWriter;
         if (wasResumed) {
           existing.resumed = true;
           if (resumedRes) this.applyResumeMeta(existing, resumedRes);
+        } else {
+          existing.resumed = false;
+          this.applyThreadReadMeta(existing, thread);
         }
+        this.syncHeader(existing);
         return existing;
       }
 
@@ -1177,7 +1270,7 @@ export class CodexAdapter implements AapHandler {
         typeof (resumedRes?.cwd ?? thread.cwd) === "string" && (resumedRes?.cwd ?? thread.cwd)
           ? canonicalCwd(String(resumedRes?.cwd ?? thread.cwd))
           : this.defaultCwd;
-      const st = this.newState(sessionId, cwd, true, wasResumed);
+      const st = this.newState(sessionId, cwd, true, wasResumed, lockedByOtherWriter);
       if (resumedRes) {
         this.applyResumeMeta(st, resumedRes);
       } else {
@@ -1199,6 +1292,7 @@ export class CodexAdapter implements AapHandler {
 
   async renameSession(params: { session_id: ID; title: string }, _ctx: CallOptions): Promise<{ session: Session }> {
     const st = await this.resolveState(params.session_id);
+    if (st.lockedByOtherWriter) throw lockedByOtherWriterError();
     const title = params.title.trim();
     if (!title) throw new AapError("invalid_argument", "Title must not be empty");
     if (st.exists) {
@@ -1213,11 +1307,16 @@ export class CodexAdapter implements AapHandler {
 
   async deleteSession(params: { session_id: ID }, _ctx: CallOptions): Promise<{ ok: true }> {
     const st = await this.resolveState(params.session_id);
+    if (st.lockedByOtherWriter) throw lockedByOtherWriterError();
     if (st.turn || st.compacting) throw new AapError("busy", "A turn is running; interrupt it before deleting the conversation");
     if (st.exists) {
       try {
         await this.rpc.request("thread/delete", { threadId: st.threadId });
       } catch (err) {
+        if (isThreadLockedError(err)) {
+          this.markLocked(st);
+          throw lockedByOtherWriterError();
+        }
         if (!isRolloutMissingError(err)) throw err;
       }
     }
@@ -1231,6 +1330,7 @@ export class CodexAdapter implements AapHandler {
     _ctx: CallOptions,
   ): Promise<{ session: Session }> {
     const st = await this.resolveState(params.session_id);
+    if (st.lockedByOtherWriter) throw lockedByOtherWriterError();
     if (st.turn || st.compacting) throw new AapError("busy", "A turn is running; wait for it to finish before forking");
     if (!st.exists) throw new AapError("invalid_argument", "Nothing to fork: the conversation has no messages yet");
     const res = await this.withResumedThread(
@@ -1292,6 +1392,7 @@ export class CodexAdapter implements AapHandler {
     }
     const st = await this.resolveState(params.session_id);
     if (params.action_id === "archive") {
+      if (st.lockedByOtherWriter) throw lockedByOtherWriterError();
       const cur = this.engine.getSession(st.id);
       if (st.turn || st.compacting || cur.status === "running" || cur.status === "waiting_interaction") {
         throw new AapError("busy", "Wait for the running turn to finish before archiving");
@@ -1300,6 +1401,10 @@ export class CodexAdapter implements AapHandler {
         try {
           await this.rpc.request("thread/archive", { threadId: st.threadId });
         } catch (err) {
+          if (isThreadLockedError(err)) {
+            this.markLocked(st);
+            throw lockedByOtherWriterError();
+          }
           if (!isRolloutMissingError(err)) throw err;
         }
       }
@@ -1317,19 +1422,13 @@ export class CodexAdapter implements AapHandler {
     if (params.action_id !== "reload") {
       throw new AapError("unsupported_capability", `Unknown session action: ${params.action_id}`);
     }
+    const isSilentPoll = params.input === "poll";
     const cur = this.engine.getSession(st.id);
     if (st.turn || st.compacting || cur.status === "running" || cur.status === "waiting_interaction") {
+      if (isSilentPoll) return { session: cur };
       throw new AapError("busy", "Wait for the running turn to finish before reloading");
     }
-    for (const slot of this.engine.getSnapshot(st.id, 0).slots) {
-      this.engine.deleteSlot(st.id, slot.id);
-    }
-    this.engine.resetTimelineEpoch(st.id, []);
-    st.hydration = null;
-    st.resumed = false;
-    await this.ensureHydrated(st);
-    // hydrate() replays turns silently; rotate epoch once more so active watchers receive the freshly read turns.
-    this.engine.resetTimelineEpoch(st.id, this.engine.getTurns(st.id));
+    await this.syncThreadState(st, { forceEmit: !isSilentPoll, clearSlots: !isSilentPoll });
     return { session: this.engine.getSession(st.id) };
   }
 
@@ -1356,9 +1455,16 @@ export class CodexAdapter implements AapHandler {
 
   async *watchSession(params: { session_id: ID; max_turns?: number }, ctx: CallOptions): AsyncIterable<WatchEvent> {
     const st = await this.resolveState(params.session_id);
+    const alreadyHydrated = st.hydration !== null;
     await this.ensureHydrated(st);
-    if (st.exists && !st.resumed && !st.turn) {
-      await this.ensureResumed(st, { excludeTurns: true }).catch(() => undefined);
+    if (st.exists && !st.turn && !st.compacting) {
+      if (alreadyHydrated && st.lockedByOtherWriter) {
+        await this.syncThreadState(st, { forceEmit: false }).catch(() => undefined);
+      } else if (!st.resumed && !st.lockedByOtherWriter) {
+        await this.ensureResumed(st, { excludeTurns: true }).catch((err) => {
+          if (isThreadLockedError(err)) this.markLocked(st);
+        });
+      }
     }
     yield* this.engine.watchSession(st.id, params.max_turns ?? 50, ctx.signal);
   }
@@ -1391,55 +1497,289 @@ export class CodexAdapter implements AapHandler {
   /** Set while a stored thread is replayed into the timeline: the turn being filled. */
   protected replay: ID | null = null;
 
-  protected replayTurns(st: SessionState, turns: readonly any[]): void {
-    for (const t of turns) {
-      const id = String(t.id);
-      const status = t.status === "failed" ? "error" : t.status === "interrupted" ? "interrupted" : "completed";
-      this.engine.upsertTurn(
-        st.id,
-        {
-          id,
-          seq: this.engine.allocateTurnSeq(st.id),
-          status,
-          started_at: this.toIso(t.startedAt),
-          ended_at: this.toIso(t.completedAt ?? t.startedAt),
-          ...(status === "error" ? { error: { code: "codex_error", message: String(t.error?.message ?? "Codex stopped with an error"), retryable: false } } : {}),
-          checkpoint: { files_restorable: false },
-          items: [],
-        },
-        { silent: true },
-      );
-      this.replay = id;
-      try {
-        for (const item of t.items ?? []) this.onItem(st, id, item, true);
-      } finally {
-        this.replay = null;
+  protected mapHistoryItem(item: any, seq: number, done: boolean): TimelineItem | null {
+    if (!item || typeof item.id !== "string") return null;
+    const id = item.id as string;
+    switch (item.type) {
+      case "userMessage": {
+        const parts = (Array.isArray(item.content) ? item.content : []).flatMap((c: any) =>
+          c?.type === "text" && typeof c.text === "string" && c.text ? [{ type: "text" as const, text: c.text }] : [],
+        );
+        return parts.length > 0 ? { id, seq, type: "user", parts } : null;
       }
+      case "agentMessage":
+        if (typeof item.text === "string" && item.text.trim()) {
+          return { id, seq, type: "message", parts: [{ type: "text", text: item.text }] };
+        }
+        return null;
+      case "reasoning": {
+        const text = [...(item.summary ?? []), ...(item.content ?? [])].join("\n").trim();
+        return text ? { id, seq, type: "thinking", text } : null;
+      }
+      case "plan":
+        return typeof item.text === "string" && (done || item.text.trim())
+          ? { id, seq, type: "message", parts: [{ type: "text", text: item.text }] }
+          : null;
+      case "commandExecution":
+        return {
+          id,
+          seq,
+          type: "tool",
+          title: this.clipText(String(item.command ?? "Shell"), 120),
+          kind: "execute",
+          status: done ? (item.status === "completed" && (item.exitCode ?? 0) === 0 ? "completed" : "failed") : "in_progress",
+          input: { command: item.command, cwd: item.cwd },
+          ...(done ? { output: { output: item.aggregatedOutput ?? "", exit_code: item.exitCode ?? null } } : {}),
+        };
+      case "fileChange": {
+        const changes: any[] = Array.isArray(item.changes) ? item.changes : [];
+        return {
+          id,
+          seq,
+          type: "tool",
+          title: changes.length === 1 ? `Edit ${changes[0].path}` : `Edit ${changes.length} files`,
+          kind: "edit",
+          status: done ? (item.status === "completed" ? "completed" : "failed") : "in_progress",
+          input: { paths: changes.map((c) => c.path) },
+          locations: changes.filter((c) => typeof c.path === "string" && c.path).map((c) => ({ path: c.path })),
+          diffs: changes.filter((c) => typeof c.path === "string" && c.path).map((c) => ({ path: c.path, new_text: String(c.diff ?? "") })),
+        };
+      }
+      case "mcpToolCall":
+        return {
+          id,
+          seq,
+          type: "tool",
+          title: `${item.server}: ${item.tool}`,
+          kind: "mcp",
+          status: done ? (item.status === "completed" && !item.error ? "completed" : "failed") : "in_progress",
+          input: item.arguments,
+          ...(done ? { output: item.error ? { error: item.error.message } : item.result } : {}),
+        };
+      case "dynamicToolCall":
+        return {
+          id,
+          seq,
+          type: "tool",
+          title: String(item.tool ?? "Tool"),
+          kind: "other",
+          status: done ? (item.success === false ? "failed" : "completed") : "in_progress",
+          input: item.arguments,
+          ...(done ? { output: item.contentItems } : {}),
+        };
+      case "webSearch":
+        return {
+          id,
+          seq,
+          type: "tool",
+          title: this.clipText(`Search ${String(item.query ?? "")}`.trim(), 120),
+          kind: "search",
+          status: done ? "completed" : "in_progress",
+          input: { query: item.query },
+        };
+      case "imageView":
+        return { id, seq, type: "tool", title: `View ${String(item.path ?? "image")}`, kind: "read", status: "completed", input: { path: item.path } };
+      case "contextCompaction":
+        return { id, seq, type: "notice", kind: "compaction", title: "Context compacted" };
+      default:
+        return null;
     }
   }
 
-  /** Loads a stored thread into `codex app-server` via `thread/resume` (falling back to `thread/read`) and replays its turns. */
+  protected materializeRawTurns(
+    turns: readonly any[],
+    allowInProgress = false,
+    prevTurns: readonly Turn[] = [],
+  ): Turn[] {
+    const prevById = new Map(prevTurns.map((t) => [t.id, t]));
+    const out: Turn[] = [];
+    for (let turnSeq = 0; turnSeq < turns.length; turnSeq += 1) {
+      const t = turns[turnSeq];
+      const id = String(t.id);
+      const prev = prevById.get(id);
+      const turnInProgress = allowInProgress && (t.status === "inProgress" || t.status === "running");
+      const status: Turn["status"] =
+        t.status === "failed"
+          ? "error"
+          : t.status === "interrupted"
+            ? "interrupted"
+            : turnInProgress
+              ? "running"
+              : "completed";
+      const startedAt =
+        typeof t.startedAt === "number" && Number.isFinite(t.startedAt)
+          ? this.toIso(t.startedAt)
+          : (prev?.started_at ?? this.toIso(t.startedAt));
+      const endedAt = turnInProgress
+        ? undefined
+        : typeof t.completedAt === "number" && Number.isFinite(t.completedAt)
+          ? this.toIso(t.completedAt)
+          : typeof t.startedAt === "number" && Number.isFinite(t.startedAt)
+            ? this.toIso(t.startedAt)
+            : (prev?.ended_at ?? startedAt);
+      const items: TimelineItem[] = [];
+      let itemSeq = 0;
+      for (const rawItem of t.items ?? []) {
+        const itemDone = !turnInProgress || (rawItem?.status !== "inProgress" && rawItem?.status !== "in_progress");
+        const mapped = this.mapHistoryItem(rawItem, itemSeq, itemDone);
+        if (mapped) {
+          items.push(mapped);
+          itemSeq += 1;
+        }
+      }
+      out.push({
+        id,
+        seq: turnSeq,
+        status,
+        started_at: startedAt,
+        ...(endedAt !== undefined ? { ended_at: endedAt } : {}),
+        ...(status === "error"
+          ? { error: { code: "codex_error", message: String(t.error?.message ?? "Codex stopped with an error"), retryable: false } }
+          : {}),
+        checkpoint: { files_restorable: false },
+        items,
+      });
+    }
+    return out;
+  }
+
+  protected replayTurns(st: SessionState, turns: readonly any[]): void {
+    const materialized = this.materializeRawTurns(turns, st.lockedByOtherWriter);
+    for (const turn of materialized) {
+      this.engine.upsertTurn(
+        st.id,
+        {
+          ...turn,
+          seq: this.engine.allocateTurnSeq(st.id),
+        },
+        { silent: true },
+      );
+    }
+  }
+
+  /**
+   * Probes `thread/resume` and falls back to read-only `thread/read` when another Codex process holds the writer lock.
+   * Updates the timeline atomically without blanking existing turns first; in silent mode (`forceEmit: false`), emits
+   * nothing when neither turns nor lock/metadata changed.
+   */
+  protected syncThreadState(
+    st: SessionState,
+    opts: { forceEmit?: boolean; clearSlots?: boolean } = {},
+  ): Promise<{ unlocked: boolean; changed: boolean }> {
+    if (st.syncing) return st.syncing;
+    const task = (async (): Promise<{ unlocked: boolean; changed: boolean }> => {
+      if (!st.exists || st.turn || st.compacting) {
+        return { unlocked: false, changed: false };
+      }
+      const wasLocked = st.lockedByOtherWriter;
+      const prevTurns = this.engine.getTurns(st.id);
+      let rawTurns: any[] | undefined;
+      let metaPatch: Partial<Session> = {};
+
+      try {
+        const resumed = await this.ensureResumed(st, { force: true, excludeTurns: false });
+        if (resumed && Array.isArray(resumed.thread?.turns)) {
+          rawTurns = resumed.thread.turns;
+          metaPatch = this.applyThreadReadMeta(st, resumed.thread);
+        }
+      } catch (err) {
+        if (isThreadLockedError(err)) {
+          st.lockedByOtherWriter = true;
+          st.resumed = false;
+        } else if (isRolloutMissingError(err) && prevTurns.length === 0) {
+          rawTurns = [];
+        } else {
+          throw err;
+        }
+      }
+
+      if (rawTurns === undefined) {
+        try {
+          const res = st.lockedByOtherWriter
+            ? await this.rpc.request<{ thread?: any }>("thread/read", { threadId: st.threadId, includeTurns: true })
+            : await this.withResumedThread(
+                st,
+                () => this.rpc.request<{ thread?: any }>("thread/read", { threadId: st.threadId, includeTurns: true }),
+                { eager: false },
+              );
+          if (res?.thread) metaPatch = this.applyThreadReadMeta(st, res.thread);
+          rawTurns = res?.thread?.turns ?? [];
+        } catch (err) {
+          if (isRolloutMissingError(err) && prevTurns.length === 0) {
+            rawTurns = [];
+          } else {
+            throw err;
+          }
+        }
+      }
+
+      if (st.turn || st.compacting) {
+        return { unlocked: false, changed: false };
+      }
+
+      const nextTurns = this.materializeRawTurns(rawTurns ?? [], st.lockedByOtherWriter, prevTurns);
+      const turnsChanged = !turnsContentEqual(prevTurns, nextTurns);
+      const lockChanged = wasLocked !== st.lockedByOtherWriter;
+      const cur = this.engine.getSession(st.id);
+      const metaChanged =
+        (metaPatch.title !== undefined && metaPatch.title !== cur.title) ||
+        (metaPatch.updated_at !== undefined && metaPatch.updated_at !== cur.updated_at) ||
+        (metaPatch.cwd !== undefined && metaPatch.cwd !== cur.cwd);
+
+      if (opts.clearSlots) {
+        for (const slot of this.engine.getSnapshot(st.id, 0).slots) {
+          this.engine.deleteSlot(st.id, slot.id);
+        }
+      }
+      if (opts.forceEmit || turnsChanged) {
+        this.engine.resetTimelineEpoch(st.id, nextTurns);
+      }
+      if (opts.forceEmit || lockChanged || metaChanged) {
+        this.syncHeader(st, metaPatch);
+      }
+      st.hydration = Promise.resolve();
+      return {
+        unlocked: wasLocked && !st.lockedByOtherWriter,
+        changed: turnsChanged || lockChanged || metaChanged,
+      };
+    })().finally(() => {
+      if (st.syncing === task) st.syncing = null;
+    });
+    st.syncing = task;
+    return task;
+  }
+
+  /** Loads a stored thread into `codex app-server` via `thread/resume` (falling back to read-only `thread/read` when locked) and replays its turns. */
   protected async hydrate(st: SessionState): Promise<void> {
     if (!st.exists || st.turn) return;
     let turns: any[] | undefined;
     let resumed: ThreadResumeResult | null = null;
+    let metaPatch: Partial<Session> = {};
     try {
       resumed = await this.ensureResumed(st, { excludeTurns: false });
     } catch (err) {
-      if (isRolloutMissingError(err) && this.engine.getTurns(st.id).length === 0) {
+      if (isThreadLockedError(err)) {
+        st.lockedByOtherWriter = true;
+        st.resumed = false;
+      } else if (isRolloutMissingError(err) && this.engine.getTurns(st.id).length === 0) {
         return;
+      } else {
+        throw err;
       }
-      throw err;
     }
     if (resumed && Array.isArray(resumed.thread?.turns)) {
       turns = resumed.thread.turns;
+      metaPatch = this.applyThreadReadMeta(st, resumed.thread);
     } else {
       try {
-        const res = await this.withResumedThread(
-          st,
-          () => this.rpc.request<{ thread?: { turns?: any[] } }>("thread/read", { threadId: st.threadId, includeTurns: true }),
-          { eager: false },
-        );
+        const res = st.lockedByOtherWriter
+          ? await this.rpc.request<{ thread?: any }>("thread/read", { threadId: st.threadId, includeTurns: true })
+          : await this.withResumedThread(
+              st,
+              () => this.rpc.request<{ thread?: any }>("thread/read", { threadId: st.threadId, includeTurns: true }),
+              { eager: false },
+            );
+        if (res?.thread) metaPatch = this.applyThreadReadMeta(st, res.thread);
         turns = res.thread?.turns ?? [];
       } catch (err) {
         if (isRolloutMissingError(err) && this.engine.getTurns(st.id).length === 0) {
@@ -1450,7 +1790,9 @@ export class CodexAdapter implements AapHandler {
     }
     if (st.turn) return;
     this.replayTurns(st, turns ?? []);
-    if (resumed) this.syncHeader(st);
+    if (resumed || st.lockedByOtherWriter || Object.keys(metaPatch).length > 0) {
+      this.syncHeader(st, metaPatch);
+    }
   }
 
   protected policyFor(mode: string, cwd: string): { approvalPolicy: string; sandbox: string; sandboxPolicy: Record<string, unknown>; reviewer?: string } {
@@ -1495,6 +1837,7 @@ export class CodexAdapter implements AapHandler {
     const st = await this.resolveState(params.session_id);
     if (params.slot_id) throw new AapError("unsupported_capability", "Subagent input is not supported yet");
     await this.ensureHydrated(st);
+    if (st.lockedByOtherWriter) throw lockedByOtherWriterError();
     return this.engine.deduplicateSend(st.id, params.client_msg_id, async () => {
       const delivery = params.delivery ?? "auto";
       if (delivery === "queue") return this.enqueue(st, params);
@@ -1684,9 +2027,9 @@ export class CodexAdapter implements AapHandler {
       ...cur,
       ...patch,
       status: busy ? "running" : cur.status === "error" ? "error" : "idle",
-      capabilities: buildCodexCapabilities({ running: busy }),
+      capabilities: buildCodexCapabilities({ running: busy, locked: st.lockedByOtherWriter }),
       selections: this.selectionsFor(st),
-      commands: buildCodexCommands({ running: busy, exists: st.exists }),
+      commands: buildCodexCommands({ running: busy, exists: st.exists, locked: st.lockedByOtherWriter }),
       actions: this.sessionActions(st),
     }));
   }
@@ -1696,6 +2039,7 @@ export class CodexAdapter implements AapHandler {
     _ctx: CallOptions,
   ): Promise<{ selections: Selection[] }> {
     const st = await this.resolveState(params.session_id);
+    if (st.lockedByOtherWriter) throw lockedByOtherWriterError();
     const catalog = await this.loadCatalog();
     for (const [id, value] of Object.entries(params.values)) {
       if (typeof value !== "string") throw new AapError("invalid_argument", `Selection ${id} takes a single value`);
@@ -1727,6 +2071,7 @@ export class CodexAdapter implements AapHandler {
   ): Promise<{ notice?: string }> {
     const st = await this.resolveState(params.session_id);
     await this.ensureHydrated(st);
+    if (st.lockedByOtherWriter) throw lockedByOtherWriterError();
     const cmdId = params.command_id.replace(/^\/+/u, "").toLowerCase();
     if (cmdId !== "compact") {
       throw new AapError("invalid_argument", `Unknown Codex command: ${params.command_id}`);

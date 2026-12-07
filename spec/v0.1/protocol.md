@@ -90,9 +90,11 @@ AAP 通过客户端发起的**一元调用（Unary）**与**服务端流（Serve
 interface CapabilityState {
   supported: boolean; // 该 Agent 是否具备此能力；为 false 时客户端隐藏对应入口
   available: boolean; // 当前时刻在此会话状态下是否可调用；为 false 时客户端禁用入口
-  reason?: string;    // 不可用时的原因标识或提示（如 "turn_running"、"no_active_turn"、"model_no_vision"）
+  reason?: string;    // 不可用时的原因标识或提示（如 "turn_running"、"no_active_turn"、"model_no_vision"、"locked_by_other_writer"）
 }
 ```
+
+> 当底层会话被其他外部进程持有写入锁（如 Codex Desktop/CLI 或 IDE 窗口）时，适配器应降级只读加载历史并将写能力置为 `available: false, reason: "locked_by_other_writer"`；客户端据此进入只读锁定态并提供重试接管入口。
 
 标准能力项定义如下（支持附加自定义扩展能力键）：
 

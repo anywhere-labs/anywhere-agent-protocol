@@ -93,9 +93,17 @@ export function buildCodexPreSessionSelections(
   return selections;
 }
 
-export function buildCodexCommands(flags: { running: boolean; exists?: boolean }): Command[] {
-  const disabled = flags.running || flags.exists === false;
-  const disabledReason = flags.running ? "turn_running" : flags.exists === false ? "no_session" : undefined;
+export const CODEX_LOCKED_REASON = "locked_by_other_writer";
+
+export function buildCodexCommands(flags: { running: boolean; exists?: boolean; locked?: boolean }): Command[] {
+  const disabled = Boolean(flags.locked || flags.running || flags.exists === false);
+  const disabledReason = flags.locked
+    ? CODEX_LOCKED_REASON
+    : flags.running
+      ? "turn_running"
+      : flags.exists === false
+        ? "no_session"
+        : undefined;
   return [
     {
       id: "compact",
@@ -109,7 +117,25 @@ export function buildCodexCommands(flags: { running: boolean; exists?: boolean }
   ];
 }
 
-export function buildCodexCapabilities(flags: { running: boolean }): SessionCapabilities {
+export function buildCodexCapabilities(flags: { running: boolean; locked?: boolean }): SessionCapabilities {
+  if (flags.locked) {
+    const locked = cap(true, false, CODEX_LOCKED_REASON);
+    return {
+      send: locked,
+      steer: locked,
+      queue: locked,
+      interrupt: cap(true, false, "no_active_turn"),
+      rename: locked,
+      delete: locked,
+      fork: locked,
+      rewind: cap(false, false, "files_not_supported"),
+      set_selections: locked,
+      run_command: locked,
+      input_image: locked,
+      input_audio: cap(false),
+      input_file: locked,
+    };
+  }
   const busy = flags.running;
   return {
     send: busy ? cap(true, false, "turn_running") : cap(true, true),

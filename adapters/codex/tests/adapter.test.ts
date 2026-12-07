@@ -632,3 +632,240 @@ test("handles legacy thread/compacted notification without contextCompaction ite
     await adapter.close();
   }
 });
+
+test("locked thread falls back to read-only thread/read, blocks mutations, syncs silently on poll, and unlocks once released", async () => {
+  const fake = new FakeRpc();
+  fake.willRespond("initialize", {});
+  fake.willRespond("model/list", { data: [{ id: "gpt-6.1-sol" }] });
+  fake.willRespond("permissionProfile/list", { data: [] });
+  fake.willRespond("thread/list", {
+    data: [{ id: "t-locked", cwd: "/lk", name: "Active in Desktop", createdAt: 1700000000, updatedAt: 1700000010 }],
+    nextCursor: null,
+  });
+  // Initial hydrate tries thread/resume -> locked -> falls back to thread/read.
+  fake.willReject("thread/resume", "thread t-locked already has an active writer");
+  fake.willRespond("thread/read", {
+    thread: {
+      id: "t-locked",
+      cwd: "/lk",
+      model: "gpt-6.1-sol",
+      name: "Active in Desktop",
+      updatedAt: 1700000010,
+      turns: [
+        {
+          id: "turn-1",
+          status: "completed",
+          startedAt: 1700000001,
+          completedAt: 1700000002,
+          items: [
+            { id: "u1", type: "userMessage", content: [{ type: "text", text: "from codex desktop" }] },
+            { id: "a1", type: "agentMessage", text: "desktop reply" },
+          ],
+        },
+      ],
+    },
+  });
+
+  const adapter = await CodexAdapter.connect({ rpc: fake, defaultCwd: "/lk" });
+  try {
+    const ctx = { signal: new AbortController().signal };
+    await adapter.getSessions({}, ctx);
+    const snap = await adapter.getSnapshot({ session_id: "t-locked" }, ctx);
+    assert.equal(snap.turns.length, 1);
+    assert.equal(snap.session.capabilities.send.supported, true);
+    assert.equal(snap.session.capabilities.send.available, false);
+    assert.equal(snap.session.capabilities.send.reason, "locked_by_other_writer");
+    assert.equal(snap.session.capabilities.rename.available, false);
+    assert.equal(snap.session.capabilities.delete.available, false);
+    assert.equal(snap.session.capabilities.fork.available, false);
+    assert.equal(snap.session.capabilities.set_selections.available, false);
+    assert.equal(snap.session.commands.find((c) => c.name === "compact")?.disabled, true);
+    assert.equal(snap.session.actions.find((a) => a.id === "archive")?.disabled, true);
+
+    // Mutations must fail with structured busy + locked_by_other_writer reason without touching RPC.
+    await assert.rejects(
+      () => adapter.send({ session_id: "t-locked", client_msg_id: cid(), parts: [{ type: "text", text: "blocked" }] }, ctx),
+      (err: unknown) =>
+        (err as { code?: string; details?: { reason?: string } })?.code === "busy" &&
+        (err as { details?: { reason?: string } })?.details?.reason === "locked_by_other_writer",
+    );
+    await assert.rejects(
+      () => adapter.renameSession({ session_id: "t-locked", title: "Nope" }, ctx),
+      (err: unknown) => (err as { details?: { reason?: string } })?.details?.reason === "locked_by_other_writer",
+    );
+
+    // 1. Silent poll while still locked and unchanged must NOT rotate epoch.
+    fake.willReject("thread/resume", "thread t-locked already has an active writer");
+    fake.willRespond("thread/read", {
+      thread: {
+        id: "t-locked",
+        cwd: "/lk",
+        name: "Active in Desktop",
+        updatedAt: 1700000010,
+        turns: [
+          {
+            id: "turn-1",
+            status: "completed",
+            startedAt: 1700000001,
+            completedAt: 1700000002,
+            items: [
+              { id: "u1", type: "userMessage", content: [{ type: "text", text: "from codex desktop" }] },
+              { id: "a1", type: "agentMessage", text: "desktop reply" },
+            ],
+          },
+        ],
+      },
+    });
+    await adapter.runSessionAction({ session_id: "t-locked", action_id: "reload", input: "poll" }, ctx);
+    const unchanged = await adapter.getSnapshot({ session_id: "t-locked" }, ctx);
+    assert.equal(unchanged.epoch, snap.epoch, "unchanged silent poll must not rotate epoch");
+
+    // 2. Silent poll while still locked and other Codex wrote a new turn updates turns in place.
+    fake.willReject("thread/resume", "thread t-locked already has an active writer");
+    fake.willRespond("thread/read", {
+      thread: {
+        id: "t-locked",
+        cwd: "/lk",
+        name: "Active in Desktop",
+        updatedAt: 1700000020,
+        turns: [
+          {
+            id: "turn-1",
+            status: "completed",
+            startedAt: 1700000001,
+            completedAt: 1700000002,
+            items: [
+              { id: "u1", type: "userMessage", content: [{ type: "text", text: "from codex desktop" }] },
+              { id: "a1", type: "agentMessage", text: "desktop reply" },
+            ],
+          },
+          {
+            id: "turn-2",
+            status: "inProgress",
+            startedAt: 1700000015,
+            items: [
+              { id: "u2", type: "userMessage", content: [{ type: "text", text: "second message" }] },
+            ],
+          },
+        ],
+      },
+    });
+    await adapter.runSessionAction({ session_id: "t-locked", action_id: "reload", input: "poll" }, ctx);
+    const updated = await adapter.getSnapshot({ session_id: "t-locked" }, ctx);
+    assert.equal(updated.turns.length, 2);
+    assert.equal(updated.turns[1]?.status, "running");
+    assert.equal(updated.session.capabilities.send.available, false);
+
+    // 3. Once the external writer releases the lock, poll resumes and unlocks capabilities automatically.
+    fake.willRespond("thread/resume", {
+      thread: {
+        id: "t-locked",
+        cwd: "/lk",
+        name: "Active in Desktop",
+        updatedAt: 1700000030,
+        turns: [
+          {
+            id: "turn-1",
+            status: "completed",
+            startedAt: 1700000001,
+            completedAt: 1700000002,
+            items: [
+              { id: "u1", type: "userMessage", content: [{ type: "text", text: "from codex desktop" }] },
+              { id: "a1", type: "agentMessage", text: "desktop reply" },
+            ],
+          },
+          {
+            id: "turn-2",
+            status: "completed",
+            startedAt: 1700000015,
+            completedAt: 1700000025,
+            items: [
+              { id: "u2", type: "userMessage", content: [{ type: "text", text: "second message" }] },
+              { id: "a2", type: "agentMessage", text: "done" },
+            ],
+          },
+        ],
+      },
+      model: "gpt-6.1-sol",
+    });
+    const unlockedRes = await adapter.runSessionAction({ session_id: "t-locked", action_id: "reload", input: "poll" }, ctx);
+    assert.equal(unlockedRes.session?.capabilities.send.available, true);
+    assert.equal(unlockedRes.session?.capabilities.send.reason, undefined);
+
+    const unlocked = await adapter.getSnapshot({ session_id: "t-locked" }, ctx);
+    assert.equal(unlocked.turns[1]?.status, "completed");
+    fake.willRespond("turn/start", { turn: { id: "turn-3" } });
+    const sent = await adapter.send({ session_id: "t-locked", client_msg_id: cid(), parts: [{ type: "text", text: "now writable" }] }, ctx);
+    assert.equal(sent.outcome, "started");
+  } finally {
+    await adapter.close();
+  }
+});
+
+test("cold-open of a locked thread falls back to thread/read in read-only mode", async () => {
+  const fake = new FakeRpc();
+  fake.willRespond("initialize", {});
+  fake.willRespond("model/list", { data: [{ id: "gpt-6.1-sol" }] });
+  fake.willRespond("permissionProfile/list", { data: [] });
+  fake.willRespond("thread/list", { data: [], nextCursor: null });
+  fake.willReject("thread/resume", "thread t-cold-locked already has an active writer");
+  fake.willRespond("thread/read", {
+    thread: {
+      id: "t-cold-locked",
+      cwd: "/cold-lk",
+      name: "Cold Locked",
+      model: "gpt-6.1-sol",
+      createdAt: 1700000000,
+      updatedAt: 1700000010,
+      turns: [
+        {
+          id: "turn-c1",
+          status: "completed",
+          startedAt: 1700000001,
+          completedAt: 1700000002,
+          items: [{ id: "u1", type: "userMessage", content: [{ type: "text", text: "hello locked" }] }],
+        },
+      ],
+    },
+  });
+  const adapter = await CodexAdapter.connect({ rpc: fake, defaultCwd: "/default" });
+  try {
+    const ctx = { signal: new AbortController().signal };
+    const snap = await adapter.getSnapshot({ session_id: "t-cold-locked" }, ctx);
+    assert.equal(snap.session.title, "Cold Locked");
+    assert.equal(snap.turns.length, 1);
+    assert.equal(snap.session.capabilities.send.available, false);
+    assert.equal(snap.session.capabilities.send.reason, "locked_by_other_writer");
+  } finally {
+    await adapter.close();
+  }
+});
+
+test("mid-session lock collision on send marks session locked and returns busy with locked_by_other_writer", async () => {
+  const fake = new FakeRpc();
+  fake.willRespond("initialize", {});
+  fake.willRespond("model/list", { data: [{ id: "gpt-6.1-sol" }] });
+  fake.willRespond("permissionProfile/list", { data: [] });
+  fake.willRespond("thread/list", { data: [{ id: "t-race", cwd: "/r", name: "Race" }], nextCursor: null });
+  fake.willRespond("thread/resume", { thread: { id: "t-race", turns: [] } });
+  const adapter = await CodexAdapter.connect({ rpc: fake, defaultCwd: "/r" });
+  try {
+    const ctx = { signal: new AbortController().signal };
+    await adapter.getSessions({}, ctx);
+    await adapter.getSnapshot({ session_id: "t-race" }, ctx);
+    // Thread gets unloaded, then external Codex grabs lock before user sends.
+    fake.push("thread/closed", { threadId: "t-race" });
+    fake.willReject("thread/resume", "thread t-race already has an active writer");
+    await assert.rejects(
+      () => adapter.send({ session_id: "t-race", client_msg_id: cid(), parts: [{ type: "text", text: "race" }] }, ctx),
+      (err: unknown) =>
+        (err as { code?: string; details?: { reason?: string } })?.code === "busy" &&
+        (err as { details?: { reason?: string } })?.details?.reason === "locked_by_other_writer",
+    );
+    const after = await adapter.getSession({ session_id: "t-race" }, ctx);
+    assert.equal(after.session.capabilities.send.available, false);
+    assert.equal(after.session.capabilities.send.reason, "locked_by_other_writer");
+  } finally {
+    await adapter.close();
+  }
+});
