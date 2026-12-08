@@ -258,13 +258,14 @@ export interface AcpRequestPermissionParams {
 
 export interface AcpElicitationParams {
   sessionId?: string;
+  toolCallId?: string;
   elicitationId?: string;
   mode?: "form" | "url";
   message: string;
   url?: string;
   requestedSchema?: {
-    type: "object";
-    properties: Record<
+    type?: "object";
+    properties?: Record<
       string,
       {
         type?: string;
@@ -272,7 +273,16 @@ export interface AcpElicitationParams {
         description?: string;
         enum?: string[];
         enumNames?: string[];
-        default?: string;
+        oneOf?: Array<{ const: string; title?: string; description?: string }>;
+        anyOf?: Array<{ const: string; title?: string; description?: string }>;
+        items?: {
+          type?: string;
+          enum?: string[];
+          enumNames?: string[];
+          oneOf?: Array<{ const: string; title?: string; description?: string }>;
+          anyOf?: Array<{ const: string; title?: string; description?: string }>;
+        };
+        default?: string | boolean;
       }
     >;
     required?: string[];

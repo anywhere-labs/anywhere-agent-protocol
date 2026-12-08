@@ -34,6 +34,10 @@ import {
   type Turn,
   type WatchEvent,
 } from "@anywhere-labs/aap";
+import {
+  mapElicitationInputToContent,
+  type ElicitationRequestedSchema,
+} from "@anywhere-labs/aap/adapters";
 
 import type {
   AcpElicitationParams,
@@ -133,6 +137,7 @@ interface ManagedSessionState {
 interface PendingReverseInteraction {
   sessionId: ID;
   kind: "permission" | "elicitation";
+  requestedSchema?: ElicitationRequestedSchema;
   resolveRpc: (result: unknown) => void;
 }
 
@@ -430,8 +435,8 @@ export class AcpAgentAdapter implements AapHandler {
           protocolVersion: 2,
           info: clientInfo,
           clientInfo, // Helps dual-stack v1/v2 agents parse clientInfo cleanly during negotiation
-          capabilities: { auth: { terminal: {} } },
-          clientCapabilities: { auth: { terminal: true } },
+          capabilities: { auth: { terminal: {} }, elicitation: { form: {}, url: {} } },
+          clientCapabilities: { auth: { terminal: true }, elicitation: { form: {}, url: {} } },
         });
         if (raw.protocolVersion === 2) {
           this.driver = new AcpV2Driver(this.rpc, raw, { strictHardGate: options.strictHardGate });
@@ -1870,6 +1875,7 @@ export class AcpAgentAdapter implements AapHandler {
         this.pendingInteractions.set(interactionId, {
           sessionId: targetSessionId,
           kind: "elicitation",
+          ...(params.requestedSchema ? { requestedSchema: params.requestedSchema } : {}),
           resolveRpc: (res) => {
             ctx.signal.removeEventListener("abort", onAbort);
             resolve(res);
@@ -2507,7 +2513,9 @@ export class AcpAgentAdapter implements AapHandler {
       if (params.action_id === "accept") {
         pending.resolveRpc({
           action: "accept",
-          ...(params.input && typeof params.input === "object" ? { content: params.input } : {}),
+          ...(params.input && typeof params.input === "object"
+            ? { content: mapElicitationInputToContent(pending.requestedSchema, params.input) }
+            : {}),
         });
       } else {
         pending.resolveRpc({

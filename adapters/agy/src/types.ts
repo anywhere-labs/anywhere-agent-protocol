@@ -256,6 +256,7 @@ export interface AgyRequestPermissionParams {
 
 export interface AgyElicitationParams {
   sessionId?: string;
+  toolCallId?: string;
   elicitationId?: string;
   mode?: "form" | "url";
   message: string;
@@ -270,7 +271,15 @@ export interface AgyElicitationParams {
         description?: string;
         enum?: string[];
         enumNames?: string[];
-        items?: { type?: string; enum?: string[]; enumNames?: string[] };
+        oneOf?: Array<{ const: string; title?: string; description?: string }>;
+        anyOf?: Array<{ const: string; title?: string; description?: string }>;
+        items?: {
+          type?: string;
+          enum?: string[];
+          enumNames?: string[];
+          oneOf?: Array<{ const: string; title?: string; description?: string }>;
+          anyOf?: Array<{ const: string; title?: string; description?: string }>;
+        };
         default?: string | boolean;
       }
     >;

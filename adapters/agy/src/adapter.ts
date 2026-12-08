@@ -36,6 +36,10 @@ import {
   type UsageSummary,
   type WatchEvent,
 } from "@anywhere-labs/aap";
+import {
+  mapElicitationInputToContent,
+  type ElicitationRequestedSchema,
+} from "@anywhere-labs/aap/adapters";
 
 import { createProcessAgyCliRunner, groupAgyModelFamilies, type AgyCliRunner } from "./cli-runner.js";
 import { JsonRpcRemoteError, type AgyReverseRequestContext } from "./jsonrpc.js";
@@ -247,6 +251,7 @@ function turnMatchesCompactionUserText(turn: Turn, expected: string | undefined)
 interface PendingReverseInteraction {
   sessionId: ID;
   kind: "permission" | "elicitation";
+  requestedSchema?: ElicitationRequestedSchema;
   resolveRpc: (result: unknown) => void;
 }
 
@@ -3374,7 +3379,10 @@ export class AgyAgentAdapter implements AapHandler {
       if (params.action_id === "decline") {
         result = { action: "decline" };
       } else if (action?.kind === "form") {
-        result = { action: "accept", content: isRecord(params.input) ? params.input : {} };
+        result = {
+          action: "accept",
+          content: mapElicitationInputToContent(pending.requestedSchema, params.input),
+        };
       } else {
         result = { action: "accept" };
       }
@@ -3542,6 +3550,7 @@ export class AgyAgentAdapter implements AapHandler {
         this.pendingInteractions.set(interactionId, {
           sessionId: targetSessionId,
           kind: "elicitation",
+          ...(req.requestedSchema ? { requestedSchema: req.requestedSchema } : {}),
           resolveRpc: finish,
         });
         try {

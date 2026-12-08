@@ -1374,4 +1374,93 @@ describe("AgyAgentAdapter — Local Permissions presets & settings.json sync", (
       [],
     ]);
   });
+
+  it("advertises elicitation capabilities and converts agy ask_question elicitation/create into interactive form with _other round-trip", async () => {
+    const { adapter, fake, cwd } = await setup();
+    const peer = fake.peerFor("antigravity-cli");
+    const initCall = peer.requests.find((c) => c.method === "initialize");
+    assert.ok(initCall);
+    const caps = (initCall.params as { clientCapabilities?: { elicitation?: { form?: unknown; url?: unknown } } })
+      ?.clientCapabilities;
+    assert.ok(caps?.elicitation?.form, "initialize must advertise clientCapabilities.elicitation.form");
+    assert.ok(caps?.elicitation?.url, "initialize must advertise clientCapabilities.elicitation.url");
+
+    const created = await adapter.createSession({ agent: "antigravity", cwd }, ctx);
+    const sid = created.session.id;
+
+    // Trigger a live agy ask_question elicitation/create reverse request.
+    const elicPromise = peer.requestFromAgent(
+      "elicitation/create",
+      {
+        sessionId: sid,
+        toolCallId: "call_ask_1",
+        mode: "form",
+        message: "The agent has 2 questions.",
+        requestedSchema: {
+          type: "object",
+          properties: {
+            q1: {
+              type: "string",
+              title: "Choose mode",
+              oneOf: [
+                { const: "1", title: "Fast" },
+                { const: "2", title: "Safe" },
+              ],
+            },
+            q1_other: {
+              type: "string",
+              title: "Other",
+              description: "Optional free-form answer",
+            },
+            q2: {
+              type: "array",
+              title: "Pick targets",
+              items: {
+                anyOf: [
+                  { const: "1", title: "Web" },
+                  { const: "2", title: "Desktop" },
+                ],
+              },
+            },
+            q2_other: {
+              type: "string",
+              title: "Other",
+              description: "Optional free-form answer",
+            },
+          },
+        },
+      },
+    );
+
+    const snap = await adapter.getSnapshot({ session_id: sid }, ctx);
+    assert.equal(snap.interactions.length, 1);
+    const inter = snap.interactions[0]!;
+    assert.equal(inter.role, "question");
+    assert.equal(inter.item_id, "call_ask_1");
+    const formAct = inter.actions.find((a) => a.kind === "form");
+    assert.ok(formAct && formAct.kind === "form");
+    assert.deepEqual(formAct.fields.map((f) => f.id), ["q1", "q2"]);
+    assert.equal(formAct.fields[0]?.input.type, "single_select");
+    assert.equal(formAct.fields[1]?.input.type, "multi_select");
+
+    await adapter.interact(
+      {
+        session_id: sid,
+        interaction_id: inter.id,
+        action_id: "accept",
+        input: { q1: "Custom mode", q2: ["2", "iOS"] },
+      },
+      ctx,
+    );
+
+    const rpcResp = await elicPromise;
+    assert.deepEqual(rpcResp, {
+      action: "accept",
+      content: {
+        q1_other: "Custom mode",
+        q2: ["2"],
+        q2_other: "iOS",
+      },
+    });
+  });
 });

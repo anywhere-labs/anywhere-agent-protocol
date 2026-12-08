@@ -238,6 +238,10 @@ export class AgyWorkerPool {
               terminal: true,
               _meta: { gateway: true },
             },
+            elicitation: {
+              form: {},
+              url: {},
+            },
           },
         },
         this.options.initTimeoutMs ?? 180_000,

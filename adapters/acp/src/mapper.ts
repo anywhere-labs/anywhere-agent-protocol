@@ -606,6 +606,7 @@ export function mapElicitationToInteraction(
     title: params.message,
     ...(context.slotId ? { slot_id: context.slotId } : {}),
     ...(context.turnId ? { turn_id: context.turnId } : {}),
+    ...(params.toolCallId ? { item_id: params.toolCallId } : {}),
     actions: [
       { id: "accept", kind: "form", label: "Submit", fields, submit_label: "Submit" },
       { id: "decline", kind: "button", label: "Decline" },
