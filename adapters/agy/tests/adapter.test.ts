@@ -1462,5 +1462,20 @@ describe("AgyAgentAdapter — Local Permissions presets & settings.json sync", (
         q2_other: "iOS",
       },
     });
+
+    // URL-mode elicitation auto-closes when agy sends elicitation/complete notification
+    const urlElicPromise = peer.requestFromAgent("elicitation/create", {
+      sessionId: sid,
+      elicitationId: "elic_url_agy_1",
+      mode: "url",
+      url: "https://example.com/oauth",
+      message: "Authorize external account",
+    });
+    const urlSnap = await adapter.getSnapshot({ session_id: sid }, ctx);
+    assert.equal(urlSnap.interactions.length, 1);
+    assert.equal(urlSnap.interactions[0]?.role, "external_action");
+    peer.notify("elicitation/complete", { elicitationId: "elic_url_agy_1" });
+    assert.deepEqual(await urlElicPromise, { action: "accept" });
+    assert.equal((await adapter.getSnapshot({ session_id: sid }, ctx)).interactions.length, 0);
   });
 });

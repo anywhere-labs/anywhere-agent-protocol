@@ -3432,6 +3432,16 @@ export class AgyAgentAdapter implements AapHandler {
       return;
     }
 
+    if (method === "elicitation/complete" && isRecord(params)) {
+      const elicitationId = typeof params.elicitationId === "string" ? params.elicitationId : undefined;
+      if (!elicitationId) return;
+      const pending = this.pendingInteractions.get(elicitationId);
+      if (!pending || pending.kind !== "elicitation") return;
+      // `resolveRpc` handles deleting from `pendingInteractions`, closing on engine, and cleaning up abort listeners.
+      pending.resolveRpc({ action: "accept" });
+      return;
+    }
+
     if (method === "auth/status_update" && isRecord(params)) {
       if (typeof params.state === "string") this.authenticated = params.state === "authenticated";
       if (typeof params.account_label === "string") this.accountLabel = params.account_label;

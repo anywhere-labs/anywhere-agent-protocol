@@ -373,10 +373,26 @@ export class AcpAgentAdapter implements AapHandler {
         this.handleSessionUpdateNotification(params as AcpSessionUpdateNotificationParams);
       } else if (method === "auth/status_update" || method === "_auth/status_update") {
         this.handleAuthStatusNotification(params as Record<string, unknown>);
+      } else if (method === "elicitation/complete") {
+        this.handleElicitationCompleteNotification(params as Record<string, unknown>);
       }
     });
 
     this.rpc.onRequest((method, params, ctx) => this.handleReverseRequest(method, params, ctx));
+  }
+
+  private handleElicitationCompleteNotification(params: Record<string, unknown> | undefined): void {
+    const elicitationId = params && typeof params.elicitationId === "string" ? params.elicitationId : undefined;
+    if (!elicitationId) return;
+    const pending = this.pendingInteractions.get(elicitationId);
+    if (!pending || pending.kind !== "elicitation") return;
+    this.pendingInteractions.delete(elicitationId);
+    try {
+      this.engine.closeInteraction(pending.sessionId, elicitationId);
+    } catch {
+      // Already closed.
+    }
+    pending.resolveRpc({ action: "accept" });
   }
 
   private handleAuthStatusNotification(params: Record<string, unknown> | undefined): void {
