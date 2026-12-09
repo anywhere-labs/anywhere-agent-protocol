@@ -2,28 +2,70 @@ import { randomUUID } from "node:crypto";
 
 import { AapError } from "./errors.js";
 import { sortItems, sortTurns } from "./reducer.js";
-import type {
-  AgentDescriptor,
-  AgentsWatchEvent,
-  ChecklistEntry,
-  ID,
-  Interaction,
-  LoadState,
-  QueuedMessage,
-  SendResult,
-  Session,
-  SessionsWatchEvent,
-  SlotSnapshot,
-  SlotSummary,
-  SlotWatchEvent,
-  Snapshot,
-  TimelineItem,
-  TimelineSlice,
-  Turn,
-  WatchEvent,
+import {
+  cap,
+  type AgentDescriptor,
+  type AgentsWatchEvent,
+  type ChecklistEntry,
+  type Command,
+  type ID,
+  type Interaction,
+  type LoadState,
+  type QueuedMessage,
+  type SendResult,
+  type Session,
+  type SessionsWatchEvent,
+  type SlotKind,
+  type SlotSnapshot,
+  type SlotSummary,
+  type SlotsWatchEvent,
+  type SlotWatchEvent,
+  type Snapshot,
+  type TimelineItem,
+  type TimelineSlice,
+  type Turn,
+  type WatchEvent,
 } from "./schema.js";
 
 const DEFAULT_SNAPSHOT_MAX_TURNS = 50;
+
+export interface SnapshotProjectionOptions {
+  /** When `false`, omits `session.commands` (deriving `compact` / `compact_instructions` capabilities). Default `true`. */
+  includeCommands?: boolean;
+  /** When set, includes only slots whose `kind` is in this list. Omit to include all kinds. */
+  slotKinds?: readonly SlotKind[];
+}
+
+/** Slim session header projection for sidebar / index listings (strips heavy per-session catalogs). */
+export function projectSessionSummary(session: Session): Session {
+  const cloned = structuredClone(session);
+  cloned.selections = [];
+  cloned.commands = [];
+  cloned.actions = [];
+  return cloned;
+}
+
+/**
+ * Projects a session header for snapshot / live watch streams.
+ * When `includeCommands === false`, strips `session.commands` while preserving `compact` capability flags
+ * on `session.capabilities` so clients can render compact actions without fetching the full command catalog.
+ */
+export function projectSessionForWatch(session: Session, includeCommands = true): Session {
+  const cloned = structuredClone(session);
+  if (includeCommands) return cloned;
+  const compactCmd = cloned.commands.find((c) => c.name === "compact" || c.id === "compact");
+  const capabilities = { ...cloned.capabilities };
+  if (capabilities.compact === undefined) {
+    capabilities.compact = compactCmd ? cap(true, !compactCmd.disabled) : cap(false, false);
+  }
+  if (capabilities.compact_instructions === undefined) {
+    const supportsArgs = Boolean(compactCmd && compactCmd.args?.mode !== "none");
+    capabilities.compact_instructions = supportsArgs ? cap(true, !compactCmd?.disabled) : cap(false, false);
+  }
+  cloned.capabilities = capabilities;
+  cloned.commands = [];
+  return cloned;
+}
 
 class PushQueue<T> implements AsyncIterable<T> {
   private readonly buffer: T[] = [];
@@ -135,7 +177,16 @@ interface SessionRecord {
   slotBaseStatus: Map<ID, SlotSummary["status"]>;
   clientMsgCache: Map<string, SendResult>;
   pendingSends: Map<string, Promise<SendResult>>;
-  watchers: Set<{ queue: PushQueue<WatchEvent>; maxTurns: number }>;
+  watchers: Set<{
+    queue: PushQueue<WatchEvent>;
+    maxTurns: number;
+    includeCommands: boolean;
+    slotKinds: Set<SlotKind> | null;
+  }>;
+  slotsWatchers: Set<{
+    queue: PushQueue<SlotsWatchEvent>;
+    kinds: Set<SlotKind> | null;
+  }>;
   slotWatchers: Map<ID, Set<{ queue: PushQueue<SlotWatchEvent>; maxTurns: number }>>;
 }
 
@@ -182,7 +233,12 @@ export class AapSessionEngine {
   private readonly agents = new Map<string, AgentDescriptor>();
   private readonly agentWatchers = new Set<PushQueue<AgentsWatchEvent>>();
   private readonly sessions = new Map<ID, SessionRecord>();
-  private readonly sessionsWatchers = new Set<{ queue: PushQueue<SessionsWatchEvent>; agent?: string; cwd?: string }>();
+  private readonly sessionsWatchers = new Set<{
+    queue: PushQueue<SessionsWatchEvent>;
+    agent?: string;
+    cwd?: string;
+    summaryOnly: boolean;
+  }>();
 
   // ── Agents ─────────────────────────────────────────────────────────────────────────────────────
 
@@ -237,6 +293,7 @@ export class AapSessionEngine {
       clientMsgCache: new Map(),
       pendingSends: new Map(),
       watchers: new Set(),
+      slotsWatchers: new Set(),
       slotWatchers: new Map(),
     };
     this.recomputeDerivedSessionFields(record);
@@ -282,13 +339,18 @@ export class AapSessionEngine {
   }
 
   private broadcastSessionHeader(rec: SessionRecord): void {
-    const cloned = structuredClone(rec.session);
     for (const w of rec.watchers) {
-      w.queue.push({ type: "session_upsert", session: structuredClone(cloned) });
+      w.queue.push({
+        type: "session_upsert",
+        session: projectSessionForWatch(rec.session, w.includeCommands),
+      });
     }
     for (const sw of this.sessionsWatchers) {
-      if (this.matchesSessionFilter(cloned, sw)) {
-        sw.queue.push({ type: "session_upsert", session: structuredClone(cloned) });
+      if (this.matchesSessionFilter(rec.session, sw)) {
+        sw.queue.push({
+          type: "session_upsert",
+          session: sw.summaryOnly ? projectSessionSummary(rec.session) : structuredClone(rec.session),
+        });
       }
     }
   }
@@ -297,21 +359,25 @@ export class AapSessionEngine {
     return structuredClone(this.requireRecord(sessionId).session);
   }
 
-  listSessions(filter: { agent?: string; cwd?: string; limit?: number } = {}): Session[] {
+  listSessions(filter: { agent?: string; cwd?: string; limit?: number; summaryOnly?: boolean } = {}): Session[] {
     const matched = [...this.sessions.values()]
-      .map((r) => structuredClone(r.session))
+      .map((r) => (filter.summaryOnly ? projectSessionSummary(r.session) : structuredClone(r.session)))
       .filter((s) => this.matchesSessionFilter(s, filter))
       .sort((a, b) => b.updated_at.localeCompare(a.updated_at));
     return filter.limit !== undefined ? matched.slice(0, filter.limit) : matched;
   }
 
-  watchSessions(filter: { agent?: string; cwd?: string } = {}, signal?: AbortSignal): AsyncIterable<SessionsWatchEvent> {
+  watchSessions(
+    filter: { agent?: string; cwd?: string; summaryOnly?: boolean } = {},
+    signal?: AbortSignal,
+  ): AsyncIterable<SessionsWatchEvent> {
     const entry = {
       queue: new PushQueue<SessionsWatchEvent>(() => {
         this.sessionsWatchers.delete(entry);
       }),
       agent: filter.agent,
       cwd: filter.cwd,
+      summaryOnly: Boolean(filter.summaryOnly),
     };
     this.sessionsWatchers.add(entry);
     entry.queue.observeAbort(signal);
@@ -356,6 +422,9 @@ export class AapSessionEngine {
       w.queue.push({ type: "session_deleted", session_id: sessionId });
       w.queue.close();
     }
+    for (const sw of rec.slotsWatchers) {
+      sw.queue.close();
+    }
     for (const set of rec.slotWatchers.values()) {
       for (const sw of set) sw.queue.close();
     }
@@ -370,18 +439,59 @@ export class AapSessionEngine {
     return this.requireRecord(sessionId).epoch;
   }
 
-  getSnapshot(sessionId: ID, maxTurns = DEFAULT_SNAPSHOT_MAX_TURNS): Snapshot {
+  getCommands(sessionId: ID): Command[] {
+    return structuredClone(this.requireRecord(sessionId).session.commands);
+  }
+
+  getSlots(sessionId: ID, kinds?: readonly SlotKind[]): SlotSummary[] {
+    const rec = this.requireRecord(sessionId);
+    const kindSet = kinds ? new Set(kinds) : null;
+    const out: SlotSummary[] = [];
+    for (const slotRec of rec.slots.values()) {
+      if (kindSet && !kindSet.has(slotRec.kind)) continue;
+      out.push(structuredClone(slotRec.summary));
+    }
+    return out;
+  }
+
+  watchSlots(sessionId: ID, kinds?: readonly SlotKind[], signal?: AbortSignal): AsyncIterable<SlotsWatchEvent> {
+    const rec = this.requireRecord(sessionId);
+    const kindSet = kinds ? new Set(kinds) : null;
+    const watcher = {
+      kinds: kindSet,
+      queue: new PushQueue<SlotsWatchEvent>(() => {
+        rec.slotsWatchers.delete(watcher);
+      }),
+    };
+    rec.slotsWatchers.add(watcher);
+    watcher.queue.observeAbort(signal);
+    watcher.queue.push({ type: "slots_snapshot", slots: this.getSlots(sessionId, kinds) });
+    return watcher.queue;
+  }
+
+  getSnapshot(
+    sessionId: ID,
+    maxTurns = DEFAULT_SNAPSHOT_MAX_TURNS,
+    options?: SnapshotProjectionOptions,
+  ): Snapshot {
     const rec = this.requireRecord(sessionId);
     const { turns, has_more } = sliceTurnsTail(rec.turns, maxTurns);
+    const includeCommands = options?.includeCommands !== false;
+    const kindSet = options?.slotKinds ? new Set(options.slotKinds) : null;
+    const slots: SlotSummary[] = [];
+    for (const s of rec.slots.values()) {
+      if (kindSet && !kindSet.has(s.kind)) continue;
+      slots.push(structuredClone(s.summary));
+    }
     return {
-      session: structuredClone(rec.session),
+      session: projectSessionForWatch(rec.session, includeCommands),
       load: structuredClone(rec.load),
       epoch: rec.epoch,
       turns: structuredClone(turns),
       has_more,
       queued: structuredClone(rec.queued),
       interactions: [...rec.interactions.values()].map((i) => structuredClone(i)),
-      slots: [...rec.slots.values()].map((s) => structuredClone(s.summary)),
+      slots,
     };
   }
 
@@ -421,17 +531,29 @@ export class AapSessionEngine {
     };
   }
 
-  watchSession(sessionId: ID, maxTurns = DEFAULT_SNAPSHOT_MAX_TURNS, signal?: AbortSignal): AsyncIterable<WatchEvent> {
+  watchSession(
+    sessionId: ID,
+    maxTurns = DEFAULT_SNAPSHOT_MAX_TURNS,
+    signal?: AbortSignal,
+    options?: SnapshotProjectionOptions,
+  ): AsyncIterable<WatchEvent> {
     const rec = this.requireRecord(sessionId);
+    const includeCommands = options?.includeCommands !== false;
+    const slotKinds = options?.slotKinds ? new Set(options.slotKinds) : null;
     const watcher = {
       maxTurns,
+      includeCommands,
+      slotKinds,
       queue: new PushQueue<WatchEvent>(() => {
         rec.watchers.delete(watcher);
       }),
     };
     rec.watchers.add(watcher);
     watcher.queue.observeAbort(signal);
-    watcher.queue.push({ type: "snapshot", snapshot: this.getSnapshot(sessionId, maxTurns) });
+    watcher.queue.push({
+      type: "snapshot",
+      snapshot: this.getSnapshot(sessionId, maxTurns, options),
+    });
     return watcher.queue;
   }
 
@@ -455,7 +577,13 @@ export class AapSessionEngine {
     this.recomputeDerivedSessionFields(rec);
     this.broadcastSessionHeader(rec);
     for (const w of rec.watchers) {
-      w.queue.push({ type: "snapshot", snapshot: this.getSnapshot(sessionId, w.maxTurns) });
+      w.queue.push({
+        type: "snapshot",
+        snapshot: this.getSnapshot(sessionId, w.maxTurns, {
+          includeCommands: w.includeCommands,
+          ...(w.slotKinds ? { slotKinds: [...w.slotKinds] } : {}),
+        }),
+      });
     }
     return rec.epoch;
   }
@@ -465,7 +593,13 @@ export class AapSessionEngine {
     const rec = this.requireRecord(sessionId);
     if (rec.watchers.size === 0) return;
     for (const w of rec.watchers) {
-      w.queue.push({ type: "snapshot", snapshot: this.getSnapshot(sessionId, w.maxTurns) });
+      w.queue.push({
+        type: "snapshot",
+        snapshot: this.getSnapshot(sessionId, w.maxTurns, {
+          includeCommands: w.includeCommands,
+          ...(w.slotKinds ? { slotKinds: [...w.slotKinds] } : {}),
+        }),
+      });
     }
   }
 
@@ -893,7 +1027,9 @@ export class AapSessionEngine {
 
   deleteSlot(sessionId: ID, slotId: ID): void {
     const rec = this.requireRecord(sessionId);
-    if (!rec.slots.delete(slotId)) return;
+    const existing = rec.slots.get(slotId);
+    if (!existing) return;
+    rec.slots.delete(slotId);
     rec.slotBaseStatus.delete(slotId);
     // Cancel any open interactions tied to this slot
     let removedInteractions = false;
@@ -910,7 +1046,12 @@ export class AapSessionEngine {
       this.broadcastInteractions(rec);
     }
     for (const w of rec.watchers) {
+      if (w.slotKinds && !w.slotKinds.has(existing.kind)) continue;
       w.queue.push({ type: "slot_deleted", slot_id: slotId });
+    }
+    for (const sw of rec.slotsWatchers) {
+      if (sw.kinds && !sw.kinds.has(existing.kind)) continue;
+      sw.queue.push({ type: "slot_deleted", slot_id: slotId });
     }
     const swSet = rec.slotWatchers.get(slotId);
     if (swSet) {
@@ -989,7 +1130,12 @@ export class AapSessionEngine {
 
   private broadcastSlotSummary(rec: SessionRecord, summary: SlotSummary): void {
     for (const w of rec.watchers) {
+      if (w.slotKinds && !w.slotKinds.has(summary.kind)) continue;
       w.queue.push({ type: "slot_summary_upsert", slot: structuredClone(summary) });
+    }
+    for (const sw of rec.slotsWatchers) {
+      if (sw.kinds && !sw.kinds.has(summary.kind)) continue;
+      sw.queue.push({ type: "slot_summary_upsert", slot: structuredClone(summary) });
     }
     const swSet = rec.slotWatchers.get(summary.id);
     if (swSet) {

@@ -509,9 +509,12 @@ export const SlotCapabilitiesSchema = z.object({
   steer: CapabilityStateSchema.optional(),
 });
 
+export const SlotKindSchema = z.enum(["timeline", "document", "checklist", "log"]);
+export type SlotKind = z.infer<typeof SlotKindSchema>;
+
 export const SlotSummarySchema = z.object({
   id: IDSchema,
-  kind: z.enum(["timeline", "document", "checklist", "log"]),
+  kind: SlotKindSchema,
   role: z.string().min(1),
   title: z.string(),
   status: z.enum(["running", "waiting_interaction", "ready", "completed", "failed", "cancelled"]),
@@ -630,6 +633,13 @@ export const SlotWatchEventSchema = z.discriminatedUnion("type", [
   z.object({ type: z.literal("slot_deleted"), slot_id: IDSchema }),
 ]);
 export type SlotWatchEvent = z.infer<typeof SlotWatchEventSchema>;
+
+export const SlotsWatchEventSchema = z.discriminatedUnion("type", [
+  z.object({ type: z.literal("slots_snapshot"), slots: z.array(SlotSummarySchema) }),
+  z.object({ type: z.literal("slot_summary_upsert"), slot: SlotSummarySchema }),
+  z.object({ type: z.literal("slot_deleted"), slot_id: IDSchema }),
+]);
+export type SlotsWatchEvent = z.infer<typeof SlotsWatchEventSchema>;
 
 // ── Method Request / Response Schemas ──────────────────────────────────────────────────────────────────────────
 

@@ -28,7 +28,10 @@ import {
   type SendResult,
   type Session,
   type SessionsWatchEvent,
+  type SlotKind,
   type SlotSnapshot,
+  type SlotSummary,
+  type SlotsWatchEvent,
   type SlotWatchEvent,
   type Snapshot,
   type TimelineSlice,
@@ -2498,13 +2501,16 @@ export class AgyAgentAdapter implements AapHandler {
   // ── AapHandler: session listing & lifecycle ──────────────────────────────────────────────────
 
   async getSessions(
-    params: { agent?: string; cwd?: string; cursor?: string; limit?: number },
+    params: { agent?: string; cwd?: string; cursor?: string; limit?: number; summary_only?: boolean },
     ctx: CallOptions,
   ): Promise<{ sessions: Session[]; next_cursor?: string }> {
     if (params.agent && params.agent !== this.agentId) return { sessions: [] };
     await this.refreshSessionIndex(ctx.signal);
     let sessions = this.engine
-      .listSessions(params.agent ? { agent: params.agent } : {})
+      .listSessions({
+        ...(params.agent ? { agent: params.agent } : {}),
+        ...(params.summary_only !== undefined ? { summaryOnly: params.summary_only } : {}),
+      })
       .filter((session) => this.isListedAndVisible(session.id));
     if (params.cwd) {
       const cwd = tryCanonicalizeCwd(params.cwd);
@@ -2521,7 +2527,7 @@ export class AgyAgentAdapter implements AapHandler {
   }
 
   async *watchSessions(
-    params: { agent?: string; cwd?: string },
+    params: { agent?: string; cwd?: string; summary_only?: boolean },
     ctx: CallOptions,
   ): AsyncIterable<SessionsWatchEvent> {
     await this.refreshSessionIndex(ctx.signal).catch((err: unknown) => {
@@ -2529,7 +2535,13 @@ export class AgyAgentAdapter implements AapHandler {
     });
     const stop = this.startStoreWatcher();
     try {
-      yield* this.engine.watchSessions(params.agent ? { agent: params.agent } : {}, ctx.signal);
+      yield* this.engine.watchSessions(
+        {
+          ...(params.agent ? { agent: params.agent } : {}),
+          ...(params.summary_only !== undefined ? { summaryOnly: params.summary_only } : {}),
+        },
+        ctx.signal,
+      );
     } finally {
       stop();
     }
@@ -3101,9 +3113,15 @@ export class AgyAgentAdapter implements AapHandler {
   }
   // ── AapHandler: snapshot & timeline ─────────────────────────────────────────────────────────
 
-  async getSnapshot(params: { session_id: ID; max_turns?: number }, ctx: CallOptions): Promise<Snapshot> {
+  async getSnapshot(
+    params: { session_id: ID; max_turns?: number; include_commands?: boolean; slot_kinds?: SlotKind[] },
+    ctx: CallOptions,
+  ): Promise<Snapshot> {
     const st = await this.ensureHydrated(params.session_id, ctx.signal);
-    return this.engine.getSnapshot(st.sessionId, params.max_turns ?? 50);
+    return this.engine.getSnapshot(st.sessionId, params.max_turns ?? 50, {
+      ...(params.include_commands !== undefined ? { includeCommands: params.include_commands } : {}),
+      ...(params.slot_kinds !== undefined ? { slotKinds: params.slot_kinds } : {}),
+    });
   }
 
   async getTimeline(
@@ -3121,13 +3139,16 @@ export class AgyAgentAdapter implements AapHandler {
   }
 
   async *watchSession(
-    params: { session_id: ID; max_turns?: number },
+    params: { session_id: ID; max_turns?: number; include_commands?: boolean; slot_kinds?: SlotKind[] },
     ctx: CallOptions,
   ): AsyncIterable<WatchEvent> {
     const st = await this.ensureHydrated(params.session_id, ctx.signal);
     this.startSlotWatcher(st);
     try {
-      yield* this.engine.watchSession(st.sessionId, params.max_turns ?? 50, ctx.signal);
+      yield* this.engine.watchSession(st.sessionId, params.max_turns ?? 50, ctx.signal, {
+        ...(params.include_commands !== undefined ? { includeCommands: params.include_commands } : {}),
+        ...(params.slot_kinds !== undefined ? { slotKinds: params.slot_kinds } : {}),
+      });
     } finally {
       this.stopSlotWatcher(st);
     }
@@ -3702,6 +3723,29 @@ export class AgyAgentAdapter implements AapHandler {
     pending.resolveRpc(result);
     return { resolved: true };
   }
+  async getCommands(params: { session_id: ID }, ctx: CallOptions): Promise<{ commands: Command[] }> {
+    const st = await this.ensureHydrated(params.session_id, ctx.signal);
+    return { commands: this.engine.getCommands(st.sessionId) };
+  }
+
+  async getSlots(params: { session_id: ID; kinds?: SlotKind[] }, ctx: CallOptions): Promise<{ slots: SlotSummary[] }> {
+    const st = await this.ensureHydrated(params.session_id, ctx.signal);
+    return { slots: this.engine.getSlots(st.sessionId, params.kinds) };
+  }
+
+  async *watchSlots(
+    params: { session_id: ID; kinds?: SlotKind[] },
+    ctx: CallOptions,
+  ): AsyncIterable<SlotsWatchEvent> {
+    const st = await this.ensureHydrated(params.session_id, ctx.signal);
+    this.startSlotWatcher(st);
+    try {
+      yield* this.engine.watchSlots(st.sessionId, params.kinds, ctx.signal);
+    } finally {
+      this.stopSlotWatcher(st);
+    }
+  }
+
   async getSlot(params: { session_id: ID; slot_id: ID; max_turns?: number }, ctx: CallOptions): Promise<SlotSnapshot> {
     const st = await this.ensureHydrated(params.session_id, ctx.signal);
     await this.ensureBrainSlotHydrated(st, params.slot_id);
