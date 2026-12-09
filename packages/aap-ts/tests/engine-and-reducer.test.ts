@@ -283,3 +283,42 @@ test("The four engine subscriptions close cleanly on pre-aborted and later-abort
     assert.equal((await pending).done, true);
   }
 });
+
+test("getItem, hasItem, in-place upsertItem, and pushSnapshotToWatchers preserve ordering and isolation", async () => {
+  const engine = new AapSessionEngine();
+  engine.registerSession(sampleSession("s_fast"));
+  engine.upsertTurn("s_fast", {
+    id: "turn_1",
+    seq: 1,
+    status: "completed",
+    started_at: "2026-12-01T10:00:00Z",
+    items: [],
+  });
+  engine.upsertItem("s_fast", "turn_1", { id: "i0", seq: 0, type: "user", parts: [{ type: "text", text: "hi" }] }, { silent: true });
+  engine.upsertItem("s_fast", "turn_1", { id: "i2", seq: 2, type: "message", parts: [{ type: "text", text: "b" }] }, { silent: true });
+  engine.upsertItem("s_fast", "turn_1", { id: "i1", seq: 1, type: "thinking", text: "t" }, { silent: true });
+  engine.upsertItem("s_fast", "turn_1", { id: "i2", seq: 2, type: "message", parts: [{ type: "text", text: "bc" }] }, { silent: true });
+
+  assert.equal(engine.hasItem("s_fast", "turn_1", "i1"), true);
+  assert.equal(engine.hasItem("s_fast", "turn_1", "missing"), false);
+  const fetched = engine.getItem("s_fast", "turn_1", "i2");
+  assert.ok(fetched && fetched.type === "message");
+  assert.deepEqual(fetched.parts, [{ type: "text", text: "bc" }]);
+  assert.deepEqual(engine.getTurn("s_fast", "turn_1")?.items.map((it) => it.id), ["i0", "i1", "i2"]);
+
+  const ac = new AbortController();
+  const iter = engine.watchSession("s_fast", 10, ac.signal)[Symbol.asyncIterator]();
+  const initial = await iter.next();
+  assert.equal(initial.done, false);
+  assert.equal(initial.value.type, "snapshot");
+
+  engine.upsertItem("s_fast", "turn_1", { id: "i3", seq: 3, type: "message", parts: [{ type: "text", text: "silent" }] }, { silent: true });
+  engine.pushSnapshotToWatchers("s_fast");
+  const pushed = await iter.next();
+  assert.equal(pushed.done, false);
+  assert.equal(pushed.value.type, "snapshot");
+  if (pushed.value.type === "snapshot") {
+    assert.equal(pushed.value.snapshot.turns[0]?.items.length, 4);
+  }
+  ac.abort();
+});

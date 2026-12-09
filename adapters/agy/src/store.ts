@@ -366,6 +366,56 @@ export function hasSessionContentSync(
   return false;
 }
 
+export function hasConversationFileSync(
+  geminiDir: string,
+  appDataDir: string,
+  sessionId: string,
+): boolean {
+  const convDir = path.join(geminiDir, appDataDir, "conversations");
+  return (
+    existsSync(path.join(convDir, `${sessionId}.db`)) ||
+    existsSync(path.join(convDir, `${sessionId}.pb`)) ||
+    existsSync(path.join(convDir, `${sessionId}.sqlite`))
+  );
+}
+
+/**
+ * Returns the app data dir that actually holds the conversation trajectory file
+ * (`conversations/<id>.{db,pb,sqlite}`), checking `preferredDirs` in order.
+ * Unlike `inferSessionAppDataDir`, this ignores brain/annotation-only directories so a synced
+ * summary row or orphaned brain dir cannot misroute `session/load` to the wrong `agy acp` worker.
+ */
+export function findConversationFileAppDataDir(
+  geminiDir: string,
+  sessionId: string,
+  preferredDirs: readonly string[] = [DEFAULT_PRIMARY_APP_DATA_DIR, DEFAULT_SECONDARY_APP_DATA_DIR],
+): string | undefined {
+  for (const dir of preferredDirs) {
+    if (hasConversationFileSync(geminiDir, dir, sessionId)) return dir;
+  }
+  return undefined;
+}
+
+/**
+ * Whether any known app data dir already contains persisted conversation trajectory files on disk.
+ * Used to distinguish orphaned real-disk summaries (e.g. deleted `.db` with leftover `brain/`) from
+ * synthetic in-memory/test workers that never create `conversations/` files on disk.
+ */
+export function hasAnyConversationFilesOnDiskSync(
+  geminiDir: string,
+  appDataDirs: readonly string[] = [DEFAULT_PRIMARY_APP_DATA_DIR, DEFAULT_SECONDARY_APP_DATA_DIR],
+): boolean {
+  for (const dir of appDataDirs) {
+    try {
+      const entries = readdirSync(path.join(geminiDir, dir, "conversations"));
+      if (entries.some((name) => /\.(?:db|pb|sqlite)$/iu.test(name))) return true;
+    } catch {
+      // directory absent
+    }
+  }
+  return false;
+}
+
 export function hasPrecompactBackupSync(geminiDir: string, appDataDir: string, sessionId: string): boolean {
   const dir = path.join(geminiDir, appDataDir, "conversations_precompact");
   try {
@@ -374,6 +424,20 @@ export function hasPrecompactBackupSync(geminiDir: string, appDataDir: string, s
   } catch {
     return false;
   }
+}
+
+function listPrecompactEntriesSync(geminiDir: string, appDataDir: string): string[] {
+  try {
+    return readdirSync(path.join(geminiDir, appDataDir, "conversations_precompact"));
+  } catch {
+    return [];
+  }
+}
+
+function hasPrecompactEntry(entries: readonly string[], sessionId: string): boolean {
+  if (entries.length === 0) return false;
+  const prefix = `${sessionId}.`;
+  return entries.some((name) => name === sessionId || name.startsWith(prefix));
 }
 
 /**
@@ -386,7 +450,15 @@ function conversationFileMtime(
   geminiDir: string,
   appDataDirs: readonly string[],
   sessionId: string,
+  knownFilePath?: string,
 ): string | undefined {
+  if (knownFilePath) {
+    try {
+      return statSync(knownFilePath).mtime.toISOString();
+    } catch {
+      // fall through
+    }
+  }
   for (const appDataDir of appDataDirs) {
     for (const ext of ["db", "pb", "sqlite"] as const) {
       try {
@@ -406,14 +478,31 @@ export interface StoreIndexSnapshot {
   childrenByParent: Map<string, Set<string>>;
 }
 
+interface DiskConversationFileInfo {
+  dir: string;
+  filePath: string;
+}
+
 function readSingleDbSummaries(
   geminiDir: string,
   appDataDir: string,
   out: StoreIndexSnapshot,
   searchDirs: readonly string[],
+  diskFilesById: ReadonlyMap<string, DiskConversationFileInfo>,
+  precompactByDir: Map<string, string[]>,
+  ownerDbMatched: Set<string>,
 ): void {
   const dbPath = path.join(geminiDir, appDataDir, "conversation_summaries.db");
   if (!existsSync(dbPath)) return;
+
+  const getPrecompactEntries = (dir: string): string[] => {
+    let entries = precompactByDir.get(dir);
+    if (!entries) {
+      entries = listPrecompactEntriesSync(geminiDir, dir);
+      precompactByDir.set(dir, entries);
+    }
+    return entries;
+  };
 
   let db: DatabaseSync | null = null;
   try {
@@ -451,6 +540,13 @@ function readSingleDbSummaries(
 
       const rowAppDir =
         typeof row.app_data_dir === "string" && row.app_data_dir.trim() ? row.app_data_dir.trim() : appDataDir;
+      const diskInfo = diskFilesById.get(sessionId);
+      // Antigravity Desktop syncs summaries from `antigravity-cli` into its own DB while stamping
+      // `app_data_dir = "antigravity"` on every row. The trajectory file on disk is the source of truth
+      // for which `agy acp` worker actually owns the conversation.
+      const effectiveAppDir = diskInfo?.dir ?? rowAppDir;
+      const isOwnerDb = diskInfo ? appDataDir === diskInfo.dir : rowAppDir === appDataDir;
+
       const parentId =
         typeof row.parent_conversation_id === "string" && row.parent_conversation_id.trim()
           ? row.parent_conversation_id.trim()
@@ -466,17 +562,17 @@ function readSingleDbSummaries(
         set.add(sessionId);
       }
 
-      const ann = readAnnotationSync(geminiDir, rowAppDir, sessionId);
+      const ann = readAnnotationSync(geminiDir, effectiveAppDir, sessionId);
       const rawTitle = typeof row.title === "string" && row.title.trim() ? row.title.trim() : undefined;
       const preview = typeof row.preview === "string" && row.preview.trim() ? row.preview.trim() : undefined;
       const updatedAt =
         parseSqliteTimestamp(row.last_modified_time) ??
-        conversationFileMtime(geminiDir, [rowAppDir, ...searchDirs], sessionId);
+        conversationFileMtime(geminiDir, [effectiveAppDir, ...searchDirs], sessionId, diskInfo?.filePath);
       const cwd = parseFirstWorkspaceCwd(row.workspace_uris);
 
       const summary: AgyStoredSummary = {
         sessionId,
-        appDataDir: rowAppDir,
+        appDataDir: effectiveAppDir,
         title: ann?.title ?? rawTitle,
         preview,
         cwd,
@@ -487,16 +583,42 @@ function readSingleDbSummaries(
         notFullyIdle: Boolean(row.not_fully_idle),
         killed: Boolean(row.killed),
         archived: ann?.archived === true,
-        hasPrecompactBackup: hasPrecompactBackupSync(geminiDir, rowAppDir, sessionId),
+        hasPrecompactBackup: hasPrecompactEntry(getPrecompactEntries(effectiveAppDir), sessionId),
       };
 
       const existing = out.summaries.get(sessionId);
-      if (
-        !existing ||
-        (summary.appDataDir === appDataDir && existing.appDataDir !== appDataDir) ||
-        (summary.updatedAt && (!existing.updatedAt || summary.updatedAt > existing.updatedAt))
-      ) {
+      if (!existing) {
         out.summaries.set(sessionId, summary);
+        if (isOwnerDb) ownerDbMatched.add(sessionId);
+      } else if (isOwnerDb && !ownerDbMatched.has(sessionId)) {
+        out.summaries.set(sessionId, {
+          ...summary,
+          title: summary.title ?? existing.title,
+          preview: summary.preview ?? existing.preview,
+          cwd: summary.cwd ?? existing.cwd,
+          updatedAt: summary.updatedAt ?? existing.updatedAt,
+        });
+        ownerDbMatched.add(sessionId);
+      } else if (!isOwnerDb && ownerDbMatched.has(sessionId)) {
+        // Do not let a cross-dir synced copy overwrite the owning DB's appDataDir, timestamp, or title.
+        const mergedTitle = existing.title ?? summary.title;
+        const mergedPreview = existing.preview ?? summary.preview;
+        const mergedCwd = existing.cwd ?? summary.cwd;
+        if (mergedTitle !== existing.title || mergedPreview !== existing.preview || mergedCwd !== existing.cwd) {
+          out.summaries.set(sessionId, {
+            ...existing,
+            title: mergedTitle,
+            preview: mergedPreview,
+            cwd: mergedCwd,
+          });
+        }
+      } else if (summary.updatedAt && (!existing.updatedAt || summary.updatedAt > existing.updatedAt)) {
+        out.summaries.set(sessionId, {
+          ...summary,
+          title: summary.title ?? existing.title,
+          preview: summary.preview ?? existing.preview,
+          cwd: summary.cwd ?? existing.cwd,
+        });
       }
     }
   } catch {
@@ -520,11 +642,9 @@ export function readStoreIndex(
     childrenByParent: new Map(),
   };
 
-  for (const dir of appDataDirs) {
-    readSingleDbSummaries(geminiDir, dir, index, appDataDirs);
-  }
-
-  // Fallback discovery from annotations/ or conversations/ for conversations not yet indexed in SQLite
+  // Pre-scan real trajectory files on disk once per appDataDir so cross-dir summary copies cannot
+  // misattribute a session to the wrong worker.
+  const diskFilesById = new Map<string, DiskConversationFileInfo>();
   for (const dir of appDataDirs) {
     const convDir = path.join(geminiDir, dir, "conversations");
     try {
@@ -532,30 +652,105 @@ export function readStoreIndex(
         const match = /^([0-9a-f-]{8,})\.(?:pb|sqlite|db)$/iu.exec(file);
         if (!match) continue;
         const sessionId = match[1]!;
-        if (index.summaries.has(sessionId)) continue;
-        const stat = statSync(path.join(convDir, file));
-        const ann = readAnnotationSync(geminiDir, dir, sessionId);
-        const parentId = index.parentByChild.get(sessionId);
-        index.summaries.set(sessionId, {
-          sessionId,
-          appDataDir: dir,
-          title: ann?.title,
-          updatedAt: stat.mtime.toISOString(),
-          stepCount: 0,
-          ...(parentId ? { parentConversationId: parentId } : {}),
-          nestingDepth: parentId ? 1 : 0,
-          notFullyIdle: false,
-          killed: false,
-          archived: ann?.archived === true,
-          hasPrecompactBackup: hasPrecompactBackupSync(geminiDir, dir, sessionId),
-        });
+        if (!diskFilesById.has(sessionId)) {
+          diskFilesById.set(sessionId, { dir, filePath: path.join(convDir, file) });
+        }
       }
     } catch {
       // directory absent
     }
   }
 
+  const precompactByDir = new Map<string, string[]>();
+  const ownerDbMatched = new Set<string>();
+  for (const dir of appDataDirs) {
+    readSingleDbSummaries(geminiDir, dir, index, appDataDirs, diskFilesById, precompactByDir, ownerDbMatched);
+  }
+
+  // Fallback discovery from conversations/ for conversations not yet indexed in SQLite
+  for (const [sessionId, info] of diskFilesById) {
+    if (index.summaries.has(sessionId)) continue;
+    try {
+      const stat = statSync(info.filePath);
+      const ann = readAnnotationSync(geminiDir, info.dir, sessionId);
+      const parentId = index.parentByChild.get(sessionId);
+      let precompactEntries = precompactByDir.get(info.dir);
+      if (!precompactEntries) {
+        precompactEntries = listPrecompactEntriesSync(geminiDir, info.dir);
+        precompactByDir.set(info.dir, precompactEntries);
+      }
+      index.summaries.set(sessionId, {
+        sessionId,
+        appDataDir: info.dir,
+        title: ann?.title,
+        updatedAt: stat.mtime.toISOString(),
+        stepCount: 0,
+        ...(parentId ? { parentConversationId: parentId } : {}),
+        nestingDepth: parentId ? 1 : 0,
+        notFullyIdle: false,
+        killed: false,
+        archived: ann?.archived === true,
+        hasPrecompactBackup: hasPrecompactEntry(precompactEntries, sessionId),
+      });
+    } catch {
+      // file disappeared mid-scan
+    }
+  }
+
   return index;
+}
+
+/**
+ * Fast targeted lookup of child subagent conversation IDs for a single parent session, avoiding a
+ * full `readStoreIndex()` scan of every conversation on disk during session hydration.
+ */
+export function readChildConversationIdsSync(
+  geminiDir: string,
+  appDataDirs: readonly string[],
+  parentSessionId: string,
+): Set<string> {
+  const children = new Set<string>();
+  for (const dir of appDataDirs) {
+    const dbPath = path.join(geminiDir, dir, "conversation_summaries.db");
+    if (!existsSync(dbPath)) continue;
+    let db: DatabaseSync | null = null;
+    try {
+      db = new DatabaseSync(dbPath, { open: true, readOnly: true });
+      try {
+        const rows = db
+          .prepare("SELECT conversation_id FROM conversation_parents WHERE parent_id = ?")
+          .all(parentSessionId) as Array<{ conversation_id?: unknown }>;
+        for (const row of rows) {
+          if (typeof row.conversation_id === "string" && row.conversation_id.trim()) {
+            children.add(row.conversation_id.trim());
+          }
+        }
+      } catch {
+        // conversation_parents table may not exist
+      }
+      try {
+        const rows = db
+          .prepare("SELECT conversation_id FROM conversation_summaries WHERE parent_conversation_id = ?")
+          .all(parentSessionId) as Array<{ conversation_id?: unknown }>;
+        for (const row of rows) {
+          if (typeof row.conversation_id === "string" && row.conversation_id.trim()) {
+            children.add(row.conversation_id.trim());
+          }
+        }
+      } catch {
+        // schema fallback
+      }
+    } catch {
+      // DB busy or unavailable
+    } finally {
+      try {
+        db?.close();
+      } catch {
+        // ignore close errors
+      }
+    }
+  }
+  return children;
 }
 
 export function inferSessionAppDataDir(
@@ -563,12 +758,13 @@ export function inferSessionAppDataDir(
   sessionId: string,
   preferredDirs: readonly string[] = [DEFAULT_PRIMARY_APP_DATA_DIR, DEFAULT_SECONDARY_APP_DATA_DIR],
 ): string | undefined {
+  // Prefer a directory that actually holds the conversation trajectory file before falling back
+  // to brain/annotations directories.
+  const convDir = findConversationFileAppDataDir(geminiDir, sessionId, preferredDirs);
+  if (convDir) return convDir;
   for (const dir of preferredDirs) {
     const base = path.join(geminiDir, dir);
     if (
-      existsSync(path.join(base, "conversations", `${sessionId}.pb`)) ||
-      existsSync(path.join(base, "conversations", `${sessionId}.sqlite`)) ||
-      existsSync(path.join(base, "conversations", `${sessionId}.db`)) ||
       existsSync(path.join(base, "brain", sessionId)) ||
       existsSync(path.join(base, "annotations", `${sessionId}.pbtxt`))
     ) {
@@ -656,6 +852,12 @@ export interface DiscoveredSubagentRef {
   title: string;
   role?: string;
   typeName?: string;
+  /** 0-based index among non-empty USER_INPUT turns where this subagent was invoked (-1 if before any user turn). */
+  userTurnIndex?: number;
+  /** Cleaned text of the preceding USER_INPUT turn, if any. */
+  precedingUserText?: string;
+  /** Cleaned text of the next non-empty USER_INPUT turn after this subagent invocation, if any. */
+  followingUserText?: string;
 }
 
 export interface TranscriptCheckpoint {
@@ -806,12 +1008,23 @@ export function parseTranscriptJsonl(rawJsonl: string, fallbackTimestamp = new D
             break;
           }
         }
+        for (let i = subagents.length - 1; i >= 0; i--) {
+          const sub = subagents[i]!;
+          if (sub.userTurnIndex === userTurnIndex - 1 && sub.followingUserText === lastUserText) {
+            sub.followingUserText = text;
+          } else {
+            break;
+          }
+        }
         lastUserText = text;
         currentTurn.ended_at = ts;
         continue;
       }
       for (let i = checkpoints.length - 1; i >= 0 && checkpoints[i]!.followingUserText === undefined; i--) {
         checkpoints[i]!.followingUserText = text;
+      }
+      for (let i = subagents.length - 1; i >= 0 && subagents[i]!.followingUserText === undefined; i--) {
+        subagents[i]!.followingUserText = text;
       }
       userTurnIndex += 1;
       lastUserStepIndex = typeof step.step_index === "number" ? step.step_index : null;
@@ -967,6 +1180,8 @@ export function parseTranscriptJsonl(rawJsonl: string, fallbackTimestamp = new D
             title,
             ...(pending.role ? { role: pending.role } : {}),
             ...(pending.typeName ? { typeName: pending.typeName } : {}),
+            userTurnIndex,
+            ...(lastUserText !== undefined ? { precedingUserText: lastUserText } : {}),
           });
           const turn = ensureTurn(ts);
           turn.items.push({
@@ -1007,6 +1222,189 @@ function candidateTranscriptPaths(
   return paths;
 }
 
+export function hasTranscriptFileSync(
+  geminiDir: string,
+  appDataDir: string,
+  sessionId: string,
+  extraAppDataDirs: readonly string[] = [],
+): boolean {
+  for (const transcriptPath of candidateTranscriptPaths(geminiDir, appDataDir, sessionId, extraAppDataDirs)) {
+    if (existsSync(transcriptPath)) return true;
+  }
+  return false;
+}
+
+export interface ParsedTranscriptMetadata {
+  subagents: DiscoveredSubagentRef[];
+  checkpoints: TranscriptCheckpoint[];
+  lastModel?: string;
+}
+
+/**
+ * Lightweight scan of `transcript.jsonl` that extracts only compaction checkpoints, subagent
+ * references, and the last concrete model slug — skipping `JSON.parse` on bulk tool outputs and
+ * normal planner responses that `session/load` has already replayed.
+ */
+export function parseTranscriptMetadataJsonl(
+  rawJsonl: string,
+  fallbackTimestamp = new Date().toISOString(),
+): ParsedTranscriptMetadata {
+  const subagents: DiscoveredSubagentRef[] = [];
+  const checkpoints: TranscriptCheckpoint[] = [];
+  const seenSubagents = new Set<string>();
+  const lines = rawJsonl.split("\n");
+
+  let lastModel: string | undefined;
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const line = lines[i]!.trim();
+    if (!line || !line.includes('"model"')) continue;
+    try {
+      const step = JSON.parse(line) as { model?: unknown };
+      if (typeof step.model === "string" && step.model.trim()) {
+        lastModel = step.model.trim();
+        break;
+      }
+    } catch {
+      // skip malformed line
+    }
+  }
+
+  let userTurnIndex = -1;
+  let lastUserStepIndex: number | null = null;
+  let lastUserText: string | undefined;
+  let pendingTools: Array<{ isSubagent: boolean; role?: string; typeName?: string }> = [];
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i]!.trim();
+    if (!line) continue;
+
+    const isUser = line.includes('"USER_INPUT"');
+    const isCheckpoint = !isUser && line.includes('"CHECKPOINT"');
+    const isInvokeSubagent = !isUser && !isCheckpoint && line.includes('"invoke_subagent"') && line.includes('"PLANNER_RESPONSE"');
+    const isGenericWithPending =
+      !isUser && !isCheckpoint && !isInvokeSubagent && pendingTools.length > 0 && line.includes('"GENERIC"');
+
+    if (!isUser && !isCheckpoint && !isInvokeSubagent && !isGenericWithPending) continue;
+
+    if (isGenericWithPending) {
+      const pending = pendingTools.shift()!;
+      if (!pending.isSubagent) continue;
+      let step: TranscriptStep;
+      try {
+        step = JSON.parse(line) as TranscriptStep;
+      } catch {
+        continue;
+      }
+      if (step.type !== "GENERIC") continue;
+      const output = typeof step.content === "string" ? step.content : "";
+      const childId = extractSubagentIdFromOutput(output);
+      if (childId && !seenSubagents.has(childId)) {
+        seenSubagents.add(childId);
+        const slotId = `subagent:${childId}`;
+        const title = pending.role || pending.typeName || `Subagent ${childId.slice(0, 8)}`;
+        subagents.push({
+          slotId,
+          childSessionId: childId,
+          title,
+          ...(pending.role ? { role: pending.role } : {}),
+          ...(pending.typeName ? { typeName: pending.typeName } : {}),
+          userTurnIndex,
+          ...(lastUserText !== undefined ? { precedingUserText: lastUserText } : {}),
+        });
+      }
+      continue;
+    }
+
+    let step: TranscriptStep;
+    try {
+      step = JSON.parse(line) as TranscriptStep;
+    } catch {
+      continue;
+    }
+
+    if (step.type === "USER_INPUT") {
+      const text = cleanUserRequestWrapper(typeof step.content === "string" ? step.content : "");
+      if (!text) continue;
+      if (typeof step.step_index === "number" && lastUserStepIndex === step.step_index) {
+        for (let j = checkpoints.length - 1; j >= 0; j--) {
+          const cp = checkpoints[j]!;
+          if (cp.userTurnIndex === userTurnIndex - 1 && cp.followingUserText === lastUserText) {
+            cp.followingUserText = text;
+          } else {
+            break;
+          }
+        }
+        for (let j = subagents.length - 1; j >= 0; j--) {
+          const sub = subagents[j]!;
+          if (sub.userTurnIndex === userTurnIndex - 1 && sub.followingUserText === lastUserText) {
+            sub.followingUserText = text;
+          } else {
+            break;
+          }
+        }
+        lastUserText = text;
+        continue;
+      }
+      for (let j = checkpoints.length - 1; j >= 0 && checkpoints[j]!.followingUserText === undefined; j--) {
+        checkpoints[j]!.followingUserText = text;
+      }
+      for (let j = subagents.length - 1; j >= 0 && subagents[j]!.followingUserText === undefined; j--) {
+        subagents[j]!.followingUserText = text;
+      }
+      userTurnIndex += 1;
+      lastUserStepIndex = typeof step.step_index === "number" ? step.step_index : null;
+      lastUserText = text;
+      pendingTools = [];
+      continue;
+    }
+
+    if (step.type === "CHECKPOINT") {
+      const ts = typeof step.created_at === "string" && step.created_at ? step.created_at : fallbackTimestamp;
+      const stepIdx = typeof step.step_index === "number" ? step.step_index : checkpoints.length;
+      const summary = extractAgyCompactionSummary(step.content);
+      checkpoints.push({
+        stepIndex: stepIdx,
+        userTurnIndex,
+        ...(lastUserText !== undefined ? { precedingUserText: lastUserText } : {}),
+        createdAt: ts,
+        ...(summary ? { summary } : {}),
+      });
+      continue;
+    }
+
+    if (step.type === "PLANNER_RESPONSE" && Array.isArray(step.tool_calls)) {
+      for (const tc of step.tool_calls) {
+        const toolName = typeof tc.name === "string" && tc.name ? tc.name : "tool";
+        const args = tc.args ?? {};
+        pendingTools.push({
+          isSubagent: toolName === "invoke_subagent",
+          role: unquoteArg(args.Role),
+          typeName: unquoteArg(args.TypeName),
+        });
+      }
+    }
+  }
+
+  return { subagents, checkpoints, ...(lastModel ? { lastModel } : {}) };
+}
+
+export async function readTranscriptMetadata(
+  geminiDir: string,
+  appDataDir: string,
+  sessionId: string,
+  extraAppDataDirs: readonly string[] = [],
+): Promise<ParsedTranscriptMetadata | null> {
+  for (const transcriptPath of candidateTranscriptPaths(geminiDir, appDataDir, sessionId, extraAppDataDirs)) {
+    try {
+      const [raw, stat] = await Promise.all([fs.readFile(transcriptPath, "utf8"), fs.stat(transcriptPath)]);
+      return parseTranscriptMetadataJsonl(raw, stat.mtime.toISOString());
+    } catch {
+      // try next layout
+    }
+  }
+  return null;
+}
+
 export async function readTranscriptFile(
   geminiDir: string,
   appDataDir: string,
@@ -1015,8 +1413,7 @@ export async function readTranscriptFile(
 ): Promise<ParsedTranscriptResult | null> {
   for (const transcriptPath of candidateTranscriptPaths(geminiDir, appDataDir, sessionId, extraAppDataDirs)) {
     try {
-      const raw = await fs.readFile(transcriptPath, "utf8");
-      const stat = await fs.stat(transcriptPath);
+      const [raw, stat] = await Promise.all([fs.readFile(transcriptPath, "utf8"), fs.stat(transcriptPath)]);
       return parseTranscriptJsonl(raw, stat.mtime.toISOString());
     } catch {
       // try next layout
@@ -1086,6 +1483,205 @@ export interface BrainSlotsSnapshot {
   subagents: BrainSubagentSlot[];
 }
 
+export interface BrainSlotSummaryDescriptor {
+  summary: SlotSummary;
+  filePath?: string;
+  childSessionId?: string;
+  subagentRef?: DiscoveredSubagentRef;
+}
+
+export interface BrainSlotSummariesSnapshot {
+  documents: Array<BrainSlotSummaryDescriptor & { summary: SlotSummary & { kind: "document" }; filePath: string }>;
+  logs: Array<BrainSlotSummaryDescriptor & { summary: SlotSummary & { kind: "log" }; filePath: string }>;
+  subagents: Array<BrainSlotSummaryDescriptor & { summary: SlotSummary & { kind: "timeline" }; childSessionId: string }>;
+}
+
+/**
+ * Fast metadata-only scan of brain slots (`*.md` artifacts, `.system_generated/tasks/*.log`, and
+ * subagent children). Uses parallel `stat` calls without eagerly reading hundreds of task logs or
+ * parsing child transcripts; individual slot bodies are loaded on demand via `readBrainDocumentSlot`,
+ * `readBrainLogSlot`, and `readBrainSubagentSlot`.
+ */
+export async function readBrainSlotSummaries(
+  geminiDir: string,
+  appDataDir: string,
+  sessionId: string,
+  knownChildIds: ReadonlySet<string> = new Set(),
+  subagentMeta: ReadonlyMap<string, DiscoveredSubagentRef> = new Map(),
+): Promise<BrainSlotSummariesSnapshot> {
+  const brainDir = path.join(geminiDir, appDataDir, "brain", sessionId);
+  const tasksDir = path.join(brainDir, ".system_generated", "tasks");
+
+  const [docEntries, logEntries] = await Promise.all([
+    fs.readdir(brainDir, { withFileTypes: true }).catch(() => []),
+    fs.readdir(tasksDir, { withFileTypes: true }).catch(() => []),
+  ]);
+
+  const docCandidates = docEntries.filter(
+    (ent) => ent.isFile() && ent.name.endsWith(".md") && !ent.name.endsWith(".resolved") && !ent.name.includes(".metadata"),
+  );
+  const logCandidates = logEntries.filter((ent) => ent.isFile() && ent.name.endsWith(".log"));
+
+  const [docResults, logResults] = await Promise.all([
+    Promise.all(
+      docCandidates.map(async (ent) => {
+        const fullPath = path.join(brainDir, ent.name);
+        const stat = await fs.stat(fullPath).catch(() => null);
+        if (!stat || stat.size > MAX_DOC_SLOT_BYTES) return null;
+        return {
+          summary: {
+            id: `artifact:${ent.name}`,
+            kind: "document" as const,
+            role: "artifact",
+            title: ent.name,
+            status: "ready" as const,
+            summary: `${stat.size} bytes`,
+            updated_at: stat.mtime.toISOString(),
+          },
+          filePath: fullPath,
+        };
+      }),
+    ),
+    Promise.all(
+      logCandidates.map(async (ent) => {
+        const fullPath = path.join(tasksDir, ent.name);
+        const stat = await fs.stat(fullPath).catch(() => null);
+        if (!stat) return null;
+        const taskName = ent.name.replace(/\.log$/u, "");
+        return {
+          summary: {
+            id: `task:${taskName}`,
+            kind: "log" as const,
+            role: "terminal",
+            title: taskName,
+            status: "completed" as const,
+            summary: `${stat.size} bytes`,
+            updated_at: stat.mtime.toISOString(),
+          },
+          filePath: fullPath,
+        };
+      }),
+    ),
+  ]);
+
+  const documents = docResults.filter((item): item is NonNullable<typeof item> => item !== null);
+  const logs = logResults.filter((item): item is NonNullable<typeof item> => item !== null);
+
+  const childIds = new Set<string>(knownChildIds);
+  for (const ref of subagentMeta.values()) {
+    childIds.add(ref.childSessionId);
+  }
+  const subagents = await Promise.all(
+    [...childIds].map(async (childId) => {
+      const ann = readAnnotationSync(geminiDir, appDataDir, childId);
+      const ref = subagentMeta.get(childId);
+      const title = ref?.title ?? ann?.title ?? `Subagent ${childId.slice(0, 8)}`;
+      const transcriptPath = path.join(geminiDir, appDataDir, "brain", childId, ".system_generated", "logs", "transcript.jsonl");
+      const stat = await fs.stat(transcriptPath).catch(() => null);
+      return {
+        summary: {
+          id: `subagent:${childId}`,
+          kind: "timeline" as const,
+          role: ref?.role ?? ref?.typeName ?? "subagent",
+          title,
+          status: "completed" as const,
+          updated_at: stat ? stat.mtime.toISOString() : new Date().toISOString(),
+        },
+        childSessionId: childId,
+        ...(ref ? { subagentRef: ref } : {}),
+      };
+    }),
+  );
+
+  return { documents, logs, subagents };
+}
+
+export async function readBrainDocumentSlot(
+  filePath: string,
+  name: string,
+): Promise<BrainDocumentSlot | null> {
+  const stat = await fs.stat(filePath).catch(() => null);
+  if (!stat || stat.size > MAX_DOC_SLOT_BYTES) return null;
+  const content = await fs.readFile(filePath, "utf8").catch(() => null);
+  if (content === null) return null;
+  const lines = content.split("\n").length;
+  return {
+    summary: {
+      id: `artifact:${name}`,
+      kind: "document",
+      role: "artifact",
+      title: name,
+      status: "ready",
+      summary: `${lines} lines`,
+      updated_at: stat.mtime.toISOString(),
+    },
+    mimeType: "text/markdown",
+    content,
+  };
+}
+
+export async function readBrainLogSlot(
+  filePath: string,
+  taskName: string,
+): Promise<BrainLogSlot | null> {
+  const stat = await fs.stat(filePath).catch(() => null);
+  if (!stat) return null;
+  let text: string;
+  let truncated = false;
+  if (stat.size > MAX_LOG_SLOT_BYTES) {
+    const fh = await fs.open(filePath, "r");
+    try {
+      const buf = Buffer.alloc(MAX_LOG_SLOT_BYTES);
+      await fh.read(buf, 0, MAX_LOG_SLOT_BYTES, stat.size - MAX_LOG_SLOT_BYTES);
+      text = buf.toString("utf8");
+      truncated = true;
+    } finally {
+      await fh.close();
+    }
+  } else {
+    text = await fs.readFile(filePath, "utf8").catch(() => "");
+  }
+  return {
+    summary: {
+      id: `task:${taskName}`,
+      kind: "log",
+      role: "terminal",
+      title: taskName,
+      status: "completed",
+      summary: `${stat.size} bytes`,
+      updated_at: stat.mtime.toISOString(),
+    },
+    text,
+    truncated,
+  };
+}
+
+export async function readBrainSubagentSlot(
+  geminiDir: string,
+  appDataDir: string,
+  childId: string,
+  ref?: DiscoveredSubagentRef,
+): Promise<BrainSubagentSlot> {
+  const childParsed = await readTranscriptFile(geminiDir, appDataDir, childId);
+  const ann = readAnnotationSync(geminiDir, appDataDir, childId);
+  const title = ref?.title ?? ann?.title ?? `Subagent ${childId.slice(0, 8)}`;
+  const turns = childParsed?.turns ?? [];
+  const lastTurn = turns[turns.length - 1];
+  return {
+    summary: {
+      id: `subagent:${childId}`,
+      kind: "timeline",
+      role: ref?.role ?? ref?.typeName ?? "subagent",
+      title,
+      status: "completed",
+      summary: `${turns.length} turn(s)`,
+      updated_at: lastTurn?.ended_at ?? lastTurn?.started_at ?? new Date().toISOString(),
+    },
+    childSessionId: childId,
+    turns,
+  };
+}
+
 export async function readBrainSlots(
   geminiDir: string,
   appDataDir: string,
@@ -1093,112 +1689,17 @@ export async function readBrainSlots(
   knownChildIds: ReadonlySet<string> = new Set(),
   subagentMeta: ReadonlyMap<string, DiscoveredSubagentRef> = new Map(),
 ): Promise<BrainSlotsSnapshot> {
-  const brainDir = path.join(geminiDir, appDataDir, "brain", sessionId);
-  const documents: BrainDocumentSlot[] = [];
-  const logs: BrainLogSlot[] = [];
-  const subagents: BrainSubagentSlot[] = [];
-
-  // 1. User-facing Markdown artifacts directly under brain/<sessionId>/*.md
-  try {
-    const entries = await fs.readdir(brainDir, { withFileTypes: true });
-    for (const ent of entries) {
-      if (!ent.isFile() || !ent.name.endsWith(".md")) continue;
-      if (ent.name.endsWith(".resolved") || ent.name.includes(".metadata")) continue;
-      const fullPath = path.join(brainDir, ent.name);
-      const stat = await fs.stat(fullPath).catch(() => null);
-      if (!stat || stat.size > MAX_DOC_SLOT_BYTES) continue;
-      const content = await fs.readFile(fullPath, "utf8").catch(() => null);
-      if (content === null) continue;
-      const lines = content.split("\n").length;
-      documents.push({
-        summary: {
-          id: `artifact:${ent.name}`,
-          kind: "document",
-          role: "artifact",
-          title: ent.name,
-          status: "ready",
-          summary: `${lines} lines`,
-          updated_at: stat.mtime.toISOString(),
-        },
-        mimeType: "text/markdown",
-        content,
-      });
-    }
-  } catch {
-    // brain dir may not exist yet
-  }
-
-  // 2. Background task logs under brain/<sessionId>/.system_generated/tasks/*.log
-  const tasksDir = path.join(brainDir, ".system_generated", "tasks");
-  try {
-    const entries = await fs.readdir(tasksDir, { withFileTypes: true });
-    for (const ent of entries) {
-      if (!ent.isFile() || !ent.name.endsWith(".log")) continue;
-      const fullPath = path.join(tasksDir, ent.name);
-      const stat = await fs.stat(fullPath).catch(() => null);
-      if (!stat) continue;
-      let text: string;
-      let truncated = false;
-      if (stat.size > MAX_LOG_SLOT_BYTES) {
-        const fh = await fs.open(fullPath, "r");
-        try {
-          const buf = Buffer.alloc(MAX_LOG_SLOT_BYTES);
-          await fh.read(buf, 0, MAX_LOG_SLOT_BYTES, stat.size - MAX_LOG_SLOT_BYTES);
-          text = buf.toString("utf8");
-          truncated = true;
-        } finally {
-          await fh.close();
-        }
-      } else {
-        text = await fs.readFile(fullPath, "utf8").catch(() => "");
-      }
-      const taskName = ent.name.replace(/\.log$/u, "");
-      logs.push({
-        summary: {
-          id: `task:${taskName}`,
-          kind: "log",
-          role: "terminal",
-          title: taskName,
-          status: "completed",
-          summary: `${stat.size} bytes`,
-          updated_at: stat.mtime.toISOString(),
-        },
-        text,
-        truncated,
-      });
-    }
-  } catch {
-    // tasks dir may not exist
-  }
-
-  // 3. Subagent child timelines (`conversation_parents` + `invoke_subagent` refs)
-  const childIds = new Set<string>(knownChildIds);
-  for (const ref of subagentMeta.values()) {
-    childIds.add(ref.childSessionId);
-  }
-  for (const childId of childIds) {
-    const childParsed = await readTranscriptFile(geminiDir, appDataDir, childId);
-    const ann = readAnnotationSync(geminiDir, appDataDir, childId);
-    const ref = subagentMeta.get(childId);
-    const title = ref?.title ?? ann?.title ?? `Subagent ${childId.slice(0, 8)}`;
-    const turns = childParsed?.turns ?? [];
-    const lastTurn = turns[turns.length - 1];
-    subagents.push({
-      summary: {
-        id: `subagent:${childId}`,
-        kind: "timeline",
-        role: ref?.role ?? ref?.typeName ?? "subagent",
-        title,
-        status: "completed",
-        summary: `${turns.length} turn(s)`,
-        updated_at: lastTurn?.ended_at ?? lastTurn?.started_at ?? new Date().toISOString(),
-      },
-      childSessionId: childId,
-      turns,
-    });
-  }
-
-  return { documents, logs, subagents };
+  const summaries = await readBrainSlotSummaries(geminiDir, appDataDir, sessionId, knownChildIds, subagentMeta);
+  const [docs, logs, subagents] = await Promise.all([
+    Promise.all(summaries.documents.map((d) => readBrainDocumentSlot(d.filePath, d.summary.title))),
+    Promise.all(summaries.logs.map((l) => readBrainLogSlot(l.filePath, l.summary.title))),
+    Promise.all(summaries.subagents.map((s) => readBrainSubagentSlot(geminiDir, appDataDir, s.childSessionId, s.subagentRef))),
+  ]);
+  return {
+    documents: docs.filter((item): item is BrainDocumentSlot => item !== null),
+    logs: logs.filter((item): item is BrainLogSlot => item !== null),
+    subagents,
+  };
 }
 
 // ── Debounced Filesystem Watchers ──────────────────────────────────────────────────────────────────────────────
