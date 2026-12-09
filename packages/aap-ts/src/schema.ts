@@ -530,7 +530,7 @@ export type SlotSummary = z.infer<typeof SlotSummarySchema>;
 export const ChecklistEntrySchema = z.object({
   id: z.string().min(1),
   text: z.string(),
-  status: z.enum(["pending", "in_progress", "completed", "skipped"]),
+  status: z.enum(["pending", "in_progress", "completed", "skipped", "failed"]),
 });
 export type ChecklistEntry = z.infer<typeof ChecklistEntrySchema>;
 

@@ -1827,4 +1827,124 @@ describe("AgyAgentAdapter — fast routing, lazy brain slots & subagent turn pla
       rmSync(tmp, { recursive: true, force: true });
     }
   });
+
+  it("maps update_steps tool calls into the AAP todos checklist slot across live turns, session/load replay, and transcript fallback", async () => {
+    const { adapter, fake, geminiDir, cwd } = await setup();
+    const peer = fake.peerFor("antigravity-cli");
+
+    // 1. Live turn update_steps (including replacement and failed/skipped statuses)
+    const { session } = await adapter.createSession({ cwd }, ctx);
+    peer.on("session/prompt", () => {
+      peer.update(session.id, {
+        sessionUpdate: "tool_call",
+        toolCallId: "call_steps_1",
+        name: "update_steps",
+        title: "Run update_steps",
+        kind: "other",
+        status: "completed",
+        rawInput: {
+          steps: [
+            { status: "done", title: "Inspect repo" },
+            { status: "in_progress", title: "Wire checklist slot" },
+            { status: "pending", title: "Run verification" },
+          ],
+        },
+      });
+      peer.update(session.id, {
+        sessionUpdate: "tool_call",
+        toolCallId: "call_steps_2",
+        name: "update_steps",
+        title: "Run update_steps",
+        kind: "other",
+        status: "completed",
+        rawInput: {
+          steps: [
+            { status: "done", title: "Inspect repo" },
+            { status: "done", title: "Wire checklist slot" },
+            { status: "failed", title: "Run verification" },
+            { status: "skipped", title: "Optional follow-up" },
+          ],
+        },
+      });
+      peer.update(session.id, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Done." } });
+      return { stopReason: "end_turn" };
+    });
+
+    await adapter.send({ session_id: session.id, client_msg_id: "msg-steps-1", parts: [{ type: "text", text: "do work" }], delivery: "auto" }, ctx);
+    for (let i = 0; i < 40; i++) {
+      const snap = await adapter.getSnapshot({ session_id: session.id, slot_kinds: ["checklist"] }, ctx);
+      if (snap.session.status === "idle") break;
+      await new Promise((r) => setTimeout(r, 15));
+    }
+
+    const liveSnap = await adapter.getSnapshot({ session_id: session.id, slot_kinds: ["checklist"] }, ctx);
+    const todoSummary = liveSnap.slots.find((s) => s.id === "todos");
+    assert.ok(todoSummary, "expected todos checklist slot summary");
+    assert.equal(todoSummary.kind, "checklist");
+    assert.equal(todoSummary.summary, "2/4");
+    assert.equal(todoSummary.ext?.["aap/checklist_done"], 2);
+    assert.equal(todoSummary.ext?.["aap/checklist_total"], 4);
+    assert.equal(todoSummary.ext?.["aap/checklist_failed"], true);
+
+    const todoFull = await adapter.getSlot({ session_id: session.id, slot_id: "todos" }, ctx);
+    assert.equal(todoFull.kind, "checklist");
+    if (todoFull.kind === "checklist") {
+      assert.deepEqual(
+        todoFull.entries.map((e) => `${e.text}:${e.status}`),
+        [
+          "Inspect repo:completed",
+          "Wire checklist slot:completed",
+          "Run verification:failed",
+          "Optional follow-up:skipped",
+        ],
+      );
+    }
+
+    // 2. Transcript fallback (where `args.steps` is stored as a JSON-encoded string on disk)
+    const orphanId = "e2650ff0-ee1d-45da-b952-5c3c65770d99";
+    mkdirSync(path.join(geminiDir, "antigravity-cli", "conversations"), { recursive: true });
+    writeFileSync(path.join(geminiDir, "antigravity-cli", "conversations", "other-session.db"), "db");
+    createSummariesDb(geminiDir, "antigravity-cli", [
+      { id: orphanId, appDataDir: "antigravity-cli", title: "Transcript steps", updatedAt: "2026-12-09 10:00:00+00:00" },
+    ]);
+    const logDir = path.join(geminiDir, "antigravity-cli", "brain", orphanId, ".system_generated", "logs");
+    mkdirSync(logDir, { recursive: true });
+    writeFileSync(
+      path.join(logDir, "transcript.jsonl"),
+      [
+        JSON.stringify({ step_index: 0, type: "USER_INPUT", content: "build todo" }),
+        JSON.stringify({
+          step_index: 1,
+          type: "PLANNER_RESPONSE",
+          tool_calls: [
+            {
+              name: "update_steps",
+              args: {
+                steps: JSON.stringify([
+                  { status: "done", title: "Step A" },
+                  { status: "in_progress", title: "Step B" },
+                ]),
+              },
+            },
+          ],
+          response: "Working on Step B.",
+        }),
+      ].join("\n"),
+    );
+
+    await adapter.getSessions({}, ctx);
+    const fallbackSnap = await adapter.getSnapshot({ session_id: orphanId, slot_kinds: ["checklist"] }, ctx);
+    const fbTodo = fallbackSnap.slots.find((s) => s.id === "todos");
+    assert.ok(fbTodo, "expected todos checklist slot from transcript fallback");
+    assert.equal(fbTodo.summary, "1/2");
+    assert.equal(fbTodo.ext?.["aap/checklist_active"], "Step B");
+    const fbFull = await adapter.getSlot({ session_id: orphanId, slot_id: "todos" }, ctx);
+    assert.equal(fbFull.kind, "checklist");
+    if (fbFull.kind === "checklist") {
+      assert.deepEqual(
+        fbFull.entries.map((e) => `${e.text}:${e.status}`),
+        ["Step A:completed", "Step B:in_progress"],
+      );
+    }
+  });
 });

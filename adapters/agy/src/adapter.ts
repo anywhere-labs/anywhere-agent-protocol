@@ -13,6 +13,7 @@ import {
   type AgentsWatchEvent,
   type AuthenticateResult,
   type CallOptions,
+  type ChecklistEntry,
   type Command,
   type CommandInvocation,
   type ContentPart,
@@ -59,6 +60,7 @@ import {
   classifyAgyDomainError,
   extractBelongsToAppDataDir,
   flattenConfigOptionValues,
+  isAgyUpdateStepsTool,
   mapAgyAuthMethods,
   mapAgyCommands,
   mapAgyPlanEntries,
@@ -67,6 +69,7 @@ import {
   mapPermissionRequestToInteraction,
   mergeAgyToolCallIntoItem,
   parseAgyModelSlugForConfig,
+  parseAgyUpdateStepsInput,
 } from "./mapper.js";
 import {
   DEFAULT_PRIMARY_APP_DATA_DIR,
@@ -1796,6 +1799,34 @@ export class AgyAgentAdapter implements AapHandler {
       { ...item, id: itemId },
       { slotId, ...(st.replaying ? { silent: true } : {}) },
     );
+    if (!slotId && (isAgyUpdateStepsTool(patch.name) || isAgyUpdateStepsTool(item.title))) {
+      const entries = parseAgyUpdateStepsInput(item.input);
+      if (entries !== null) {
+        this.upsertTodosChecklist(st, entries, { silent: st.replaying });
+      }
+    }
+  }
+
+  protected upsertTodosChecklist(
+    st: ManagedSessionState,
+    entries: ChecklistEntry[],
+    options?: { silent?: boolean },
+  ): void {
+    const hasOpen = entries.some((e) => e.status === "in_progress" || e.status === "pending");
+    const hasFailed = entries.some((e) => e.status === "failed");
+    this.engine.upsertChecklistSlot(
+      st.sessionId,
+      {
+        id: "todos",
+        kind: "checklist",
+        role: "plan",
+        title: "Todos",
+        status: hasOpen ? "running" : hasFailed ? "failed" : "completed",
+        updated_at: st.hydratingUpdatedAt ?? new Date().toISOString(),
+      },
+      entries,
+      options,
+    );
   }
 
   protected handleSubagentUpdate(
@@ -2032,6 +2063,7 @@ export class AgyAgentAdapter implements AapHandler {
     st.hydratingUpdatedAt = preservedUpdatedAt;
     this.engine.setLoadState(sessionId, { state: "loading" });
     this.engine.resetTimelineEpoch(sessionId, []);
+    this.engine.deleteSlot(sessionId, "todos");
     st.activeTurn = null;
     st.subagentTurns.clear();
 
@@ -2078,9 +2110,22 @@ export class AgyAgentAdapter implements AapHandler {
         this.subagentParentMap.set(ref.childSessionId, sessionId);
       }
       this.engine.resetTimelineEpoch(sessionId, parsed.turns);
+      let latestTodoEntries: ChecklistEntry[] | null = null;
+      for (const turn of parsed.turns) {
+        for (const item of turn.items) {
+          if (item.type === "tool" && isAgyUpdateStepsTool(item.title)) {
+            const parsedEntries = parseAgyUpdateStepsInput(item.input);
+            if (parsedEntries !== null) latestTodoEntries = parsedEntries;
+          }
+        }
+      }
+      if (latestTodoEntries !== null) {
+        this.upsertTodosChecklist(st, latestTodoEntries, { silent: true });
+      }
       this.engine.setLoadState(sessionId, { state: "ready" });
       await this.attachBrainSlots(st, undefined, parsed, { duringHydration: true }).catch(() => undefined);
       this.persistSessionHeader(st);
+      this.engine.pushSnapshotToWatchers(sessionId);
     } finally {
       st.replaying = false;
       st.hydratingUpdatedAt = null;
