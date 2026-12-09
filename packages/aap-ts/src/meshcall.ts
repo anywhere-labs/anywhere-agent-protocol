@@ -16,6 +16,7 @@ import {
   AgentsWatchEventSchema,
   AuthenticateResultSchema,
   CommandInvocationSchema,
+  CommandSchema,
   ContentPartSchema,
   CreateSessionRequestSchema,
   CreateSessionResponseSchema,
@@ -28,11 +29,15 @@ import {
   SendResultSchema,
   SessionSchema,
   SessionsWatchEventSchema,
+  SlotKindSchema,
   SlotSnapshotSchema,
+  SlotSummarySchema,
+  SlotsWatchEventSchema,
   SlotWatchEventSchema,
   SnapshotSchema,
   TimelineSliceSchema,
   WatchEventSchema,
+  type SlotKind,
 } from "./schema.js";
 
 export const AAP_MESHCALL_AGENTS_SERVICE = "aap.v1.Agents" as const;
@@ -194,6 +199,7 @@ export class AapSessionsMeshService {
       cwd: z.string().optional(),
       cursor: z.string().optional(),
       limit: z.number().int().positive().optional(),
+      summary_only: z.boolean().optional(),
     }),
     response: z.object({
       sessions: z.array(SessionSchema),
@@ -201,7 +207,7 @@ export class AapSessionsMeshService {
     }),
   })
   async get_sessions(
-    req: { agent?: string; cwd?: string; cursor?: string; limit?: number },
+    req: { agent?: string; cwd?: string; cursor?: string; limit?: number; summary_only?: boolean },
     ctx: RpcContext,
   ) {
     try {
@@ -218,10 +224,11 @@ export class AapSessionsMeshService {
     request: z.object({
       agent: z.string().min(1).optional(),
       cwd: z.string().optional(),
+      summary_only: z.boolean().optional(),
     }),
     outputItem: SessionsWatchEventSchema,
   })
-  async *watch_sessions(req: { agent?: string; cwd?: string }, ctx: RpcContext) {
+  async *watch_sessions(req: { agent?: string; cwd?: string; summary_only?: boolean }, ctx: RpcContext) {
     try {
       yield* this.handler.watchSessions(req, { signal: ctx.signal });
     } catch (err) {
@@ -352,10 +359,15 @@ export class AapSessionsMeshService {
     request: z.object({
       session_id: IDSchema,
       max_turns: z.number().int().positive().optional(),
+      include_commands: z.boolean().optional(),
+      slot_kinds: z.array(SlotKindSchema).optional(),
     }),
     response: SnapshotSchema,
   })
-  async get_snapshot(req: { session_id: string; max_turns?: number }, ctx: RpcContext) {
+  async get_snapshot(
+    req: { session_id: string; max_turns?: number; include_commands?: boolean; slot_kinds?: SlotKind[] },
+    ctx: RpcContext,
+  ) {
     try {
       return await this.handler.getSnapshot(req, { signal: ctx.signal });
     } catch (err) {
@@ -394,10 +406,15 @@ export class AapSessionsMeshService {
     request: z.object({
       session_id: IDSchema,
       max_turns: z.number().int().positive().optional(),
+      include_commands: z.boolean().optional(),
+      slot_kinds: z.array(SlotKindSchema).optional(),
     }),
     outputItem: WatchEventSchema,
   })
-  async *watch(req: { session_id: string; max_turns?: number }, ctx: RpcContext) {
+  async *watch(
+    req: { session_id: string; max_turns?: number; include_commands?: boolean; slot_kinds?: SlotKind[] },
+    ctx: RpcContext,
+  ) {
     try {
       yield* this.handler.watchSession(req, { signal: ctx.signal });
     } catch (err) {
@@ -546,6 +563,63 @@ export class AapSessionsMeshService {
   }
 
   @method({
+    description: "Fetch the full slash command catalog for a session on demand.",
+    readOnly: true,
+    idempotent: true,
+    request: z.object({
+      session_id: IDSchema,
+    }),
+    response: z.object({
+      commands: z.array(CommandSchema),
+    }),
+  })
+  async get_commands(req: { session_id: string }, ctx: RpcContext) {
+    try {
+      return await this.handler.getCommands(req, { signal: ctx.signal });
+    } catch (err) {
+      throw toMeshCallError(err);
+    }
+  }
+
+  @method({
+    description: "List slot summaries for a session on demand, optionally filtered by slot kind.",
+    readOnly: true,
+    idempotent: true,
+    request: z.object({
+      session_id: IDSchema,
+      kinds: z.array(SlotKindSchema).optional(),
+    }),
+    response: z.object({
+      slots: z.array(SlotSummarySchema),
+    }),
+  })
+  async get_slots(req: { session_id: string; kinds?: SlotKind[] }, ctx: RpcContext) {
+    try {
+      return await this.handler.getSlots(req, { signal: ctx.signal });
+    } catch (err) {
+      throw toMeshCallError(err);
+    }
+  }
+
+  @method.serverStream({
+    description: "Subscribe to slot summary snapshots and live updates for a session, optionally filtered by slot kind.",
+    readOnly: true,
+    idempotent: true,
+    request: z.object({
+      session_id: IDSchema,
+      kinds: z.array(SlotKindSchema).optional(),
+    }),
+    outputItem: SlotsWatchEventSchema,
+  })
+  async *watch_slots(req: { session_id: string; kinds?: SlotKind[] }, ctx: RpcContext) {
+    try {
+      yield* this.handler.watchSlots(req, { signal: ctx.signal });
+    } catch (err) {
+      throw toMeshCallError(err);
+    }
+  }
+
+  @method({
     description: "Read the current snapshot of a child slot (subagent timeline, plan document, checklist, or log).",
     readOnly: true,
     idempotent: true,
@@ -636,6 +710,12 @@ function resolveMeshTarget(methodName: string): { service: string; method: strin
       return { service: AAP_MESHCALL_SESSIONS_SERVICE, method: "run_command" };
     case AAP_METHODS.INTERACT:
       return { service: AAP_MESHCALL_SESSIONS_SERVICE, method: "interact" };
+    case AAP_METHODS.GET_COMMANDS:
+      return { service: AAP_MESHCALL_SESSIONS_SERVICE, method: "get_commands" };
+    case AAP_METHODS.GET_SLOTS:
+      return { service: AAP_MESHCALL_SESSIONS_SERVICE, method: "get_slots" };
+    case AAP_METHODS.WATCH_SLOTS:
+      return { service: AAP_MESHCALL_SESSIONS_SERVICE, method: "watch_slots" };
     case AAP_METHODS.GET_SLOT:
       return { service: AAP_MESHCALL_SESSIONS_SERVICE, method: "get_slot" };
     case AAP_METHODS.WATCH_SLOT:

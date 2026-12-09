@@ -115,6 +115,9 @@ async function main() {
         engine.closeInteraction(session_id, interaction_id);
         return { resolved: true };
       },
+      getCommands: async ({ session_id }) => ({ commands: engine.getCommands(session_id) }),
+      getSlots: async ({ session_id, kinds }) => ({ slots: engine.getSlots(session_id, kinds) }),
+      watchSlots: ({ session_id, kinds }, ctx) => engine.watchSlots(session_id, kinds, ctx.signal),
       getSlot: async ({ session_id, slot_id, max_turns }) => engine.getSlotSnapshot(session_id, slot_id, max_turns),
       watchSlot: ({ session_id, slot_id, max_turns }, ctx) =>
         engine.watchSlot(session_id, slot_id, max_turns, ctx.signal),

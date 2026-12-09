@@ -14,6 +14,7 @@ import {
   killChildProcessTree,
   mapAcpLikeErrorToAapError,
   mapElicitationFields,
+  mapElicitationInputToContent,
   normalizeCommandName,
   resolveWindowsCmdShimToJs,
   resolveWindowsSpawnCommand,
@@ -78,6 +79,92 @@ describe("@anywhere-labs/aap/adapters shared primitives", () => {
     assert.equal(fields.find((f) => f.id === "confirm")?.input.type, "single_select");
     assert.equal(fields.find((f) => f.id === "note")?.input.type, "text");
     assert.equal((fields.find((f) => f.id === "note")?.input as { default_value?: string }).default_value, "hello");
+  });
+
+  it("mapElicitationFields & mapElicitationInputToContent support titled oneOf/anyOf enums and paired _other fields", () => {
+    const schema = {
+      type: "object",
+      properties: {
+        q1: {
+          type: "string",
+          title: "Q1: Choose one option",
+          oneOf: [
+            { const: "1", title: "Alpha" },
+            { const: "2", title: "Beta" },
+          ],
+        },
+        q1_other: {
+          type: "string",
+          title: "Other",
+          description: "Optional free-form answer to: Q1: Choose one option",
+        },
+        q2: {
+          type: "array",
+          title: "Q2: Choose options",
+          items: {
+            anyOf: [
+              { const: "1", title: "Red" },
+              { const: "2", title: "Blue" },
+            ],
+          },
+        },
+        q2_other: {
+          type: "string",
+          title: "Other",
+          description: "Optional free-form answer to: Q2: Choose options",
+        },
+        ok: { type: "boolean", title: "Confirm?" },
+      },
+    };
+
+    const fields = mapElicitationFields(schema);
+    // Paired *_other properties fold into allow_custom on q1 & q2 instead of extra wizard steps.
+    assert.deepEqual(fields.map((f) => f.id), ["q1", "q2", "ok"]);
+    assert.deepEqual(fields[0]?.input, {
+      type: "single_select",
+      options: [
+        { value: "1", label: "Alpha" },
+        { value: "2", label: "Beta" },
+      ],
+      allow_custom: true,
+    });
+    assert.deepEqual(fields[1]?.input, {
+      type: "multi_select",
+      options: [
+        { value: "1", label: "Red" },
+        { value: "2", label: "Blue" },
+      ],
+      allow_custom: true,
+    });
+
+    // Standard enum selection + mixed multi-select with custom "Other" text + boolean coercion.
+    assert.deepEqual(
+      mapElicitationInputToContent(schema, {
+        q1: "2",
+        q2: ["1", "Purple"],
+        ok: "true",
+      }),
+      {
+        q1: "2",
+        q2: ["1"],
+        q2_other: "Purple",
+        ok: true,
+      },
+    );
+
+    // Custom single-select text routes strictly to q1_other (without invalid enum q1).
+    assert.deepEqual(
+      mapElicitationInputToContent(schema, {
+        q1: "Something custom",
+        q2: ["Only custom"],
+        ok: "false",
+      }),
+      {
+        q1_other: "Something custom",
+        q2_other: "Only custom",
+        ok: false,
+      },
+    );
   });
 
   it("mapAcpLikeErrorToAapError and classifyAcpLikeDomainError cover -32601, thread_active_writer, and quota", () => {

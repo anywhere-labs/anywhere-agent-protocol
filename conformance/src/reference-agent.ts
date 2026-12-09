@@ -10,6 +10,7 @@ import {
   type AgentsWatchEvent,
   type AuthenticateResult,
   type CallOptions,
+  type Command,
   type CommandInvocation,
   type ContentPart,
   type CreateSessionRequest,
@@ -23,7 +24,10 @@ import {
   type SendResult,
   type Session,
   type SessionsWatchEvent,
+  type SlotKind,
   type SlotSnapshot,
+  type SlotSummary,
+  type SlotsWatchEvent,
   type SlotWatchEvent,
   type Snapshot,
   type TimelineSlice,
@@ -154,16 +158,31 @@ export class ReferenceAapAgent implements AapHandler {
   }
 
   async getSessions(
-    params: { agent?: string; cwd?: string; cursor?: string; limit?: number },
+    params: { agent?: string; cwd?: string; cursor?: string; limit?: number; summary_only?: boolean },
     _ctx: CallOptions,
   ) {
     return {
-      sessions: this.engine.listSessions({ agent: params.agent, cwd: params.cwd, limit: params.limit }),
+      sessions: this.engine.listSessions({
+        agent: params.agent,
+        cwd: params.cwd,
+        limit: params.limit,
+        ...(params.summary_only !== undefined ? { summaryOnly: params.summary_only } : {}),
+      }),
     };
   }
 
-  watchSessions(params: { agent?: string; cwd?: string }, ctx: CallOptions): AsyncIterable<SessionsWatchEvent> {
-    return this.engine.watchSessions(params, ctx.signal);
+  watchSessions(
+    params: { agent?: string; cwd?: string; summary_only?: boolean },
+    ctx: CallOptions,
+  ): AsyncIterable<SessionsWatchEvent> {
+    return this.engine.watchSessions(
+      {
+        agent: params.agent,
+        cwd: params.cwd,
+        ...(params.summary_only !== undefined ? { summaryOnly: params.summary_only } : {}),
+      },
+      ctx.signal,
+    );
   }
 
   async getSession(params: { session_id: ID }, _ctx: CallOptions) {
@@ -288,8 +307,14 @@ export class ReferenceAapAgent implements AapHandler {
     throw new AapError("invalid_argument", `Unknown action: ${params.action_id}`);
   }
 
-  async getSnapshot(params: { session_id: ID; max_turns?: number }, _ctx: CallOptions): Promise<Snapshot> {
-    return this.engine.getSnapshot(params.session_id, params.max_turns);
+  async getSnapshot(
+    params: { session_id: ID; max_turns?: number; include_commands?: boolean; slot_kinds?: SlotKind[] },
+    _ctx: CallOptions,
+  ): Promise<Snapshot> {
+    return this.engine.getSnapshot(params.session_id, params.max_turns, {
+      ...(params.include_commands !== undefined ? { includeCommands: params.include_commands } : {}),
+      ...(params.slot_kinds !== undefined ? { slotKinds: params.slot_kinds } : {}),
+    });
   }
 
   async getTimeline(
@@ -299,8 +324,14 @@ export class ReferenceAapAgent implements AapHandler {
     return this.engine.getTimeline(params);
   }
 
-  watchSession(params: { session_id: ID; max_turns?: number }, ctx: CallOptions): AsyncIterable<WatchEvent> {
-    return this.engine.watchSession(params.session_id, params.max_turns, ctx.signal);
+  watchSession(
+    params: { session_id: ID; max_turns?: number; include_commands?: boolean; slot_kinds?: SlotKind[] },
+    ctx: CallOptions,
+  ): AsyncIterable<WatchEvent> {
+    return this.engine.watchSession(params.session_id, params.max_turns, ctx.signal, {
+      ...(params.include_commands !== undefined ? { includeCommands: params.include_commands } : {}),
+      ...(params.slot_kinds !== undefined ? { slotKinds: params.slot_kinds } : {}),
+    });
   }
 
   async send(
@@ -552,6 +583,21 @@ export class ReferenceAapAgent implements AapHandler {
     }
     this.engine.closeInteraction(params.session_id, params.interaction_id);
     return { resolved: true };
+  }
+
+  async getCommands(params: { session_id: ID }, _ctx: CallOptions): Promise<{ commands: Command[] }> {
+    return { commands: this.engine.getCommands(params.session_id) };
+  }
+
+  async getSlots(params: { session_id: ID; kinds?: SlotKind[] }, _ctx: CallOptions): Promise<{ slots: SlotSummary[] }> {
+    return { slots: this.engine.getSlots(params.session_id, params.kinds) };
+  }
+
+  watchSlots(
+    params: { session_id: ID; kinds?: SlotKind[] },
+    ctx: CallOptions,
+  ): AsyncIterable<SlotsWatchEvent> {
+    return this.engine.watchSlots(params.session_id, params.kinds, ctx.signal);
   }
 
   async getSlot(params: { session_id: ID; slot_id: ID; max_turns?: number }, _ctx: CallOptions): Promise<SlotSnapshot> {

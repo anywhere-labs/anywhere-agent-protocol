@@ -26,8 +26,10 @@ import {
   type Session,
   type SessionAction,
   type SessionsWatchEvent,
+  type SlotKind,
   type SlotSnapshot,
   type SlotSummary,
+  type SlotsWatchEvent,
   type SlotWatchEvent,
   type Snapshot,
   type TimelineItem,
@@ -35,7 +37,12 @@ import {
   type Turn,
   type WatchEvent,
 } from "@anywhere-labs/aap";
-import { formatSlashCommandLine } from "@anywhere-labs/aap/adapters";
+import {
+  formatSlashCommandLine,
+  mapElicitationFields,
+  mapElicitationInputToContent,
+  type ElicitationRequestedSchema,
+} from "@anywhere-labs/aap/adapters";
 
 import {
   CODEX_LOCKED_REASON,
@@ -428,17 +435,50 @@ export class CodexAdapter implements AapHandler {
           ],
         };
       } else {
-        interaction = {
-          ...base,
-          role: "permission",
-          title: `${String(p.serverName ?? "An MCP server")} asks for input`,
-          ...(p.message ? { summary: String(p.message) } : {}),
-          actions: [
-            ...(p.url ? [{ id: "open", kind: "open_url" as const, label: "Open", url: String(p.url) }] : []),
-            { id: "accept", kind: "button", label: "Continue", tone: "accent" },
-            { id: "decline", kind: "button", label: "Decline", tone: "danger" },
-          ],
-        };
+        const serverName = String(p.serverName ?? "An MCP server");
+        const message = typeof p.message === "string" && p.message.trim() ? p.message : `${serverName} asks for input`;
+        const isUrlMode = p.mode === "url" || (!p.requestedSchema && typeof p.url === "string" && p.url.length > 0);
+        if (isUrlMode && typeof p.url === "string" && p.url.length > 0) {
+          interaction = {
+            ...base,
+            role: "external_action",
+            title: message,
+            ...(p.serverName ? { summary: `MCP server: ${serverName}` } : {}),
+            actions: [
+              { id: "accept", kind: "open_url", label: "Open & Authorize", url: String(p.url), confirm_label: "Done" },
+              { id: "decline", kind: "button", label: "Decline", tone: "danger" },
+            ],
+          };
+        } else {
+          const requestedSchema =
+            p.requestedSchema && typeof p.requestedSchema === "object"
+              ? (p.requestedSchema as ElicitationRequestedSchema)
+              : undefined;
+          const fields = mapElicitationFields(requestedSchema);
+          if (fields.length > 0) {
+            interaction = {
+              ...base,
+              role: "question",
+              title: message,
+              ...(p.serverName ? { summary: `MCP server: ${serverName}` } : {}),
+              actions: [
+                { id: "accept", kind: "form", label: "Submit", fields, submit_label: "Submit" },
+                { id: "decline", kind: "button", label: "Decline" },
+              ],
+            };
+          } else {
+            interaction = {
+              ...base,
+              role: "permission",
+              title: `${serverName} asks for input`,
+              ...(p.message ? { summary: String(p.message) } : {}),
+              actions: [
+                { id: "accept", kind: "button", label: "Continue", tone: "accent" },
+                { id: "decline", kind: "button", label: "Decline", tone: "danger" },
+              ],
+            };
+          }
+        }
       }
       this.pending.set(id, { sessionId: st.id, method, params: p, resolve });
       this.engine.putInteraction(st.id, interaction);
@@ -486,8 +526,18 @@ export class CodexAdapter implements AapHandler {
         result = { answers };
         break;
       }
-      default:
-        result = { action: action === "accept" ? "accept" : "decline", content: null, _meta: null };
+      default: {
+        if (action === "accept") {
+          const requestedSchema =
+            pending.params.requestedSchema && typeof pending.params.requestedSchema === "object"
+              ? (pending.params.requestedSchema as ElicitationRequestedSchema)
+              : undefined;
+          const content = requestedSchema ? mapElicitationInputToContent(requestedSchema, params.input) : null;
+          result = { action: "accept", content, _meta: null };
+        } else {
+          result = { action: "decline", content: null, _meta: null };
+        }
+      }
     }
     // First responder wins: throws `interaction_closed` if someone else answered meanwhile.
     this.engine.closeInteraction(st.id, params.interaction_id);
@@ -545,6 +595,22 @@ export class CodexAdapter implements AapHandler {
   protected onNotification = (method: string, params: unknown): void => {
     if (typeof params !== "object" || params === null) return;
     const p = params as Record<string, any>;
+    if (method === "mcpServer/elicitation/complete" || method === "elicitation/complete") {
+      const elicId = typeof p.elicitationId === "string" ? p.elicitationId : undefined;
+      if (!elicId) return;
+      for (const [id, pending] of [...this.pending.entries()]) {
+        if (pending.method !== "mcpServer/elicitation/request") continue;
+        if (pending.params.elicitationId !== elicId) continue;
+        this.pending.delete(id);
+        try {
+          this.engine.closeInteraction(pending.sessionId, id);
+        } catch {
+          // Already closed.
+        }
+        pending.resolve({ action: "accept", content: null, _meta: null });
+      }
+      return;
+    }
     const st = this.stateByThread(p.threadId ?? p.turn?.threadId);
     if (!st) return;
     switch (method) {
@@ -1126,7 +1192,7 @@ export class CodexAdapter implements AapHandler {
   }
 
   async getSessions(
-    params: { agent?: string; cwd?: string; cursor?: string; limit?: number },
+    params: { agent?: string; cwd?: string; cursor?: string; limit?: number; summary_only?: boolean },
     _ctx: CallOptions,
   ): Promise<{ sessions: Session[]; next_cursor?: string }> {
     await this.refreshSessions().catch(() => undefined);
@@ -1135,14 +1201,22 @@ export class CodexAdapter implements AapHandler {
         ...(params.agent ? { agent: params.agent } : {}),
         ...(params.cwd ? { cwd: canonicalCwd(params.cwd) } : {}),
         ...(params.limit !== undefined ? { limit: params.limit } : {}),
+        ...(params.summary_only !== undefined ? { summaryOnly: params.summary_only } : {}),
       }),
     };
   }
 
-  async *watchSessions(params: { agent?: string; cwd?: string }, ctx: CallOptions): AsyncIterable<SessionsWatchEvent> {
+  async *watchSessions(
+    params: { agent?: string; cwd?: string; summary_only?: boolean },
+    ctx: CallOptions,
+  ): AsyncIterable<SessionsWatchEvent> {
     await this.refreshSessions().catch(() => undefined);
     yield* this.engine.watchSessions(
-      { ...(params.agent ? { agent: params.agent } : {}), ...(params.cwd ? { cwd: canonicalCwd(params.cwd) } : {}) },
+      {
+        ...(params.agent ? { agent: params.agent } : {}),
+        ...(params.cwd ? { cwd: canonicalCwd(params.cwd) } : {}),
+        ...(params.summary_only !== undefined ? { summaryOnly: params.summary_only } : {}),
+      },
       ctx.signal,
     );
   }
@@ -1472,10 +1546,16 @@ export class CodexAdapter implements AapHandler {
     return { session: this.engine.getSession(st.id) };
   }
 
-  async getSnapshot(params: { session_id: ID; max_turns?: number }, _ctx: CallOptions): Promise<Snapshot> {
+  async getSnapshot(
+    params: { session_id: ID; max_turns?: number; include_commands?: boolean; slot_kinds?: SlotKind[] },
+    _ctx: CallOptions,
+  ): Promise<Snapshot> {
     const st = await this.resolveState(params.session_id);
     await this.ensureHydrated(st);
-    return this.engine.getSnapshot(st.id, params.max_turns ?? 50);
+    return this.engine.getSnapshot(st.id, params.max_turns ?? 50, {
+      ...(params.include_commands !== undefined ? { includeCommands: params.include_commands } : {}),
+      ...(params.slot_kinds !== undefined ? { slotKinds: params.slot_kinds } : {}),
+    });
   }
 
   async getTimeline(
@@ -1493,7 +1573,10 @@ export class CodexAdapter implements AapHandler {
     });
   }
 
-  async *watchSession(params: { session_id: ID; max_turns?: number }, ctx: CallOptions): AsyncIterable<WatchEvent> {
+  async *watchSession(
+    params: { session_id: ID; max_turns?: number; include_commands?: boolean; slot_kinds?: SlotKind[] },
+    ctx: CallOptions,
+  ): AsyncIterable<WatchEvent> {
     const st = await this.resolveState(params.session_id);
     const alreadyHydrated = st.hydration !== null;
     await this.ensureHydrated(st);
@@ -1506,7 +1589,31 @@ export class CodexAdapter implements AapHandler {
         });
       }
     }
-    yield* this.engine.watchSession(st.id, params.max_turns ?? 50, ctx.signal);
+    yield* this.engine.watchSession(st.id, params.max_turns ?? 50, ctx.signal, {
+      ...(params.include_commands !== undefined ? { includeCommands: params.include_commands } : {}),
+      ...(params.slot_kinds !== undefined ? { slotKinds: params.slot_kinds } : {}),
+    });
+  }
+
+  async getCommands(params: { session_id: ID }, _ctx: CallOptions): Promise<{ commands: Command[] }> {
+    const st = await this.resolveState(params.session_id);
+    await this.ensureHydrated(st);
+    return { commands: this.engine.getCommands(st.id) };
+  }
+
+  async getSlots(params: { session_id: ID; kinds?: SlotKind[] }, _ctx: CallOptions): Promise<{ slots: SlotSummary[] }> {
+    const st = await this.resolveState(params.session_id);
+    await this.ensureHydrated(st);
+    return { slots: this.engine.getSlots(st.id, params.kinds) };
+  }
+
+  async *watchSlots(
+    params: { session_id: ID; kinds?: SlotKind[] },
+    ctx: CallOptions,
+  ): AsyncIterable<SlotsWatchEvent> {
+    const st = await this.resolveState(params.session_id);
+    await this.ensureHydrated(st);
+    yield* this.engine.watchSlots(st.id, params.kinds, ctx.signal);
   }
 
   async getSlot(params: { session_id: ID; slot_id: ID; max_turns?: number }, _ctx: CallOptions): Promise<SlotSnapshot> {

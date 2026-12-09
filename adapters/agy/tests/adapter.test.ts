@@ -1374,4 +1374,577 @@ describe("AgyAgentAdapter — Local Permissions presets & settings.json sync", (
       [],
     ]);
   });
+
+  it("advertises elicitation capabilities and converts agy ask_question elicitation/create into interactive form with _other round-trip", async () => {
+    const { adapter, fake, cwd } = await setup();
+    const peer = fake.peerFor("antigravity-cli");
+    const initCall = peer.requests.find((c) => c.method === "initialize");
+    assert.ok(initCall);
+    const caps = (initCall.params as { clientCapabilities?: { elicitation?: { form?: unknown; url?: unknown } } })
+      ?.clientCapabilities;
+    assert.ok(caps?.elicitation?.form, "initialize must advertise clientCapabilities.elicitation.form");
+    assert.ok(caps?.elicitation?.url, "initialize must advertise clientCapabilities.elicitation.url");
+
+    const created = await adapter.createSession({ agent: "antigravity", cwd }, ctx);
+    const sid = created.session.id;
+
+    // Trigger a live agy ask_question elicitation/create reverse request.
+    const elicPromise = peer.requestFromAgent(
+      "elicitation/create",
+      {
+        sessionId: sid,
+        toolCallId: "call_ask_1",
+        mode: "form",
+        message: "The agent has 2 questions.",
+        requestedSchema: {
+          type: "object",
+          properties: {
+            q1: {
+              type: "string",
+              title: "Choose mode",
+              oneOf: [
+                { const: "1", title: "Fast" },
+                { const: "2", title: "Safe" },
+              ],
+            },
+            q1_other: {
+              type: "string",
+              title: "Other",
+              description: "Optional free-form answer",
+            },
+            q2: {
+              type: "array",
+              title: "Pick targets",
+              items: {
+                anyOf: [
+                  { const: "1", title: "Web" },
+                  { const: "2", title: "Desktop" },
+                ],
+              },
+            },
+            q2_other: {
+              type: "string",
+              title: "Other",
+              description: "Optional free-form answer",
+            },
+          },
+        },
+      },
+    );
+
+    const snap = await adapter.getSnapshot({ session_id: sid }, ctx);
+    assert.equal(snap.interactions.length, 1);
+    const inter = snap.interactions[0]!;
+    assert.equal(inter.role, "question");
+    assert.equal(inter.item_id, "call_ask_1");
+    const formAct = inter.actions.find((a) => a.kind === "form");
+    assert.ok(formAct && formAct.kind === "form");
+    assert.deepEqual(formAct.fields.map((f) => f.id), ["q1", "q2"]);
+    assert.equal(formAct.fields[0]?.input.type, "single_select");
+    assert.equal(formAct.fields[1]?.input.type, "multi_select");
+
+    await adapter.interact(
+      {
+        session_id: sid,
+        interaction_id: inter.id,
+        action_id: "accept",
+        input: { q1: "Custom mode", q2: ["2", "iOS"] },
+      },
+      ctx,
+    );
+
+    const rpcResp = await elicPromise;
+    assert.deepEqual(rpcResp, {
+      action: "accept",
+      content: {
+        q1_other: "Custom mode",
+        q2: ["2"],
+        q2_other: "iOS",
+      },
+    });
+
+    // URL-mode elicitation auto-closes when agy sends elicitation/complete notification
+    const urlElicPromise = peer.requestFromAgent("elicitation/create", {
+      sessionId: sid,
+      elicitationId: "elic_url_agy_1",
+      mode: "url",
+      url: "https://example.com/oauth",
+      message: "Authorize external account",
+    });
+    const urlSnap = await adapter.getSnapshot({ session_id: sid }, ctx);
+    assert.equal(urlSnap.interactions.length, 1);
+    assert.equal(urlSnap.interactions[0]?.role, "external_action");
+    peer.notify("elicitation/complete", { elicitationId: "elic_url_agy_1" });
+    assert.deepEqual(await urlElicPromise, { action: "accept" });
+    assert.equal((await adapter.getSnapshot({ session_id: sid }, ctx)).interactions.length, 0);
+  });
+});
+
+describe("AgyAgentAdapter — fast routing, lazy brain slots & subagent turn placement", () => {
+  const createSummariesDb = (
+    geminiDir: string,
+    dir: string,
+    rows: Array<{ id: string; appDataDir: string; title?: string; updatedAt: string; stepCount?: number }>,
+    parents: Array<{ childId: string; parentId: string }> = [],
+  ): void => {
+    mkdirSync(path.join(geminiDir, dir), { recursive: true });
+    const db = new DatabaseSync(path.join(geminiDir, dir, "conversation_summaries.db"));
+    db.exec(`
+      CREATE TABLE conversation_summaries (
+        conversation_id text PRIMARY KEY, title text NOT NULL DEFAULT '', preview text NOT NULL DEFAULT '',
+        step_count integer NOT NULL DEFAULT 0, last_modified_time datetime NOT NULL,
+        workspace_uris text NOT NULL, status text NOT NULL DEFAULT '', source text NOT NULL DEFAULT '',
+        project_id text NOT NULL DEFAULT '', agent_name text NOT NULL DEFAULT '',
+        parent_conversation_id text NOT NULL DEFAULT '', nesting_depth integer NOT NULL DEFAULT 0,
+        battle_id text NOT NULL DEFAULT '', winning_conversation_id text NOT NULL DEFAULT '',
+        not_fully_idle numeric NOT NULL DEFAULT false, killed numeric NOT NULL DEFAULT false,
+        last_user_input_time datetime NOT NULL, last_user_input_step_index integer NOT NULL DEFAULT -1,
+        app_data_dir text NOT NULL DEFAULT '', raw_summary blob, group_id text NOT NULL DEFAULT ''
+      );
+      CREATE TABLE conversation_parents (
+        conversation_id text PRIMARY KEY,
+        parent_id text NOT NULL
+      );
+    `);
+    const insertSummary = db.prepare(
+      `INSERT INTO conversation_summaries
+         (conversation_id, title, step_count, last_modified_time, workspace_uris, last_user_input_time, app_data_dir)
+       VALUES (?, ?, ?, ?, '["file:///tmp"]', ?, ?)`,
+    );
+    for (const r of rows) {
+      insertSummary.run(r.id, r.title ?? "", r.stepCount ?? 5, r.updatedAt, r.updatedAt, r.appDataDir);
+    }
+    const insertParent = db.prepare(`INSERT INTO conversation_parents (conversation_id, parent_id) VALUES (?, ?)`);
+    for (const p of parents) {
+      insertParent.run(p.childId, p.parentId);
+    }
+    db.close();
+  };
+
+  it("trusts the real conversation file directory over cross-dir synced summary copies and avoids wrong-worker session/load", async () => {
+    const root = mkdtempSync(path.join(os.tmpdir(), "agy-sync-dir-"));
+    const geminiDir = path.join(root, "gemini");
+    const cwd = path.join(root, "cwd");
+    mkdirSync(cwd, { recursive: true });
+
+    const cliSessionId = "9536194f-3fea-4e59-b901-0640f6e886fe";
+    const appSessionId = "59640c02-71aa-404d-9b93-250abbdf716a";
+    mkdirSync(path.join(geminiDir, "antigravity-cli", "conversations"), { recursive: true });
+    mkdirSync(path.join(geminiDir, "antigravity", "conversations"), { recursive: true });
+    writeFileSync(path.join(geminiDir, "antigravity-cli", "conversations", `${cliSessionId}.db`), "cli-db");
+    writeFileSync(path.join(geminiDir, "antigravity", "conversations", `${appSessionId}.db`), "app-db");
+
+    // Antigravity Desktop syncs CLI summaries into `antigravity/conversation_summaries.db` while
+    // stamping `app_data_dir = "antigravity"`, blanking `title`, and writing a newer sync timestamp.
+    createSummariesDb(geminiDir, "antigravity-cli", [
+      { id: cliSessionId, appDataDir: "antigravity-cli", title: "CLI Chat Title", updatedAt: "2026-12-09 09:16:20+00:00" },
+      { id: appSessionId, appDataDir: "antigravity", title: "Desktop Chat", updatedAt: "2026-12-09 08:31:11+00:00" },
+    ]);
+    createSummariesDb(geminiDir, "antigravity", [
+      { id: cliSessionId, appDataDir: "antigravity", title: "", updatedAt: "2026-12-09 09:16:37+00:00" },
+      { id: appSessionId, appDataDir: "antigravity", title: "Desktop Chat", updatedAt: "2026-12-09 08:31:18+00:00" },
+    ]);
+
+    const fake = new FakeAgy();
+    const adapter = await AgyAgentAdapter.connect({
+      geminiDir,
+      defaultCwd: cwd,
+      cliRunner: makeCli(),
+      spawner: fake.spawner,
+    });
+    try {
+      await waitFor(() => fake.peers.length, (n) => n === 2, "secondary worker pre-warmed");
+      const cliPeer = fake.peerFor("antigravity-cli");
+      const appPeer = fake.peerFor("antigravity");
+
+      cliPeer.on("session/load", (p) => {
+        cliPeer.update(String(p.sessionId), { sessionUpdate: "user_message_chunk", content: { type: "text", text: "hi" } });
+        cliPeer.update(String(p.sessionId), { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "hello" } });
+        return { cwd };
+      });
+      appPeer.on("session/load", () => {
+        throw new FakeRpcError(-32603, "trajectory not found in antigravity store");
+      });
+
+      const listed = await adapter.getSessions({}, ctx);
+      const cliListed = listed.sessions.find((s) => s.id === cliSessionId);
+      assert.ok(cliListed);
+      assert.equal(cliListed.ext?.["agy/app_data_dir"], "antigravity-cli");
+      assert.equal(cliListed.title, "CLI Chat Title");
+
+      const snap = await adapter.getSnapshot({ session_id: cliSessionId }, ctx);
+      assert.equal(snap.session.ext?.["agy/app_data_dir"], "antigravity-cli");
+      assert.equal(snap.turns.length, 1);
+      assert.equal(appPeer.requestsOf("session/load").length, 0, "must never stall calling session/load on the wrong worker");
+      assert.equal(cliPeer.requestsOf("session/load").length, 1);
+    } finally {
+      await adapter.close();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("skips session/load for orphaned summaries missing a conversation file on disk and hydrates from transcript immediately", async () => {
+    const { adapter, fake, geminiDir } = await setup();
+    const otherId = "11111111-1111-1111-1111-111111111111";
+    const orphanId = "b2650ff0-ee1d-45da-b952-5c3c65770d0a";
+    mkdirSync(path.join(geminiDir, "antigravity-cli", "conversations"), { recursive: true });
+    writeFileSync(path.join(geminiDir, "antigravity-cli", "conversations", `${otherId}.db`), "real-db");
+    createSummariesDb(geminiDir, "antigravity-cli", [
+      { id: orphanId, appDataDir: "antigravity-cli", title: "Orphaned smoke", updatedAt: "2026-12-08 04:00:11+00:00" },
+    ]);
+    const logDir = path.join(geminiDir, "antigravity-cli", "brain", orphanId, ".system_generated", "logs");
+    mkdirSync(logDir, { recursive: true });
+    writeFileSync(
+      path.join(logDir, "transcript.jsonl"),
+      [
+        JSON.stringify({ step_index: 0, type: "USER_INPUT", content: "hello orphan" }),
+        JSON.stringify({ step_index: 1, type: "PLANNER_RESPONSE", response: "recovered from transcript" }),
+      ].join("\n"),
+    );
+
+    const peer = fake.peerFor("antigravity-cli");
+    await adapter.getSessions({}, ctx);
+    const snap = await adapter.getSnapshot({ session_id: orphanId }, ctx);
+    assert.equal(peer.requestsOf("session/load").length, 0, "must skip session/load when trajectory file is absent on disk");
+    assert.equal(snap.session.ext?.["agy/hydrated_from"], "transcript");
+    assert.equal(snap.turns.length, 1);
+  });
+
+  it("places subagent slot_refs in their actual parent turns before the final message, never piles unmatched subagents onto the last turn, and lazily hydrates slot bodies on getSlot", async () => {
+    const { adapter, fake, geminiDir, cwd } = await setup();
+    const sessionId = "cc243727-5e6f-45d8-99a4-1abe4195d09e";
+    const childA = "306965e7-7434-42ff-9829-e5d7ea25c196";
+    const childB = "aeee99b5-0015-4ebe-8465-bde869b6fbb9";
+    const orphanChild = "deadbeef-0000-4000-8000-000000000001";
+    const ts = "2026-12-05T13:52:21Z";
+
+    mkdirSync(path.join(geminiDir, "antigravity-cli", "conversations"), { recursive: true });
+    writeFileSync(path.join(geminiDir, "antigravity-cli", "conversations", `${sessionId}.db`), "stub");
+    createSummariesDb(
+      geminiDir,
+      "antigravity-cli",
+      [{ id: sessionId, appDataDir: "antigravity-cli", title: "Subagent placement", updatedAt: "2026-12-05 13:52:21+00:00" }],
+      [
+        { childId: childA, parentId: sessionId },
+        { childId: childB, parentId: sessionId },
+        { childId: orphanChild, parentId: sessionId },
+      ],
+    );
+
+    const brainDir = path.join(geminiDir, "antigravity-cli", "brain", sessionId);
+    mkdirSync(path.join(brainDir, ".system_generated", "logs"), { recursive: true });
+    mkdirSync(path.join(brainDir, ".system_generated", "tasks"), { recursive: true });
+    writeFileSync(path.join(brainDir, "plan.md"), "# Plan\n\nline 2\n");
+    writeFileSync(path.join(brainDir, ".system_generated", "tasks", "task-1.log"), "build ok\n");
+
+    const childALogDir = path.join(geminiDir, "antigravity-cli", "brain", childA, ".system_generated", "logs");
+    mkdirSync(childALogDir, { recursive: true });
+    writeFileSync(
+      path.join(childALogDir, "transcript.jsonl"),
+      [
+        JSON.stringify({ step_index: 0, type: "USER_INPUT", content: "audit security", created_at: ts }),
+        JSON.stringify({ step_index: 1, type: "PLANNER_RESPONSE", response: "security looks solid", created_at: ts }),
+      ].join("\n"),
+    );
+
+    writeFileSync(
+      path.join(brainDir, ".system_generated", "logs", "transcript.jsonl"),
+      [
+        JSON.stringify({ step_index: 1, type: "USER_INPUT", created_at: ts, content: "<USER_REQUEST>\n先开始吧\n</USER_REQUEST>" }),
+        JSON.stringify({
+          step_index: 2,
+          type: "PLANNER_RESPONSE",
+          created_at: ts,
+          tool_calls: [{ name: "invoke_subagent", args: { Role: "\"Security Auditor\"", TypeName: "\"self\"" } }],
+        }),
+        JSON.stringify({ step_index: 3, type: "GENERIC", created_at: ts, content: `{"conversationId":"${childA}"}` }),
+        JSON.stringify({ step_index: 4, type: "PLANNER_RESPONSE", created_at: ts, response: "已启动安全审计。" }),
+        JSON.stringify({ step_index: 5, type: "USER_INPUT", created_at: ts, content: "<USER_REQUEST>\n继续下一步\n</USER_REQUEST>" }),
+        JSON.stringify({
+          step_index: 6,
+          type: "PLANNER_RESPONSE",
+          created_at: ts,
+          tool_calls: [{ name: "invoke_subagent", args: { Role: "\"Hub Engineer\"", TypeName: "\"self\"" } }],
+        }),
+        JSON.stringify({ step_index: 7, type: "GENERIC", created_at: ts, content: `{"conversationId":"${childB}"}` }),
+        JSON.stringify({ step_index: 8, type: "PLANNER_RESPONSE", created_at: ts, response: "已启动 Hub 工程。" }),
+        JSON.stringify({ step_index: 9, type: "USER_INPUT", created_at: ts, content: "<USER_REQUEST>\n检查最终进度\n</USER_REQUEST>" }),
+        JSON.stringify({ step_index: 10, type: "PLANNER_RESPONSE", created_at: ts, response: "全部完成。" }),
+      ].join("\n") + "\n",
+    );
+
+    const peer = fake.peerFor("antigravity-cli");
+    peer.on("session/load", () => {
+      peer.update(sessionId, { sessionUpdate: "user_message_chunk", content: { type: "text", text: "先开始吧" } });
+      peer.update(sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "已启动安全审计。" } });
+      peer.update(sessionId, { sessionUpdate: "user_message_chunk", content: { type: "text", text: "继续下一步" } });
+      peer.update(sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "已启动 Hub 工程。" } });
+      peer.update(sessionId, { sessionUpdate: "user_message_chunk", content: { type: "text", text: "检查最终进度" } });
+      peer.update(sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "全部完成。" } });
+      return { sessionId, cwd };
+    });
+
+    const snap = await adapter.getSnapshot({ session_id: sessionId }, ctx);
+    assert.equal(snap.turns.length, 3);
+
+    // Turn 1 has childA BEFORE its concluding message
+    assert.deepEqual(
+      snap.turns[0]!.items.map((it) => it.type),
+      ["user", "slot_ref", "message"],
+    );
+    assert.equal(
+      snap.turns[0]!.items[1]!.type === "slot_ref" ? snap.turns[0]!.items[1]!.slot_id : "",
+      `subagent:${childA}`,
+    );
+
+    // Turn 2 has childB BEFORE its concluding message
+    assert.deepEqual(
+      snap.turns[1]!.items.map((it) => it.type),
+      ["user", "slot_ref", "message"],
+    );
+    assert.equal(
+      snap.turns[1]!.items[1]!.type === "slot_ref" ? snap.turns[1]!.items[1]!.slot_id : "",
+      `subagent:${childB}`,
+    );
+
+    // Turn 3 (last turn) has ZERO stray subagents — neither childA/childB nor orphanChild
+    assert.deepEqual(
+      snap.turns[2]!.items.map((it) => it.type),
+      ["user", "message"],
+    );
+
+    // Unmatched orphan remains in the slot panel without polluting the timeline
+    assert.ok(snap.slots.some((s) => s.id === `subagent:${orphanChild}`));
+    assert.equal(snap.slots.find((s) => s.id === `subagent:${childA}`)?.parent_turn_id, snap.turns[0]!.id);
+    assert.equal(snap.slots.find((s) => s.id === `subagent:${childB}`)?.parent_turn_id, snap.turns[1]!.id);
+
+    // Lazy getSlot hydrates document, log, and subagent bodies on demand while preserving parent_turn_id
+    const docSlot = await adapter.getSlot({ session_id: sessionId, slot_id: "artifact:plan.md" }, ctx);
+    assert.equal(docSlot.kind, "document");
+    assert.equal(docSlot.content, "# Plan\n\nline 2\n");
+
+    const logSlot = await adapter.getSlot({ session_id: sessionId, slot_id: "task:task-1" }, ctx);
+    assert.equal(logSlot.kind, "log");
+    assert.equal(logSlot.text, "build ok\n");
+
+    const subSlot = await adapter.getSlot({ session_id: sessionId, slot_id: `subagent:${childA}` }, ctx);
+    assert.equal(subSlot.kind, "timeline");
+    assert.equal(subSlot.turns.length, 1);
+    assert.equal(subSlot.slot.parent_turn_id, snap.turns[0]!.id);
+  });
+
+  it("createAppDataDir and setCreateAppDataDir route new sessions without hiding the other store", async () => {
+    const tmp = mkdtempSync(path.join(os.tmpdir(), "agy-create-dir-"));
+    const cwd = path.join(tmp, "work");
+    const geminiDir = path.join(tmp, "gemini");
+    mkdirSync(cwd, { recursive: true });
+    const existingCliId = "11111111-1111-4111-8111-111111111111";
+    mkdirSync(path.join(geminiDir, "antigravity-cli", "conversations"), { recursive: true });
+    writeFileSync(path.join(geminiDir, "antigravity-cli", "conversations", `${existingCliId}.db`), "cli-db");
+    createSummariesDb(geminiDir, "antigravity-cli", [
+      { id: existingCliId, appDataDir: "antigravity-cli", title: "Existing CLI chat", updatedAt: "2026-12-09 09:00:00+00:00" },
+    ]);
+
+    const fake = new FakeAgy();
+    const adapter = await AgyAgentAdapter.connect({
+      geminiDir,
+      defaultCwd: cwd,
+      createAppDataDir: DEFAULT_SECONDARY_APP_DATA_DIR,
+      spawner: fake.spawner,
+      cliRunner: makeCli(),
+    });
+    try {
+      const ctx = { signal: new AbortController().signal };
+      const { agents: initialAgents } = await adapter.getAgents({}, ctx);
+      assert.equal(initialAgents[0]!.ext?.["agy/create_app_data_dir"], DEFAULT_SECONDARY_APP_DATA_DIR);
+      assert.deepEqual(initialAgents[0]!.ext?.["agy/app_data_dirs"], ["antigravity-cli", DEFAULT_SECONDARY_APP_DATA_DIR]);
+
+      const createdDesktop = await adapter.createSession({ cwd, title: "Desktop chat" }, ctx);
+      assert.equal(createdDesktop.session.ext?.["agy/app_data_dir"], DEFAULT_SECONDARY_APP_DATA_DIR);
+      assert.equal(createdDesktop.session.actions?.some((a) => a.id === "compact_db"), false);
+      await assert.rejects(
+        () => adapter.runSessionAction({ session_id: createdDesktop.session.id, action_id: "compact_db" }, ctx),
+        /CLI app data directory \(antigravity-cli\)/,
+      );
+      const desktopPeer = fake.peerFor(DEFAULT_SECONDARY_APP_DATA_DIR);
+      assert.ok(desktopPeer.requestsOf("session/new").length >= 1);
+      desktopPeer.sessionListEntries.push({
+        sessionId: createdDesktop.session.id,
+        cwd,
+        title: "Desktop chat",
+      });
+
+      // Existing CLI history remains listed and openable even while new sessions go to Desktop dir.
+      const listed = await adapter.getSessions({}, ctx);
+      const listedIds = new Set(listed.sessions.map((s) => s.id));
+      assert.ok(listedIds.has(existingCliId));
+      assert.ok(listedIds.has(createdDesktop.session.id));
+
+      // Switching back to CLI takes effect immediately for the next session without restarting.
+      adapter.setCreateAppDataDir("antigravity-cli");
+      assert.equal(adapter.createAppDataDir, "antigravity-cli");
+      const { agents: updatedAgents } = await adapter.getAgents({}, ctx);
+      assert.equal(updatedAgents[0]!.ext?.["agy/create_app_data_dir"], "antigravity-cli");
+
+      const cliPeer = fake.peerFor("antigravity-cli");
+      cliPeer.on("session/new", (params) => ({
+        sessionId: "cli-sess-2",
+        cwd: params.cwd,
+      }));
+      const createdCli = await adapter.createSession({ cwd, title: "CLI chat" }, ctx);
+      assert.equal(createdCli.session.id, "cli-sess-2");
+      assert.equal(createdCli.session.ext?.["agy/app_data_dir"], "antigravity-cli");
+      assert.equal(createdCli.session.actions?.some((a) => a.id === "compact_db"), true);
+      assert.ok(cliPeer.requestsOf("session/new").length >= 1);
+    } finally {
+      await adapter.close();
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("primaryAppDataDir=antigravity keeps antigravity-cli as secondary and gates compact_db on CLI dir", async () => {
+    const tmp = mkdtempSync(path.join(os.tmpdir(), "agy-primary-desktop-"));
+    const cwd = path.join(tmp, "work");
+    const geminiDir = path.join(tmp, "gemini");
+    mkdirSync(cwd, { recursive: true });
+    const fake = new FakeAgy();
+    const adapter = await AgyAgentAdapter.connect({
+      geminiDir,
+      defaultCwd: cwd,
+      primaryAppDataDir: DEFAULT_SECONDARY_APP_DATA_DIR,
+      spawner: fake.spawner,
+      cliRunner: makeCli(),
+    });
+    try {
+      const ctx = { signal: new AbortController().signal };
+      const { agents } = await adapter.getAgents({}, ctx);
+      assert.deepEqual(agents[0]!.ext?.["agy/app_data_dirs"], [DEFAULT_SECONDARY_APP_DATA_DIR, "antigravity-cli"]);
+      const created = await adapter.createSession({ cwd }, ctx);
+      assert.equal(created.session.ext?.["agy/app_data_dir"], DEFAULT_SECONDARY_APP_DATA_DIR);
+      assert.equal(created.session.actions?.some((a) => a.id === "compact_db"), false);
+    } finally {
+      await adapter.close();
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("maps update_steps tool calls into the AAP todos checklist slot across live turns, session/load replay, and transcript fallback", async () => {
+    const { adapter, fake, geminiDir, cwd } = await setup();
+    const peer = fake.peerFor("antigravity-cli");
+
+    // 1. Live turn update_steps (including replacement and failed/skipped statuses)
+    const { session } = await adapter.createSession({ cwd }, ctx);
+    peer.on("session/prompt", () => {
+      peer.update(session.id, {
+        sessionUpdate: "tool_call",
+        toolCallId: "call_steps_1",
+        name: "update_steps",
+        title: "Run update_steps",
+        kind: "other",
+        status: "completed",
+        rawInput: {
+          steps: [
+            { status: "done", title: "Inspect repo" },
+            { status: "in_progress", title: "Wire checklist slot" },
+            { status: "pending", title: "Run verification" },
+          ],
+        },
+      });
+      peer.update(session.id, {
+        sessionUpdate: "tool_call",
+        toolCallId: "call_steps_2",
+        name: "update_steps",
+        title: "Run update_steps",
+        kind: "other",
+        status: "completed",
+        rawInput: {
+          steps: [
+            { status: "done", title: "Inspect repo" },
+            { status: "done", title: "Wire checklist slot" },
+            { status: "failed", title: "Run verification" },
+            { status: "skipped", title: "Optional follow-up" },
+          ],
+        },
+      });
+      peer.update(session.id, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Done." } });
+      return { stopReason: "end_turn" };
+    });
+
+    await adapter.send({ session_id: session.id, client_msg_id: "msg-steps-1", parts: [{ type: "text", text: "do work" }], delivery: "auto" }, ctx);
+    for (let i = 0; i < 40; i++) {
+      const snap = await adapter.getSnapshot({ session_id: session.id, slot_kinds: ["checklist"] }, ctx);
+      if (snap.session.status === "idle") break;
+      await new Promise((r) => setTimeout(r, 15));
+    }
+
+    const liveSnap = await adapter.getSnapshot({ session_id: session.id, slot_kinds: ["checklist"] }, ctx);
+    const todoSummary = liveSnap.slots.find((s) => s.id === "todos");
+    assert.ok(todoSummary, "expected todos checklist slot summary");
+    assert.equal(todoSummary.kind, "checklist");
+    assert.equal(todoSummary.summary, "2/4");
+    assert.equal(todoSummary.ext?.["aap/checklist_done"], 2);
+    assert.equal(todoSummary.ext?.["aap/checklist_total"], 4);
+    assert.equal(todoSummary.ext?.["aap/checklist_failed"], true);
+
+    const todoFull = await adapter.getSlot({ session_id: session.id, slot_id: "todos" }, ctx);
+    assert.equal(todoFull.kind, "checklist");
+    if (todoFull.kind === "checklist") {
+      assert.deepEqual(
+        todoFull.entries.map((e) => `${e.text}:${e.status}`),
+        [
+          "Inspect repo:completed",
+          "Wire checklist slot:completed",
+          "Run verification:failed",
+          "Optional follow-up:skipped",
+        ],
+      );
+    }
+
+    // 2. Transcript fallback (where `args.steps` is stored as a JSON-encoded string on disk)
+    const orphanId = "e2650ff0-ee1d-45da-b952-5c3c65770d99";
+    mkdirSync(path.join(geminiDir, "antigravity-cli", "conversations"), { recursive: true });
+    writeFileSync(path.join(geminiDir, "antigravity-cli", "conversations", "other-session.db"), "db");
+    createSummariesDb(geminiDir, "antigravity-cli", [
+      { id: orphanId, appDataDir: "antigravity-cli", title: "Transcript steps", updatedAt: "2026-12-09 10:00:00+00:00" },
+    ]);
+    const logDir = path.join(geminiDir, "antigravity-cli", "brain", orphanId, ".system_generated", "logs");
+    mkdirSync(logDir, { recursive: true });
+    writeFileSync(
+      path.join(logDir, "transcript.jsonl"),
+      [
+        JSON.stringify({ step_index: 0, type: "USER_INPUT", content: "build todo" }),
+        JSON.stringify({
+          step_index: 1,
+          type: "PLANNER_RESPONSE",
+          tool_calls: [
+            {
+              name: "update_steps",
+              args: {
+                steps: JSON.stringify([
+                  { status: "done", title: "Step A" },
+                  { status: "in_progress", title: "Step B" },
+                ]),
+              },
+            },
+          ],
+          response: "Working on Step B.",
+        }),
+      ].join("\n"),
+    );
+
+    await adapter.getSessions({}, ctx);
+    const fallbackSnap = await adapter.getSnapshot({ session_id: orphanId, slot_kinds: ["checklist"] }, ctx);
+    const fbTodo = fallbackSnap.slots.find((s) => s.id === "todos");
+    assert.ok(fbTodo, "expected todos checklist slot from transcript fallback");
+    assert.equal(fbTodo.summary, "1/2");
+    assert.equal(fbTodo.ext?.["aap/checklist_active"], "Step B");
+    const fbFull = await adapter.getSlot({ session_id: orphanId, slot_id: "todos" }, ctx);
+    assert.equal(fbFull.kind, "checklist");
+    if (fbFull.kind === "checklist") {
+      assert.deepEqual(
+        fbFull.entries.map((e) => `${e.text}:${e.status}`),
+        ["Step A:completed", "Step B:in_progress"],
+      );
+    }
+  });
 });

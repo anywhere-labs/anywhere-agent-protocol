@@ -32,8 +32,10 @@ import {
   type Session,
   type SessionAction,
   type SessionsWatchEvent,
+  type SlotKind,
   type SlotSnapshot,
   type SlotSummary,
+  type SlotsWatchEvent,
   type SlotWatchEvent,
   type Snapshot,
   type TimelineItem,
@@ -44,12 +46,17 @@ import {
 } from "@anywhere-labs/aap";
 import {
   isWindowsPosixShim,
+  mapElicitationFields,
+  mapElicitationInputToContent,
   normalizeCommandName,
   resolveWindowsCmdShimToJs,
   sanitizeChildEnv,
+  type ElicitationRequestedSchema,
 } from "@anywhere-labs/aap/adapters";
 import * as sdk from "@anthropic-ai/claude-agent-sdk";
 import type {
+  ElicitationRequest,
+  ElicitationResult,
   ModelInfo,
   PermissionMode,
   PermissionResult,
@@ -242,13 +249,21 @@ interface ToolRef {
 
 type TimelineSlot = SlotSummary & { kind: "timeline" };
 
-interface PendingInteraction {
-  sessionId: ID;
-  kind: "permission" | "question" | "plan";
-  input: Record<string, unknown>;
-  suggestions: PermissionUpdate[];
-  resolve: (result: PermissionResult) => void;
-}
+type PendingInteraction =
+  | {
+      sessionId: ID;
+      kind: "permission" | "question" | "plan";
+      input: Record<string, unknown>;
+      suggestions: PermissionUpdate[];
+      resolve: (result: PermissionResult) => void;
+    }
+  | {
+      sessionId: ID;
+      kind: "elicitation";
+      elicitationId?: string;
+      requestedSchema?: ElicitationRequestedSchema;
+      resolve: (result: ElicitationResult) => void;
+    };
 
 interface SessionState {
   id: ID;
@@ -1031,7 +1046,7 @@ export class ClaudeAgentAdapter implements AapHandler {
   // ── AapHandler: sessions ──────────────────────────────────────────────────────────────────────
 
   async getSessions(
-    params: { agent?: string; cwd?: string; cursor?: string; limit?: number },
+    params: { agent?: string; cwd?: string; cursor?: string; limit?: number; summary_only?: boolean },
     _ctx: CallOptions,
   ): Promise<{ sessions: Session[]; next_cursor?: string }> {
     await this.refreshSessions().catch(() => undefined);
@@ -1040,14 +1055,22 @@ export class ClaudeAgentAdapter implements AapHandler {
         ...(params.agent ? { agent: params.agent } : {}),
         ...(params.cwd ? { cwd: canonicalCwd(params.cwd) } : {}),
         ...(params.limit !== undefined ? { limit: params.limit } : {}),
+        ...(params.summary_only !== undefined ? { summaryOnly: params.summary_only } : {}),
       }),
     };
   }
 
-  async *watchSessions(params: { agent?: string; cwd?: string }, ctx: CallOptions): AsyncIterable<SessionsWatchEvent> {
+  async *watchSessions(
+    params: { agent?: string; cwd?: string; summary_only?: boolean },
+    ctx: CallOptions,
+  ): AsyncIterable<SessionsWatchEvent> {
     await this.refreshSessions().catch(() => undefined);
     yield* this.engine.watchSessions(
-      { ...(params.agent ? { agent: params.agent } : {}), ...(params.cwd ? { cwd: canonicalCwd(params.cwd) } : {}) },
+      {
+        ...(params.agent ? { agent: params.agent } : {}),
+        ...(params.cwd ? { cwd: canonicalCwd(params.cwd) } : {}),
+        ...(params.summary_only !== undefined ? { summaryOnly: params.summary_only } : {}),
+      },
       ctx.signal,
     );
   }
@@ -1276,10 +1299,16 @@ export class ClaudeAgentAdapter implements AapHandler {
 
   // ── AapHandler: snapshot & watch ──────────────────────────────────────────────────────────────
 
-  async getSnapshot(params: { session_id: ID; max_turns?: number }, _ctx: CallOptions): Promise<Snapshot> {
+  async getSnapshot(
+    params: { session_id: ID; max_turns?: number; include_commands?: boolean; slot_kinds?: SlotKind[] },
+    _ctx: CallOptions,
+  ): Promise<Snapshot> {
     const st = this.state(params.session_id);
     await this.ensureHydrated(st);
-    return this.engine.getSnapshot(st.id, params.max_turns ?? 50);
+    return this.engine.getSnapshot(st.id, params.max_turns ?? 50, {
+      ...(params.include_commands !== undefined ? { includeCommands: params.include_commands } : {}),
+      ...(params.slot_kinds !== undefined ? { slotKinds: params.slot_kinds } : {}),
+    });
   }
 
   async getTimeline(
@@ -1297,10 +1326,37 @@ export class ClaudeAgentAdapter implements AapHandler {
     });
   }
 
-  async *watchSession(params: { session_id: ID; max_turns?: number }, ctx: CallOptions): AsyncIterable<WatchEvent> {
+  async *watchSession(
+    params: { session_id: ID; max_turns?: number; include_commands?: boolean; slot_kinds?: SlotKind[] },
+    ctx: CallOptions,
+  ): AsyncIterable<WatchEvent> {
     const st = this.state(params.session_id);
     await this.ensureHydrated(st);
-    yield* this.engine.watchSession(st.id, params.max_turns ?? 50, ctx.signal);
+    yield* this.engine.watchSession(st.id, params.max_turns ?? 50, ctx.signal, {
+      ...(params.include_commands !== undefined ? { includeCommands: params.include_commands } : {}),
+      ...(params.slot_kinds !== undefined ? { slotKinds: params.slot_kinds } : {}),
+    });
+  }
+
+  async getCommands(params: { session_id: ID }, _ctx: CallOptions): Promise<{ commands: Command[] }> {
+    const st = this.state(params.session_id);
+    await this.ensureHydrated(st);
+    return { commands: this.engine.getCommands(st.id) };
+  }
+
+  async getSlots(params: { session_id: ID; kinds?: SlotKind[] }, _ctx: CallOptions): Promise<{ slots: SlotSummary[] }> {
+    const st = this.state(params.session_id);
+    await this.ensureHydrated(st);
+    return { slots: this.engine.getSlots(st.id, params.kinds) };
+  }
+
+  async *watchSlots(
+    params: { session_id: ID; kinds?: SlotKind[] },
+    ctx: CallOptions,
+  ): AsyncIterable<SlotsWatchEvent> {
+    const st = this.state(params.session_id);
+    await this.ensureHydrated(st);
+    yield* this.engine.watchSlots(st.id, params.kinds, ctx.signal);
   }
 
   async getSlot(params: { session_id: ID; slot_id: ID; max_turns?: number }, _ctx: CallOptions): Promise<SlotSnapshot> {
@@ -1368,6 +1424,8 @@ export class ClaudeAgentAdapter implements AapHandler {
           agentProgressSummaries: true,
           canUseTool: (toolName: string, toolInput: Record<string, unknown>, opts: Parameters<sdk.CanUseTool>[2]) =>
             this.onCanUseTool(st, toolName, toolInput, opts),
+          onElicitation: (request: ElicitationRequest, opts: Parameters<sdk.OnElicitation>[1]) =>
+            this.onElicitation(st, request, opts),
         } as sdk.Options,
       });
       const live: LiveQuery = { q, input, abort };
@@ -1866,6 +1924,108 @@ export class ClaudeAgentAdapter implements AapHandler {
     }
   }
 
+  protected onElicitation(
+    st: SessionState,
+    request: ElicitationRequest,
+    opts: Parameters<sdk.OnElicitation>[1],
+  ): Promise<ElicitationResult> {
+    if (opts.signal.aborted) return Promise.resolve({ action: "cancel" });
+    return new Promise<ElicitationResult>((resolve) => {
+      const id = request.elicitationId ?? `elic_${randomUUID()}`;
+      const base = {
+        id,
+        blocking: true,
+        ...(st.turn ? { turn_id: st.turn.id } : {}),
+        created_at: new Date().toISOString(),
+        ext: {
+          "claude/elicitation": true,
+          "claude/mcp_server": request.serverName,
+          ...(request.elicitationId ? { "claude/elicitation_id": request.elicitationId } : {}),
+        },
+      };
+      const title = request.title ?? (request.message || `${request.serverName} asks for input`);
+      const requestedSchema = isRec(request.requestedSchema)
+        ? (request.requestedSchema as ElicitationRequestedSchema)
+        : undefined;
+      let interaction: Interaction;
+
+      if (request.mode === "url" && typeof request.url === "string" && request.url.length > 0) {
+        const detail = [
+          request.description,
+          request.title && request.message && request.message !== request.title ? request.message : undefined,
+          `MCP server: ${request.serverName}`,
+        ]
+          .filter((s): s is string => Boolean(s))
+          .join("\n");
+        interaction = {
+          ...base,
+          role: "external_action",
+          title,
+          ...(detail ? { summary: detail } : {}),
+          actions: [
+            { id: "accept", kind: "open_url", label: "Open & Authorize", url: request.url, confirm_label: "Done" },
+            { id: "decline", kind: "button", label: "Cancel", tone: "danger" },
+          ],
+        };
+      } else {
+        const fields = mapElicitationFields(requestedSchema);
+        const detail = [
+          request.description,
+          request.title && request.message && request.message !== request.title ? request.message : undefined,
+          request.serverName ? `MCP server: ${request.serverName}` : undefined,
+        ]
+          .filter((s): s is string => Boolean(s))
+          .join("\n");
+        if (fields.length > 0) {
+          interaction = {
+            ...base,
+            role: "question",
+            title,
+            ...(detail ? { summary: detail } : {}),
+            actions: [
+              { id: "accept", kind: "form", label: "Submit", fields, submit_label: "Submit" },
+              { id: "decline", kind: "button", label: "Decline" },
+            ],
+          };
+        } else {
+          interaction = {
+            ...base,
+            role: "permission",
+            title,
+            ...(detail ? { summary: detail } : {}),
+            actions: [
+              { id: "accept", kind: "button", label: "Continue", tone: "accent" },
+              { id: "decline", kind: "button", label: "Decline", tone: "danger" },
+            ],
+          };
+        }
+      }
+
+      const settle = (result: ElicitationResult): void => {
+        if (!this.pending.delete(id)) return;
+        opts.signal.removeEventListener("abort", onAbort);
+        resolve(result);
+      };
+      const onAbort = (): void => {
+        try {
+          this.engine.closeInteraction(st.id, id);
+        } catch {
+          // Already answered.
+        }
+        settle({ action: "cancel" });
+      };
+      opts.signal.addEventListener("abort", onAbort, { once: true });
+      this.pending.set(id, {
+        sessionId: st.id,
+        kind: "elicitation",
+        ...(request.elicitationId ? { elicitationId: request.elicitationId } : {}),
+        ...(requestedSchema ? { requestedSchema } : {}),
+        resolve: settle,
+      });
+      this.engine.putInteraction(st.id, interaction);
+    });
+  }
+
   protected denyPending(st: SessionState, message: string): void {
     for (const [id, pending] of [...this.pending.entries()]) {
       if (pending.sessionId !== st.id) continue;
@@ -1873,6 +2033,10 @@ export class ClaudeAgentAdapter implements AapHandler {
         this.engine.closeInteraction(st.id, id);
       } catch {
         // Already closed.
+      }
+      if (pending.kind === "elicitation") {
+        pending.resolve({ action: "cancel" });
+        continue;
       }
       if (pending.kind === "plan") this.setPlanStatus(st, "ready");
       pending.resolve({ behavior: "deny", message });
@@ -1897,6 +2061,22 @@ export class ClaudeAgentAdapter implements AapHandler {
     if (interaction && !interaction.actions.some((a) => a.id === params.action_id)) {
       throw new AapError("invalid_argument", `Unknown action: ${params.action_id}`);
     }
+    if (pending.kind === "elicitation") {
+      let elicResult: ElicitationResult;
+      if (params.action_id === "accept") {
+        const content = pending.requestedSchema
+          ? mapElicitationInputToContent(pending.requestedSchema, params.input)
+          : undefined;
+        elicResult = content ? { action: "accept", content: content as ElicitationResult["content"] } : { action: "accept" };
+      } else {
+        elicResult = { action: "decline" };
+      }
+      // First responder wins: throws `interaction_closed` if someone else answered meanwhile.
+      this.engine.closeInteraction(st.id, params.interaction_id);
+      pending.resolve(elicResult);
+      return { resolved: true };
+    }
+
     const text = typeof params.input === "string" ? params.input.trim() : "";
     let result: PermissionResult;
     let nextMode: PermissionMode | undefined;
@@ -2377,6 +2557,21 @@ export class ClaudeAgentAdapter implements AapHandler {
         if (isMode(m.permissionMode) && m.permissionMode !== st.mode) {
           st.mode = m.permissionMode;
           this.syncHeader(st);
+        }
+        return;
+      }
+      case "elicitation_complete": {
+        const elicId = typeof m.elicitation_id === "string" ? m.elicitation_id : undefined;
+        if (!elicId) return;
+        for (const [id, pending] of [...this.pending.entries()]) {
+          if (pending.sessionId !== st.id || pending.kind !== "elicitation") continue;
+          if (id !== elicId && pending.elicitationId !== elicId) continue;
+          try {
+            this.engine.closeInteraction(st.id, id);
+          } catch {
+            // Already closed.
+          }
+          pending.resolve({ action: "accept" });
         }
         return;
       }

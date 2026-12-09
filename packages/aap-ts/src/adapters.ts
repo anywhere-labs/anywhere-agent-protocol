@@ -760,17 +760,27 @@ export function parseUnifiedGitPatchToDiffs(
   return out;
 }
 
+export interface ElicitationTitledOption {
+  const: string;
+  title?: string;
+  description?: string;
+}
+
 export interface ElicitationSchemaProperty {
   type?: string;
   title?: string;
   description?: string;
   enum?: string[];
   enumNames?: string[];
+  oneOf?: ElicitationTitledOption[];
+  anyOf?: ElicitationTitledOption[];
   default?: unknown;
   items?: {
     type?: string;
     enum?: string[];
     enumNames?: string[];
+    oneOf?: ElicitationTitledOption[];
+    anyOf?: ElicitationTitledOption[];
   };
 }
 
@@ -780,12 +790,77 @@ export interface ElicitationRequestedSchema {
   required?: string[];
 }
 
-/** Maps JSON Schema elicitation fields into AAP `FormField[]`, supporting multi-select, single-select, boolean, and text. */
+function extractElicitationOptions(
+  source:
+    | Pick<ElicitationSchemaProperty, "enum" | "enumNames" | "oneOf" | "anyOf">
+    | undefined,
+): Array<{ value: string; label: string; description?: string }> {
+  if (!source) return [];
+  const titled = Array.isArray(source.oneOf)
+    ? source.oneOf
+    : Array.isArray(source.anyOf)
+      ? source.anyOf
+      : null;
+  if (titled && titled.length > 0) {
+    const out: Array<{ value: string; label: string; description?: string }> = [];
+    for (const entry of titled) {
+      if (!entry || typeof entry.const !== "string") continue;
+      out.push({
+        value: entry.const,
+        label: typeof entry.title === "string" && entry.title.trim() ? entry.title : entry.const,
+        ...(typeof entry.description === "string" && entry.description.trim()
+          ? { description: entry.description }
+          : {}),
+      });
+    }
+    if (out.length > 0) return out;
+  }
+  if (Array.isArray(source.enum) && source.enum.length > 0) {
+    return source.enum.map((val, i) => ({
+      value: val,
+      label: source.enumNames?.[i] ?? val,
+    }));
+  }
+  return [];
+}
+
+function isCompanionOtherProperty(
+  prop: ElicitationSchemaProperty | undefined,
+  required: boolean,
+): boolean {
+  if (!prop || required) return false;
+  if (prop.type !== undefined && prop.type !== "string") return false;
+  return extractElicitationOptions(prop).length === 0;
+}
+
+/**
+ * Maps JSON Schema elicitation fields (including MCP/ACP titled `oneOf` / `items.anyOf` enums
+ * and paired optional `${key}_other` custom-answer fields) into AAP `FormField[]`.
+ */
 export function mapElicitationFields(schema: ElicitationRequestedSchema | undefined): FormField[] {
   const fields: FormField[] = [];
+  const props = schema?.properties ?? {};
   const requiredSet = new Set(schema?.required ?? []);
-  for (const [key, prop] of Object.entries(schema?.properties ?? {})) {
-    if (prop.type === "array" && Array.isArray(prop.items?.enum) && prop.items.enum.length > 0) {
+  const foldedOtherKeys = new Set<string>();
+
+  // Identify optional `${key}_other` string fields paired with select fields so they fold into `allow_custom: true`.
+  for (const [key, prop] of Object.entries(props)) {
+    const isMulti = prop.type === "array" && extractElicitationOptions(prop.items).length > 0;
+    const isSingle = prop.type !== "array" && extractElicitationOptions(prop).length > 0;
+    if (!isMulti && !isSingle) continue;
+    const otherKey = `${key}_other`;
+    if (otherKey in props && isCompanionOtherProperty(props[otherKey], requiredSet.has(otherKey))) {
+      foldedOtherKeys.add(otherKey);
+    }
+  }
+
+  for (const [key, prop] of Object.entries(props)) {
+    if (foldedOtherKeys.has(key)) continue;
+    const hasOther = foldedOtherKeys.has(`${key}_other`);
+    const multiOptions = prop.type === "array" ? extractElicitationOptions(prop.items) : [];
+    const singleOptions = prop.type !== "array" ? extractElicitationOptions(prop) : [];
+
+    if (multiOptions.length > 0) {
       fields.push({
         id: key,
         label: prop.title ?? key,
@@ -793,13 +868,11 @@ export function mapElicitationFields(schema: ElicitationRequestedSchema | undefi
         required: requiredSet.has(key),
         input: {
           type: "multi_select",
-          options: prop.items.enum.map((val, i) => ({
-            value: val,
-            label: prop.items?.enumNames?.[i] ?? val,
-          })),
+          options: multiOptions,
+          ...(hasOther ? { allow_custom: true } : {}),
         },
       });
-    } else if (Array.isArray(prop.enum) && prop.enum.length > 0) {
+    } else if (singleOptions.length > 0) {
       fields.push({
         id: key,
         label: prop.title ?? key,
@@ -807,10 +880,8 @@ export function mapElicitationFields(schema: ElicitationRequestedSchema | undefi
         required: requiredSet.has(key),
         input: {
           type: "single_select",
-          options: prop.enum.map((val, i) => ({
-            value: val,
-            label: prop.enumNames?.[i] ?? val,
-          })),
+          options: singleOptions,
+          ...(hasOther ? { allow_custom: true } : {}),
         },
       });
     } else if (prop.type === "boolean") {
@@ -845,6 +916,76 @@ export function mapElicitationFields(schema: ElicitationRequestedSchema | undefi
     }
   }
   return fields;
+}
+
+/**
+ * Converts AAP `sessions.interact` form `input` back to ACP/MCP `elicitation/create` `content`:
+ * - Splits custom "Other" values from folded `${key}_other` select fields back into `content[otherKey]`.
+ * - Coerces string `"true"`/`"false"` back to booleans for `type: "boolean"` schema properties.
+ */
+export function mapElicitationInputToContent(
+  schema: ElicitationRequestedSchema | undefined,
+  rawInput: unknown,
+): Record<string, unknown> {
+  if (!isRecord(rawInput)) return {};
+  const props = schema?.properties;
+  if (!props) return { ...rawInput };
+
+  const requiredSet = new Set(schema?.required ?? []);
+  const content: Record<string, unknown> = {};
+
+  for (const [key, val] of Object.entries(rawInput)) {
+    const prop = props[key];
+    if (!prop) {
+      content[key] = val;
+      continue;
+    }
+
+    const otherKey = `${key}_other`;
+    const hasFoldedOther =
+      otherKey in props && isCompanionOtherProperty(props[otherKey], requiredSet.has(otherKey));
+
+    if (prop.type === "array") {
+      const options = extractElicitationOptions(prop.items);
+      if (hasFoldedOther && options.length > 0 && Array.isArray(val)) {
+        const known = new Set(options.map((o) => o.value));
+        const selected: string[] = [];
+        const custom: string[] = [];
+        for (const item of val) {
+          if (typeof item !== "string") continue;
+          if (known.has(item)) selected.push(item);
+          else if (item.trim()) custom.push(item.trim());
+        }
+        if (selected.length > 0) content[key] = selected;
+        if (custom.length > 0) content[otherKey] = custom.join(", ");
+        continue;
+      }
+      content[key] = val;
+      continue;
+    }
+
+    const singleOptions = extractElicitationOptions(prop);
+    if (hasFoldedOther && singleOptions.length > 0 && typeof val === "string") {
+      const known = new Set(singleOptions.map((o) => o.value));
+      if (known.has(val)) {
+        content[key] = val;
+      } else if (val.trim()) {
+        content[otherKey] = val.trim();
+      }
+      continue;
+    }
+
+    if (prop.type === "boolean") {
+      if (val === "true") content[key] = true;
+      else if (val === "false") content[key] = false;
+      else content[key] = val;
+      continue;
+    }
+
+    content[key] = val;
+  }
+
+  return content;
 }
 
 /** Unified JSON-RPC error → AAP error mapping shared by ACP and Antigravity adapters. */

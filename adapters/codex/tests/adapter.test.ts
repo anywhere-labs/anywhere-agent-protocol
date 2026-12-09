@@ -258,6 +258,89 @@ test("approval request becomes an interaction and answer resolves it", async () 
   }
 });
 
+test("mcpServer/elicitation/request maps form schemas (with oneOf + _other) and closes URL elicitations on complete", async () => {
+  const fake = new FakeRpc();
+  fake.willRespond("initialize", {});
+  fake.willRespond("model/list", { data: [{ id: "m" }] });
+  fake.willRespond("permissionProfile/list", { data: [] });
+  fake.willRespond("thread/start", { thread: { id: "t_elic" } });
+  fake.willRespond("turn/start", { turn: { id: "turn_elic" } });
+  const adapter = await CodexAdapter.connect({ rpc: fake, defaultCwd: "/a" });
+  try {
+    const ctx = { signal: new AbortController().signal };
+    const created = await adapter.createSession({ cwd: "/a" }, ctx);
+    await adapter.send({ session_id: created.session.id, client_msg_id: cid(), parts: [{ type: "text", text: "use mcp" }] }, ctx);
+
+    // 1. Form mode elicitation with oneOf + _other
+    const formPromise = fake.serverRequest("mcpServer/elicitation/request", {
+      threadId: "t_elic",
+      turnId: "turn_elic",
+      serverName: "github",
+      mode: "form",
+      message: "Choose target repository",
+      requestedSchema: {
+        type: "object",
+        properties: {
+          repo: {
+            type: "string",
+            title: "Repository",
+            oneOf: [
+              { const: "a", title: "Alpha" },
+              { const: "b", title: "Beta" },
+            ],
+          },
+          repo_other: { type: "string", title: "Other" },
+        },
+      },
+    }) as Promise<{ action: string; content: Record<string, unknown> | null }>;
+
+    await new Promise((r) => setTimeout(r, 10));
+    const interactions = adapter.engine.getSnapshot(created.session.id).interactions;
+    assert.equal(interactions.length, 1);
+    const inter = interactions[0]!;
+    assert.equal(inter.role, "question");
+    const formAct = inter.actions.find((a) => a.kind === "form");
+    assert.ok(formAct && formAct.kind === "form");
+    assert.deepEqual(formAct.fields.map((f) => f.id), ["repo"]);
+    assert.equal(formAct.fields[0]?.input.type, "single_select");
+    if (formAct.fields[0]?.input.type === "single_select") {
+      assert.equal(formAct.fields[0].input.allow_custom, true);
+    }
+
+    await adapter.interact(
+      { session_id: created.session.id, interaction_id: inter.id, action_id: "accept", input: { repo: "Gamma" } },
+      ctx,
+    );
+    const formResult = await formPromise;
+    assert.equal(formResult.action, "accept");
+    assert.deepEqual(formResult.content, { repo_other: "Gamma" });
+
+    // 2. URL mode elicitation auto-closed via mcpServer/elicitation/complete
+    const urlPromise = fake.serverRequest("mcpServer/elicitation/request", {
+      threadId: "t_elic",
+      turnId: "turn_elic",
+      serverName: "oauth",
+      mode: "url",
+      elicitationId: "elic_url_codex_1",
+      url: "https://example.com/auth",
+      message: "Sign in to MCP server",
+    }) as Promise<{ action: string; content: unknown }>;
+
+    await new Promise((r) => setTimeout(r, 10));
+    const urlInteractions = adapter.engine.getSnapshot(created.session.id).interactions;
+    assert.equal(urlInteractions.length, 1);
+    assert.equal(urlInteractions[0]!.role, "external_action");
+    assert.ok(urlInteractions[0]!.actions.some((a) => a.kind === "open_url"));
+
+    fake.push("mcpServer/elicitation/complete", { elicitationId: "elic_url_codex_1" });
+    const urlResult = await urlPromise;
+    assert.equal(urlResult.action, "accept");
+    assert.equal(adapter.engine.getSnapshot(created.session.id).interactions.length, 0);
+  } finally {
+    await adapter.close();
+  }
+});
+
 test("getSessions lists threads from thread/list", async () => {
   const fake = new FakeRpc();
   fake.willRespond("initialize", {});

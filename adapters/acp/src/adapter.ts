@@ -26,7 +26,10 @@ import {
   type SendResult,
   type Session,
   type SessionsWatchEvent,
+  type SlotKind,
   type SlotSnapshot,
+  type SlotSummary,
+  type SlotsWatchEvent,
   type SlotWatchEvent,
   type Snapshot,
   type TimelineItem,
@@ -34,6 +37,10 @@ import {
   type Turn,
   type WatchEvent,
 } from "@anywhere-labs/aap";
+import {
+  mapElicitationInputToContent,
+  type ElicitationRequestedSchema,
+} from "@anywhere-labs/aap/adapters";
 
 import type {
   AcpElicitationParams,
@@ -133,6 +140,7 @@ interface ManagedSessionState {
 interface PendingReverseInteraction {
   sessionId: ID;
   kind: "permission" | "elicitation";
+  requestedSchema?: ElicitationRequestedSchema;
   resolveRpc: (result: unknown) => void;
 }
 
@@ -368,10 +376,26 @@ export class AcpAgentAdapter implements AapHandler {
         this.handleSessionUpdateNotification(params as AcpSessionUpdateNotificationParams);
       } else if (method === "auth/status_update" || method === "_auth/status_update") {
         this.handleAuthStatusNotification(params as Record<string, unknown>);
+      } else if (method === "elicitation/complete") {
+        this.handleElicitationCompleteNotification(params as Record<string, unknown>);
       }
     });
 
     this.rpc.onRequest((method, params, ctx) => this.handleReverseRequest(method, params, ctx));
+  }
+
+  private handleElicitationCompleteNotification(params: Record<string, unknown> | undefined): void {
+    const elicitationId = params && typeof params.elicitationId === "string" ? params.elicitationId : undefined;
+    if (!elicitationId) return;
+    const pending = this.pendingInteractions.get(elicitationId);
+    if (!pending || pending.kind !== "elicitation") return;
+    this.pendingInteractions.delete(elicitationId);
+    try {
+      this.engine.closeInteraction(pending.sessionId, elicitationId);
+    } catch {
+      // Already closed.
+    }
+    pending.resolveRpc({ action: "accept" });
   }
 
   private handleAuthStatusNotification(params: Record<string, unknown> | undefined): void {
@@ -430,8 +454,8 @@ export class AcpAgentAdapter implements AapHandler {
           protocolVersion: 2,
           info: clientInfo,
           clientInfo, // Helps dual-stack v1/v2 agents parse clientInfo cleanly during negotiation
-          capabilities: { auth: { terminal: {} } },
-          clientCapabilities: { auth: { terminal: true } },
+          capabilities: { auth: { terminal: {} }, elicitation: { form: {}, url: {} } },
+          clientCapabilities: { auth: { terminal: true }, elicitation: { form: {}, url: {} } },
         });
         if (raw.protocolVersion === 2) {
           this.driver = new AcpV2Driver(this.rpc, raw, { strictHardGate: options.strictHardGate });
@@ -1870,6 +1894,7 @@ export class AcpAgentAdapter implements AapHandler {
         this.pendingInteractions.set(interactionId, {
           sessionId: targetSessionId,
           kind: "elicitation",
+          ...(params.requestedSchema ? { requestedSchema: params.requestedSchema } : {}),
           resolveRpc: (res) => {
             ctx.signal.removeEventListener("abort", onAbort);
             resolve(res);
@@ -1945,7 +1970,7 @@ export class AcpAgentAdapter implements AapHandler {
   }
 
   async getSessions(
-    params: { agent?: string; cwd?: string; cursor?: string; limit?: number },
+    params: { agent?: string; cwd?: string; cursor?: string; limit?: number; summary_only?: boolean },
     ctx: CallOptions,
   ): Promise<{ sessions: Session[]; next_cursor?: string }> {
     const filterCwd = params.cwd ? tryCanonicalizeCwd(params.cwd) : undefined;
@@ -1986,16 +2011,21 @@ export class AcpAgentAdapter implements AapHandler {
         agent: params.agent,
         cwd: filterCwd,
         limit: params.limit,
+        ...(params.summary_only !== undefined ? { summaryOnly: params.summary_only } : {}),
       }),
       ...(nextCursor ? { next_cursor: nextCursor } : {}),
     };
   }
 
-  watchSessions(params: { agent?: string; cwd?: string }, ctx: CallOptions): AsyncIterable<SessionsWatchEvent> {
+  watchSessions(
+    params: { agent?: string; cwd?: string; summary_only?: boolean },
+    ctx: CallOptions,
+  ): AsyncIterable<SessionsWatchEvent> {
     return this.engine.watchSessions(
       {
         agent: params.agent,
         cwd: params.cwd ? tryCanonicalizeCwd(params.cwd) : undefined,
+        ...(params.summary_only !== undefined ? { summaryOnly: params.summary_only } : {}),
       },
       ctx.signal,
     );
@@ -2162,9 +2192,15 @@ export class AcpAgentAdapter implements AapHandler {
     return { session: this.engine.getSession(st.sessionId) };
   }
 
-  async getSnapshot(params: { session_id: ID; max_turns?: number }, ctx: CallOptions): Promise<Snapshot> {
+  async getSnapshot(
+    params: { session_id: ID; max_turns?: number; include_commands?: boolean; slot_kinds?: SlotKind[] },
+    ctx: CallOptions,
+  ): Promise<Snapshot> {
     await this.ensureHydrated(params.session_id, ctx.signal);
-    return this.engine.getSnapshot(params.session_id, params.max_turns);
+    return this.engine.getSnapshot(params.session_id, params.max_turns, {
+      ...(params.include_commands !== undefined ? { includeCommands: params.include_commands } : {}),
+      ...(params.slot_kinds !== undefined ? { slotKinds: params.slot_kinds } : {}),
+    });
   }
 
   async getTimeline(
@@ -2175,9 +2211,15 @@ export class AcpAgentAdapter implements AapHandler {
     return this.engine.getTimeline(params);
   }
 
-  async *watchSession(params: { session_id: ID; max_turns?: number }, ctx: CallOptions): AsyncIterable<WatchEvent> {
+  async *watchSession(
+    params: { session_id: ID; max_turns?: number; include_commands?: boolean; slot_kinds?: SlotKind[] },
+    ctx: CallOptions,
+  ): AsyncIterable<WatchEvent> {
     await this.ensureHydrated(params.session_id, ctx.signal);
-    yield* this.engine.watchSession(params.session_id, params.max_turns, ctx.signal);
+    yield* this.engine.watchSession(params.session_id, params.max_turns, ctx.signal, {
+      ...(params.include_commands !== undefined ? { includeCommands: params.include_commands } : {}),
+      ...(params.slot_kinds !== undefined ? { slotKinds: params.slot_kinds } : {}),
+    });
   }
 
   private async dispatchNewForegroundTurn(
@@ -2507,7 +2549,9 @@ export class AcpAgentAdapter implements AapHandler {
       if (params.action_id === "accept") {
         pending.resolveRpc({
           action: "accept",
-          ...(params.input && typeof params.input === "object" ? { content: params.input } : {}),
+          ...(params.input && typeof params.input === "object"
+            ? { content: mapElicitationInputToContent(pending.requestedSchema, params.input) }
+            : {}),
         });
       } else {
         pending.resolveRpc({
@@ -2516,6 +2560,24 @@ export class AcpAgentAdapter implements AapHandler {
       }
     }
     return { resolved: true };
+  }
+
+  async getCommands(params: { session_id: ID }, ctx: CallOptions): Promise<{ commands: Command[] }> {
+    await this.ensureHydrated(params.session_id, ctx.signal);
+    return { commands: this.engine.getCommands(params.session_id) };
+  }
+
+  async getSlots(params: { session_id: ID; kinds?: SlotKind[] }, ctx: CallOptions): Promise<{ slots: SlotSummary[] }> {
+    await this.ensureHydrated(params.session_id, ctx.signal);
+    return { slots: this.engine.getSlots(params.session_id, params.kinds) };
+  }
+
+  async *watchSlots(
+    params: { session_id: ID; kinds?: SlotKind[] },
+    ctx: CallOptions,
+  ): AsyncIterable<SlotsWatchEvent> {
+    await this.ensureHydrated(params.session_id, ctx.signal);
+    yield* this.engine.watchSlots(params.session_id, params.kinds, ctx.signal);
   }
 
   async getSlot(params: { session_id: ID; slot_id: ID; max_turns?: number }, ctx: CallOptions): Promise<SlotSnapshot> {

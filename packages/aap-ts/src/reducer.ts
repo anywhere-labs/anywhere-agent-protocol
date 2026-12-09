@@ -5,6 +5,8 @@ import type {
   Session,
   SessionsWatchEvent,
   SlotSnapshot,
+  SlotSummary,
+  SlotsWatchEvent,
   SlotWatchEvent,
   Snapshot,
   TimelineItem,
@@ -174,6 +176,21 @@ export function applySessionsWatchEvent(
   const map = new Map(sessions.map((s) => [s.id, s]));
   map.set(event.session.id, event.session);
   return [...map.values()].sort((a, b) => b.updated_at.localeCompare(a.updated_at));
+}
+
+export function applySlotsWatchEvent(
+  slots: readonly SlotSummary[],
+  event: SlotsWatchEvent,
+): SlotSummary[] {
+  if (event.type === "slots_snapshot") {
+    return [...event.slots];
+  }
+  if (event.type === "slot_deleted") {
+    return slots.filter((s) => s.id !== event.slot_id);
+  }
+  const map = new Map(slots.map((s) => [s.id, s]));
+  map.set(event.slot.id, event.slot);
+  return [...map.values()];
 }
 
 /**

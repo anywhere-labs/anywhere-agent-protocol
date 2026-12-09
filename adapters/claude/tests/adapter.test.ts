@@ -455,6 +455,84 @@ describe('ClaudeAgentAdapter — interactions', () => {
     assert.equal(out.result?.behavior, 'deny');
     assert.match(String(out.result?.message), /smaller please/);
   });
+
+  it('converts MCP onElicitation form & URL requests into interactions and handles elicitation_complete', async () => {
+    const h = await setup();
+    let formRes: unknown;
+    let urlRes: unknown;
+    h.fake.handler = async (q, user) => {
+      const onElic = q.options.onElicitation as (
+        req: Record<string, unknown>,
+        opts: { signal: AbortSignal; requestId: string },
+      ) => Promise<unknown>;
+      assert.equal(typeof onElic, 'function', 'query options must wire onElicitation');
+      const ac = new AbortController();
+      formRes = await onElic(
+        {
+          serverName: 'linear',
+          mode: 'form',
+          message: 'Select issue state',
+          requestedSchema: {
+            type: 'object',
+            properties: {
+              state: {
+                type: 'string',
+                title: 'State',
+                oneOf: [
+                  { const: 'todo', title: 'Todo' },
+                  { const: 'done', title: 'Done' },
+                ],
+              },
+              state_other: { type: 'string', title: 'Other' },
+            },
+          },
+        },
+        { signal: ac.signal, requestId: 'req_elic_1' },
+      );
+
+      const urlPromise = onElic(
+        {
+          serverName: 'linear',
+          mode: 'url',
+          elicitationId: 'elic_url_claude_1',
+          url: 'https://linear.app/oauth',
+          message: 'Authorize Linear',
+        },
+        { signal: ac.signal, requestId: 'req_elic_2' },
+      );
+      await new Promise((r) => setTimeout(r, 15));
+      q.emit({
+        type: 'system',
+        subtype: 'elicitation_complete',
+        mcp_server_name: 'linear',
+        elicitation_id: 'elic_url_claude_1',
+        uuid: 'sys_elic_done',
+        session_id: String(q.options.sessionId ?? ''),
+      });
+      urlRes = await urlPromise;
+      q.reply(user, 'all done');
+    };
+
+    const { session } = await h.adapter.createSession(
+      { cwd: h.cwd, initial_send: { client_msg_id: 'c_elic', parts: text('run mcp') } },
+      ctx,
+    );
+    const i = await firstInteraction(h, session.id);
+    assert.equal(i.role, 'question');
+    const formAct = i.actions.find((a) => a.kind === 'form');
+    assert.ok(formAct && formAct.kind === 'form');
+    assert.deepEqual(formAct.fields.map((f) => f.id), ['state']);
+    await h.adapter.interact(
+      { session_id: session.id, interaction_id: i.id, action_id: 'accept', input: { state: 'In Review' } },
+      ctx,
+    );
+    await idle(h, session.id);
+
+    assert.deepEqual(formRes, { action: 'accept', content: { state_other: 'In Review' } });
+    assert.deepEqual(urlRes, { action: 'accept' });
+    const snap = await h.adapter.getSnapshot({ session_id: session.id }, ctx);
+    assert.equal(snap.interactions.length, 0);
+  });
 });
 
 describe('ClaudeAgentAdapter — turns', () => {

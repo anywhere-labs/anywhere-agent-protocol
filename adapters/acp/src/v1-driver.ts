@@ -85,6 +85,7 @@ export class AcpV1Driver implements AcpVersionDriver {
         clientInfo,
         clientCapabilities: {
           auth: { terminal: true },
+          elicitation: { form: {}, url: {} },
         },
       },
       options?.signal,

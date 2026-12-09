@@ -2242,3 +2242,49 @@ test("ACP initialCatalog skips cold probe, passive session/load learns catalog, 
     await adapter.close();
   }
 });
+
+test("ACP adapter closes pending URL elicitation on elicitation/complete notification", async () => {
+  const { adapterConn, mockAgentConn } = createDuplexJsonRpcPair();
+  let sawInitCaps: Record<string, unknown> | undefined;
+  mockAgentConn.onRequest(async (method, params) => {
+    switch (method) {
+      case "initialize":
+        sawInitCaps = (params as { clientCapabilities?: Record<string, unknown> })?.clientCapabilities;
+        return {
+          protocolVersion: 1,
+          agentInfo: { name: "elic-acp", version: "1.0.0" },
+          agentCapabilities: { loadSession: true, sessionCapabilities: { list: {} } },
+        };
+      case "session/new":
+        return { sessionId: "s_elic_url" };
+      default:
+        return {};
+    }
+  });
+  const adapter = await AcpAgentAdapter.connect(adapterConn, { agentId: "elic-acp" });
+  try {
+    assert.ok((sawInitCaps?.elicitation as { form?: unknown; url?: unknown } | undefined)?.form);
+    assert.ok((sawInitCaps?.elicitation as { form?: unknown; url?: unknown } | undefined)?.url);
+    const created = await adapter.createSession({ cwd: os.tmpdir() }, {});
+    const sid = created.session.id;
+
+    const urlReq = mockAgentConn.request("elicitation/create", {
+      sessionId: sid,
+      elicitationId: "elic_url_acp_1",
+      mode: "url",
+      url: "https://example.com/acp-oauth",
+      message: "Sign in to continue",
+    });
+
+    await new Promise((r) => setTimeout(r, 15));
+    const snap = await adapter.getSnapshot({ session_id: sid }, {});
+    assert.equal(snap.interactions.length, 1);
+    assert.equal(snap.interactions[0]?.role, "external_action");
+
+    mockAgentConn.notify("elicitation/complete", { elicitationId: "elic_url_acp_1" });
+    assert.deepEqual(await urlReq, { action: "accept" });
+    assert.equal((await adapter.getSnapshot({ session_id: sid }, {})).interactions.length, 0);
+  } finally {
+    await adapter.close();
+  }
+});
