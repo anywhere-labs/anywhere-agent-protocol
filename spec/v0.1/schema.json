@@ -9682,6 +9682,16 @@
       ],
       "additionalProperties": false
     },
+    "SlotKind": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "string",
+      "enum": [
+        "timeline",
+        "document",
+        "checklist",
+        "log"
+      ]
+    },
     "SlotSummary": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "type": "object",
@@ -15952,6 +15962,320 @@
           "required": [
             "type",
             "interactions"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "slot_summary_upsert"
+            },
+            "slot": {
+              "type": "object",
+              "properties": {
+                "id": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "kind": {
+                  "type": "string",
+                  "enum": [
+                    "timeline",
+                    "document",
+                    "checklist",
+                    "log"
+                  ]
+                },
+                "role": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "title": {
+                  "type": "string"
+                },
+                "status": {
+                  "type": "string",
+                  "enum": [
+                    "running",
+                    "waiting_interaction",
+                    "ready",
+                    "completed",
+                    "failed",
+                    "cancelled"
+                  ]
+                },
+                "summary": {
+                  "type": "string"
+                },
+                "parent_turn_id": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "parent_item_id": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "capabilities": {
+                  "type": "object",
+                  "properties": {
+                    "interrupt": {
+                      "type": "object",
+                      "properties": {
+                        "supported": {
+                          "type": "boolean"
+                        },
+                        "available": {
+                          "type": "boolean"
+                        },
+                        "reason": {
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "supported",
+                        "available"
+                      ],
+                      "additionalProperties": false
+                    },
+                    "send": {
+                      "type": "object",
+                      "properties": {
+                        "supported": {
+                          "type": "boolean"
+                        },
+                        "available": {
+                          "type": "boolean"
+                        },
+                        "reason": {
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "supported",
+                        "available"
+                      ],
+                      "additionalProperties": false
+                    },
+                    "steer": {
+                      "type": "object",
+                      "properties": {
+                        "supported": {
+                          "type": "boolean"
+                        },
+                        "available": {
+                          "type": "boolean"
+                        },
+                        "reason": {
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "supported",
+                        "available"
+                      ],
+                      "additionalProperties": false
+                    }
+                  },
+                  "additionalProperties": false
+                },
+                "updated_at": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "ext": {
+                  "type": "object",
+                  "propertyNames": {
+                    "type": "string"
+                  },
+                  "additionalProperties": {}
+                }
+              },
+              "required": [
+                "id",
+                "kind",
+                "role",
+                "title",
+                "status",
+                "updated_at"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "required": [
+            "type",
+            "slot"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "slot_deleted"
+            },
+            "slot_id": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          "required": [
+            "type",
+            "slot_id"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "SlotsWatchEvent": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "slots_snapshot"
+            },
+            "slots": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "id": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "kind": {
+                    "type": "string",
+                    "enum": [
+                      "timeline",
+                      "document",
+                      "checklist",
+                      "log"
+                    ]
+                  },
+                  "role": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "title": {
+                    "type": "string"
+                  },
+                  "status": {
+                    "type": "string",
+                    "enum": [
+                      "running",
+                      "waiting_interaction",
+                      "ready",
+                      "completed",
+                      "failed",
+                      "cancelled"
+                    ]
+                  },
+                  "summary": {
+                    "type": "string"
+                  },
+                  "parent_turn_id": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "parent_item_id": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "capabilities": {
+                    "type": "object",
+                    "properties": {
+                      "interrupt": {
+                        "type": "object",
+                        "properties": {
+                          "supported": {
+                            "type": "boolean"
+                          },
+                          "available": {
+                            "type": "boolean"
+                          },
+                          "reason": {
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "supported",
+                          "available"
+                        ],
+                        "additionalProperties": false
+                      },
+                      "send": {
+                        "type": "object",
+                        "properties": {
+                          "supported": {
+                            "type": "boolean"
+                          },
+                          "available": {
+                            "type": "boolean"
+                          },
+                          "reason": {
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "supported",
+                          "available"
+                        ],
+                        "additionalProperties": false
+                      },
+                      "steer": {
+                        "type": "object",
+                        "properties": {
+                          "supported": {
+                            "type": "boolean"
+                          },
+                          "available": {
+                            "type": "boolean"
+                          },
+                          "reason": {
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "supported",
+                          "available"
+                        ],
+                        "additionalProperties": false
+                      }
+                    },
+                    "additionalProperties": false
+                  },
+                  "updated_at": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "ext": {
+                    "type": "object",
+                    "propertyNames": {
+                      "type": "string"
+                    },
+                    "additionalProperties": {}
+                  }
+                },
+                "required": [
+                  "id",
+                  "kind",
+                  "role",
+                  "title",
+                  "status",
+                  "updated_at"
+                ],
+                "additionalProperties": false
+              }
+            }
+          },
+          "required": [
+            "type",
+            "slots"
           ],
           "additionalProperties": false
         },

@@ -2,6 +2,7 @@ import type {
   AgentDescriptor,
   AgentsWatchEvent,
   AuthenticateResult,
+  Command,
   CommandInvocation,
   ContentPart,
   CreateSessionRequest,
@@ -15,7 +16,10 @@ import type {
   SendResult,
   Session,
   SessionsWatchEvent,
+  SlotKind,
   SlotSnapshot,
+  SlotSummary,
+  SlotsWatchEvent,
   SlotWatchEvent,
   Snapshot,
   TimelineSlice,
@@ -38,10 +42,13 @@ export interface AapHandler {
 
   // Sessions lifecycle & list
   getSessions(
-    params: { agent?: string; cwd?: string; cursor?: string; limit?: number },
+    params: { agent?: string; cwd?: string; cursor?: string; limit?: number; summary_only?: boolean },
     ctx: CallOptions,
   ): Promise<{ sessions: Session[]; next_cursor?: string }>;
-  watchSessions(params: { agent?: string; cwd?: string }, ctx: CallOptions): AsyncIterable<SessionsWatchEvent>;
+  watchSessions(
+    params: { agent?: string; cwd?: string; summary_only?: boolean },
+    ctx: CallOptions,
+  ): AsyncIterable<SessionsWatchEvent>;
   getSession(params: { session_id: ID }, ctx: CallOptions): Promise<{ session: Session }>;
   createSession(params: CreateSessionRequest, ctx: CallOptions): Promise<CreateSessionResponse>;
   renameSession(params: { session_id: ID; title: string }, ctx: CallOptions): Promise<{ session: Session }>;
@@ -60,12 +67,18 @@ export interface AapHandler {
   ): Promise<RunSessionActionResponse>;
 
   // Snapshot, Timeline & Live Watch
-  getSnapshot(params: { session_id: ID; max_turns?: number }, ctx: CallOptions): Promise<Snapshot>;
+  getSnapshot(
+    params: { session_id: ID; max_turns?: number; include_commands?: boolean; slot_kinds?: SlotKind[] },
+    ctx: CallOptions,
+  ): Promise<Snapshot>;
   getTimeline(
     params: { session_id: ID; slot_id?: ID; epoch?: string; before_turn_seq?: number; max_turns: number },
     ctx: CallOptions,
   ): Promise<TimelineSlice>;
-  watchSession(params: { session_id: ID; max_turns?: number }, ctx: CallOptions): AsyncIterable<WatchEvent>;
+  watchSession(
+    params: { session_id: ID; max_turns?: number; include_commands?: boolean; slot_kinds?: SlotKind[] },
+    ctx: CallOptions,
+  ): AsyncIterable<WatchEvent>;
 
   // Turn Input, Controls, Selections, Commands, Interactions
   send(
@@ -98,7 +111,13 @@ export interface AapHandler {
     ctx: CallOptions,
   ): Promise<{ resolved: boolean }>;
 
-  // Slots
+  // Commands & Slots (on-demand)
+  getCommands(params: { session_id: ID }, ctx: CallOptions): Promise<{ commands: Command[] }>;
+  getSlots(params: { session_id: ID; kinds?: SlotKind[] }, ctx: CallOptions): Promise<{ slots: SlotSummary[] }>;
+  watchSlots(
+    params: { session_id: ID; kinds?: SlotKind[] },
+    ctx: CallOptions,
+  ): AsyncIterable<SlotsWatchEvent>;
   getSlot(params: { session_id: ID; slot_id: ID; max_turns?: number }, ctx: CallOptions): Promise<SlotSnapshot>;
   watchSlot(params: { session_id: ID; slot_id: ID; max_turns?: number }, ctx: CallOptions): AsyncIterable<SlotWatchEvent>;
 }
@@ -127,6 +146,9 @@ export const AAP_METHODS = {
   SET_SELECTIONS: "sessions.set_selections",
   RUN_COMMAND: "sessions.run_command",
   INTERACT: "sessions.interact",
+  GET_COMMANDS: "sessions.get_commands",
+  GET_SLOTS: "sessions.get_slots",
+  WATCH_SLOTS: "sessions.watch_slots",
   GET_SLOT: "sessions.get_slot",
   WATCH_SLOT: "sessions.watch_slot",
 } as const;
@@ -184,6 +206,10 @@ export async function dispatchUnary(
       return handler.runCommand(params as Parameters<AapHandler["runCommand"]>[0], ctx);
     case AAP_METHODS.INTERACT:
       return handler.interact(params as Parameters<AapHandler["interact"]>[0], ctx);
+    case AAP_METHODS.GET_COMMANDS:
+      return handler.getCommands(params as { session_id: ID }, ctx);
+    case AAP_METHODS.GET_SLOTS:
+      return handler.getSlots(params as Parameters<AapHandler["getSlots"]>[0], ctx);
     case AAP_METHODS.GET_SLOT:
       return handler.getSlot(params as Parameters<AapHandler["getSlot"]>[0], ctx);
     default: {
@@ -204,10 +230,16 @@ export async function* dispatchStream(
       yield* handler.watchAgents({} as Record<string, never>, ctx);
       return;
     case AAP_METHODS.WATCH_SESSIONS:
-      yield* handler.watchSessions(params as { agent?: string; cwd?: string }, ctx);
+      yield* handler.watchSessions(params as { agent?: string; cwd?: string; summary_only?: boolean }, ctx);
       return;
     case AAP_METHODS.WATCH_SESSION:
-      yield* handler.watchSession(params as { session_id: ID; max_turns?: number }, ctx);
+      yield* handler.watchSession(
+        params as { session_id: ID; max_turns?: number; include_commands?: boolean; slot_kinds?: SlotKind[] },
+        ctx,
+      );
+      return;
+    case AAP_METHODS.WATCH_SLOTS:
+      yield* handler.watchSlots(params as { session_id: ID; kinds?: SlotKind[] }, ctx);
       return;
     case AAP_METHODS.WATCH_SLOT:
       yield* handler.watchSlot(params as { session_id: ID; slot_id: ID; max_turns?: number }, ctx);
@@ -242,14 +274,14 @@ export class AapClient {
   }
 
   getSessions(
-    params: { agent?: string; cwd?: string; cursor?: string; limit?: number } = {},
+    params: { agent?: string; cwd?: string; cursor?: string; limit?: number; summary_only?: boolean } = {},
     options?: CallOptions,
   ): Promise<{ sessions: Session[]; next_cursor?: string }> {
     return this.transport.unary(AAP_METHODS.GET_SESSIONS, params, options);
   }
 
   watchSessions(
-    params: { agent?: string; cwd?: string } = {},
+    params: { agent?: string; cwd?: string; summary_only?: boolean } = {},
     options?: CallOptions,
   ): AsyncIterable<SessionsWatchEvent> {
     return this.transport.stream(AAP_METHODS.WATCH_SESSIONS, params, options);
@@ -292,7 +324,10 @@ export class AapClient {
     return this.transport.unary(AAP_METHODS.RUN_ACTION, params, options);
   }
 
-  getSnapshot(params: { session_id: ID; max_turns?: number }, options?: CallOptions): Promise<Snapshot> {
+  getSnapshot(
+    params: { session_id: ID; max_turns?: number; include_commands?: boolean; slot_kinds?: SlotKind[] },
+    options?: CallOptions,
+  ): Promise<Snapshot> {
     return this.transport.unary(AAP_METHODS.GET_SNAPSHOT, params, options);
   }
 
@@ -303,7 +338,10 @@ export class AapClient {
     return this.transport.unary(AAP_METHODS.GET_TIMELINE, params, options);
   }
 
-  watchSession(params: { session_id: ID; max_turns?: number }, options?: CallOptions): AsyncIterable<WatchEvent> {
+  watchSession(
+    params: { session_id: ID; max_turns?: number; include_commands?: boolean; slot_kinds?: SlotKind[] },
+    options?: CallOptions,
+  ): AsyncIterable<WatchEvent> {
     return this.transport.stream(AAP_METHODS.WATCH_SESSION, params, options);
   }
 
@@ -360,6 +398,24 @@ export class AapClient {
     options?: CallOptions,
   ): Promise<{ resolved: boolean }> {
     return this.transport.unary(AAP_METHODS.INTERACT, params, options);
+  }
+
+  getCommands(sessionId: ID, options?: CallOptions): Promise<{ commands: Command[] }> {
+    return this.transport.unary(AAP_METHODS.GET_COMMANDS, { session_id: sessionId }, options);
+  }
+
+  getSlots(
+    params: { session_id: ID; kinds?: SlotKind[] },
+    options?: CallOptions,
+  ): Promise<{ slots: SlotSummary[] }> {
+    return this.transport.unary(AAP_METHODS.GET_SLOTS, params, options);
+  }
+
+  watchSlots(
+    params: { session_id: ID; kinds?: SlotKind[] },
+    options?: CallOptions,
+  ): AsyncIterable<SlotsWatchEvent> {
+    return this.transport.stream(AAP_METHODS.WATCH_SLOTS, params, options);
   }
 
   getSlot(params: { session_id: ID; slot_id: ID; max_turns?: number }, options?: CallOptions): Promise<SlotSnapshot> {

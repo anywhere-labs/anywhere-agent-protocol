@@ -105,6 +105,38 @@ async function runCoreConformanceSuite(
     const afterInterrupt = await client.getSnapshot({ session_id: session.id });
     assert.equal(afterInterrupt.session.status, "idle");
     assert.equal(afterInterrupt.turns.at(-1)?.status, "interrupted");
+
+    // On-demand session projections & extras (`summary_only`, `include_commands`, `slot_kinds`, `getCommands`, `getSlots`, `watchSlots`)
+    const slimListed = await client.getSessions({ summary_only: true });
+    const slimSelf = slimListed.sessions.find((s) => s.id === session.id);
+    assert.ok(slimSelf, `${label}: summary_only getSessions should include session`);
+    assert.deepEqual(slimSelf.commands, [], `${label}: summary_only strips commands`);
+    assert.deepEqual(slimSelf.selections, [], `${label}: summary_only strips selections`);
+
+    const slimSnap = await client.getSnapshot({
+      session_id: session.id,
+      include_commands: false,
+      slot_kinds: ["timeline"],
+    });
+    assert.deepEqual(slimSnap.session.commands, [], `${label}: include_commands=false strips commands`);
+    assert.equal(slimSnap.session.capabilities.compact?.available, true, `${label}: derived compact capability preserved`);
+
+    const { commands } = await client.getCommands(session.id);
+    assert.ok(commands.some((c) => c.id === "compact"), `${label}: getCommands returns full command catalog`);
+
+    const { slots } = await client.getSlots({ session_id: session.id });
+    assert.ok(Array.isArray(slots), `${label}: getSlots returns array`);
+
+    const slotsAc = new AbortController();
+    let gotSlotsSnap = false;
+    for await (const ev of client.watchSlots({ session_id: session.id }, { signal: slotsAc.signal })) {
+      if (ev.type === "slots_snapshot") {
+        gotSlotsSnap = true;
+        slotsAc.abort();
+        break;
+      }
+    }
+    assert.equal(gotSlotsSnap, true, `${label}: watchSlots yields initial slots_snapshot`);
   } finally {
     await teardown();
   }
