@@ -460,6 +460,15 @@ export class AapSessionEngine {
     return rec.epoch;
   }
 
+  /** Pushes the current snapshot to any active session watchers without rotating the epoch. */
+  pushSnapshotToWatchers(sessionId: ID): void {
+    const rec = this.requireRecord(sessionId);
+    if (rec.watchers.size === 0) return;
+    for (const w of rec.watchers) {
+      w.queue.push({ type: "snapshot", snapshot: this.getSnapshot(sessionId, w.maxTurns) });
+    }
+  }
+
   // ── Turns & Items (Monotonic Seq + Immutable IDs within Epoch) ─────────────────────────────────
 
   allocateTurnSeq(sessionId: ID, slotId?: ID): number {
@@ -517,6 +526,35 @@ export class AapSessionEngine {
           })()
         : rec.turns.get(turnId);
     return turn ? structuredClone(turn) : undefined;
+  }
+
+  /** Looks up a single item inside a turn without cloning the entire turn. */
+  getItem(sessionId: ID, turnId: ID, itemId: ID, slotId?: ID): TimelineItem | undefined {
+    const rec = this.requireRecord(sessionId);
+    const turn =
+      slotId !== undefined
+        ? (() => {
+            const slotRec = rec.slots.get(slotId);
+            return slotRec?.kind === "timeline" ? slotRec.turns.get(turnId) : undefined;
+          })()
+        : rec.turns.get(turnId);
+    if (!turn) return undefined;
+    const found = turn.items.find((it) => it.id === itemId);
+    return found ? structuredClone(found) : undefined;
+  }
+
+  /** Checks whether an item id already exists in a turn without cloning. */
+  hasItem(sessionId: ID, turnId: ID, itemId: ID, slotId?: ID): boolean {
+    const rec = this.requireRecord(sessionId);
+    const turn =
+      slotId !== undefined
+        ? (() => {
+            const slotRec = rec.slots.get(slotId);
+            return slotRec?.kind === "timeline" ? slotRec.turns.get(turnId) : undefined;
+          })()
+        : rec.turns.get(turnId);
+    if (!turn) return false;
+    return turn.items.some((it) => it.id === itemId);
   }
 
   upsertTurn(
@@ -593,7 +631,8 @@ export class AapSessionEngine {
       }
       const turn = slotRec.turns.get(turnId);
       if (!turn) throw new AapError("not_found", `Turn ${turnId} not found in slot ${slotId}`);
-      const existing = turn.items.find((it) => it.id === item.id);
+      const existingIdx = turn.items.findIndex((it) => it.id === item.id);
+      const existing = existingIdx >= 0 ? turn.items[existingIdx] : undefined;
       if (existing && existing.seq !== item.seq) {
         throw new AapError("internal", `Immutable item.seq violated for ${item.id}: ${existing.seq} -> ${item.seq}`);
       }
@@ -601,9 +640,13 @@ export class AapSessionEngine {
       if (item.seq >= prevNext) slotRec.nextItemSeqByTurn.set(turnId, item.seq + 1);
 
       const cloned = structuredClone(item);
-      const map = new Map(turn.items.map((it) => [it.id, it]));
-      map.set(cloned.id, cloned);
-      turn.items = sortItems([...map.values()]);
+      if (existingIdx >= 0) {
+        turn.items[existingIdx] = cloned;
+      } else if (turn.items.length === 0 || cloned.seq >= turn.items[turn.items.length - 1]!.seq) {
+        turn.items.push(cloned);
+      } else {
+        turn.items = sortItems([...turn.items, cloned]);
+      }
 
       if (!options?.silent) {
         const watchers = rec.slotWatchers.get(slotId);
@@ -623,7 +666,8 @@ export class AapSessionEngine {
 
     const turn = rec.turns.get(turnId);
     if (!turn) throw new AapError("not_found", `Turn ${turnId} not found in session ${sessionId}`);
-    const existing = turn.items.find((it) => it.id === item.id);
+    const existingIdx = turn.items.findIndex((it) => it.id === item.id);
+    const existing = existingIdx >= 0 ? turn.items[existingIdx] : undefined;
     if (existing && existing.seq !== item.seq) {
       throw new AapError("internal", `Immutable item.seq violated for ${item.id}: ${existing.seq} -> ${item.seq}`);
     }
@@ -631,9 +675,13 @@ export class AapSessionEngine {
     if (item.seq >= prevNext) rec.nextItemSeqByTurn.set(turnId, item.seq + 1);
 
     const cloned = structuredClone(item);
-    const map = new Map(turn.items.map((it) => [it.id, it]));
-    map.set(cloned.id, cloned);
-    turn.items = sortItems([...map.values()]);
+    if (existingIdx >= 0) {
+      turn.items[existingIdx] = cloned;
+    } else if (turn.items.length === 0 || cloned.seq >= turn.items[turn.items.length - 1]!.seq) {
+      turn.items.push(cloned);
+    } else {
+      turn.items = sortItems([...turn.items, cloned]);
+    }
 
     if (!options?.silent) {
       for (const w of rec.watchers) {

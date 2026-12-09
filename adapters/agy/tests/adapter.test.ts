@@ -1479,3 +1479,257 @@ describe("AgyAgentAdapter — Local Permissions presets & settings.json sync", (
     assert.equal((await adapter.getSnapshot({ session_id: sid }, ctx)).interactions.length, 0);
   });
 });
+
+describe("AgyAgentAdapter — fast routing, lazy brain slots & subagent turn placement", () => {
+  const createSummariesDb = (
+    geminiDir: string,
+    dir: string,
+    rows: Array<{ id: string; appDataDir: string; title?: string; updatedAt: string; stepCount?: number }>,
+    parents: Array<{ childId: string; parentId: string }> = [],
+  ): void => {
+    mkdirSync(path.join(geminiDir, dir), { recursive: true });
+    const db = new DatabaseSync(path.join(geminiDir, dir, "conversation_summaries.db"));
+    db.exec(`
+      CREATE TABLE conversation_summaries (
+        conversation_id text PRIMARY KEY, title text NOT NULL DEFAULT '', preview text NOT NULL DEFAULT '',
+        step_count integer NOT NULL DEFAULT 0, last_modified_time datetime NOT NULL,
+        workspace_uris text NOT NULL, status text NOT NULL DEFAULT '', source text NOT NULL DEFAULT '',
+        project_id text NOT NULL DEFAULT '', agent_name text NOT NULL DEFAULT '',
+        parent_conversation_id text NOT NULL DEFAULT '', nesting_depth integer NOT NULL DEFAULT 0,
+        battle_id text NOT NULL DEFAULT '', winning_conversation_id text NOT NULL DEFAULT '',
+        not_fully_idle numeric NOT NULL DEFAULT false, killed numeric NOT NULL DEFAULT false,
+        last_user_input_time datetime NOT NULL, last_user_input_step_index integer NOT NULL DEFAULT -1,
+        app_data_dir text NOT NULL DEFAULT '', raw_summary blob, group_id text NOT NULL DEFAULT ''
+      );
+      CREATE TABLE conversation_parents (
+        conversation_id text PRIMARY KEY,
+        parent_id text NOT NULL
+      );
+    `);
+    const insertSummary = db.prepare(
+      `INSERT INTO conversation_summaries
+         (conversation_id, title, step_count, last_modified_time, workspace_uris, last_user_input_time, app_data_dir)
+       VALUES (?, ?, ?, ?, '["file:///tmp"]', ?, ?)`,
+    );
+    for (const r of rows) {
+      insertSummary.run(r.id, r.title ?? "", r.stepCount ?? 5, r.updatedAt, r.updatedAt, r.appDataDir);
+    }
+    const insertParent = db.prepare(`INSERT INTO conversation_parents (conversation_id, parent_id) VALUES (?, ?)`);
+    for (const p of parents) {
+      insertParent.run(p.childId, p.parentId);
+    }
+    db.close();
+  };
+
+  it("trusts the real conversation file directory over cross-dir synced summary copies and avoids wrong-worker session/load", async () => {
+    const root = mkdtempSync(path.join(os.tmpdir(), "agy-sync-dir-"));
+    const geminiDir = path.join(root, "gemini");
+    const cwd = path.join(root, "cwd");
+    mkdirSync(cwd, { recursive: true });
+
+    const cliSessionId = "9536194f-3fea-4e59-b901-0640f6e886fe";
+    const appSessionId = "59640c02-71aa-404d-9b93-250abbdf716a";
+    mkdirSync(path.join(geminiDir, "antigravity-cli", "conversations"), { recursive: true });
+    mkdirSync(path.join(geminiDir, "antigravity", "conversations"), { recursive: true });
+    writeFileSync(path.join(geminiDir, "antigravity-cli", "conversations", `${cliSessionId}.db`), "cli-db");
+    writeFileSync(path.join(geminiDir, "antigravity", "conversations", `${appSessionId}.db`), "app-db");
+
+    // Antigravity Desktop syncs CLI summaries into `antigravity/conversation_summaries.db` while
+    // stamping `app_data_dir = "antigravity"`, blanking `title`, and writing a newer sync timestamp.
+    createSummariesDb(geminiDir, "antigravity-cli", [
+      { id: cliSessionId, appDataDir: "antigravity-cli", title: "CLI Chat Title", updatedAt: "2026-12-09 09:16:20+00:00" },
+      { id: appSessionId, appDataDir: "antigravity", title: "Desktop Chat", updatedAt: "2026-12-09 08:31:11+00:00" },
+    ]);
+    createSummariesDb(geminiDir, "antigravity", [
+      { id: cliSessionId, appDataDir: "antigravity", title: "", updatedAt: "2026-12-09 09:16:37+00:00" },
+      { id: appSessionId, appDataDir: "antigravity", title: "Desktop Chat", updatedAt: "2026-12-09 08:31:18+00:00" },
+    ]);
+
+    const fake = new FakeAgy();
+    const adapter = await AgyAgentAdapter.connect({
+      geminiDir,
+      defaultCwd: cwd,
+      cliRunner: makeCli(),
+      spawner: fake.spawner,
+    });
+    try {
+      await waitFor(() => fake.peers.length, (n) => n === 2, "secondary worker pre-warmed");
+      const cliPeer = fake.peerFor("antigravity-cli");
+      const appPeer = fake.peerFor("antigravity");
+
+      cliPeer.on("session/load", (p) => {
+        cliPeer.update(String(p.sessionId), { sessionUpdate: "user_message_chunk", content: { type: "text", text: "hi" } });
+        cliPeer.update(String(p.sessionId), { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "hello" } });
+        return { cwd };
+      });
+      appPeer.on("session/load", () => {
+        throw new FakeRpcError(-32603, "trajectory not found in antigravity store");
+      });
+
+      const listed = await adapter.getSessions({}, ctx);
+      const cliListed = listed.sessions.find((s) => s.id === cliSessionId);
+      assert.ok(cliListed);
+      assert.equal(cliListed.ext?.["agy/app_data_dir"], "antigravity-cli");
+      assert.equal(cliListed.title, "CLI Chat Title");
+
+      const snap = await adapter.getSnapshot({ session_id: cliSessionId }, ctx);
+      assert.equal(snap.session.ext?.["agy/app_data_dir"], "antigravity-cli");
+      assert.equal(snap.turns.length, 1);
+      assert.equal(appPeer.requestsOf("session/load").length, 0, "must never stall calling session/load on the wrong worker");
+      assert.equal(cliPeer.requestsOf("session/load").length, 1);
+    } finally {
+      await adapter.close();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("skips session/load for orphaned summaries missing a conversation file on disk and hydrates from transcript immediately", async () => {
+    const { adapter, fake, geminiDir } = await setup();
+    const otherId = "11111111-1111-1111-1111-111111111111";
+    const orphanId = "b2650ff0-ee1d-45da-b952-5c3c65770d0a";
+    mkdirSync(path.join(geminiDir, "antigravity-cli", "conversations"), { recursive: true });
+    writeFileSync(path.join(geminiDir, "antigravity-cli", "conversations", `${otherId}.db`), "real-db");
+    createSummariesDb(geminiDir, "antigravity-cli", [
+      { id: orphanId, appDataDir: "antigravity-cli", title: "Orphaned smoke", updatedAt: "2026-12-08 04:00:11+00:00" },
+    ]);
+    const logDir = path.join(geminiDir, "antigravity-cli", "brain", orphanId, ".system_generated", "logs");
+    mkdirSync(logDir, { recursive: true });
+    writeFileSync(
+      path.join(logDir, "transcript.jsonl"),
+      [
+        JSON.stringify({ step_index: 0, type: "USER_INPUT", content: "hello orphan" }),
+        JSON.stringify({ step_index: 1, type: "PLANNER_RESPONSE", response: "recovered from transcript" }),
+      ].join("\n"),
+    );
+
+    const peer = fake.peerFor("antigravity-cli");
+    await adapter.getSessions({}, ctx);
+    const snap = await adapter.getSnapshot({ session_id: orphanId }, ctx);
+    assert.equal(peer.requestsOf("session/load").length, 0, "must skip session/load when trajectory file is absent on disk");
+    assert.equal(snap.session.ext?.["agy/hydrated_from"], "transcript");
+    assert.equal(snap.turns.length, 1);
+  });
+
+  it("places subagent slot_refs in their actual parent turns before the final message, never piles unmatched subagents onto the last turn, and lazily hydrates slot bodies on getSlot", async () => {
+    const { adapter, fake, geminiDir, cwd } = await setup();
+    const sessionId = "cc243727-5e6f-45d8-99a4-1abe4195d09e";
+    const childA = "306965e7-7434-42ff-9829-e5d7ea25c196";
+    const childB = "aeee99b5-0015-4ebe-8465-bde869b6fbb9";
+    const orphanChild = "deadbeef-0000-4000-8000-000000000001";
+    const ts = "2026-12-05T13:52:21Z";
+
+    mkdirSync(path.join(geminiDir, "antigravity-cli", "conversations"), { recursive: true });
+    writeFileSync(path.join(geminiDir, "antigravity-cli", "conversations", `${sessionId}.db`), "stub");
+    createSummariesDb(
+      geminiDir,
+      "antigravity-cli",
+      [{ id: sessionId, appDataDir: "antigravity-cli", title: "Subagent placement", updatedAt: "2026-12-05 13:52:21+00:00" }],
+      [
+        { childId: childA, parentId: sessionId },
+        { childId: childB, parentId: sessionId },
+        { childId: orphanChild, parentId: sessionId },
+      ],
+    );
+
+    const brainDir = path.join(geminiDir, "antigravity-cli", "brain", sessionId);
+    mkdirSync(path.join(brainDir, ".system_generated", "logs"), { recursive: true });
+    mkdirSync(path.join(brainDir, ".system_generated", "tasks"), { recursive: true });
+    writeFileSync(path.join(brainDir, "plan.md"), "# Plan\n\nline 2\n");
+    writeFileSync(path.join(brainDir, ".system_generated", "tasks", "task-1.log"), "build ok\n");
+
+    const childALogDir = path.join(geminiDir, "antigravity-cli", "brain", childA, ".system_generated", "logs");
+    mkdirSync(childALogDir, { recursive: true });
+    writeFileSync(
+      path.join(childALogDir, "transcript.jsonl"),
+      [
+        JSON.stringify({ step_index: 0, type: "USER_INPUT", content: "audit security", created_at: ts }),
+        JSON.stringify({ step_index: 1, type: "PLANNER_RESPONSE", response: "security looks solid", created_at: ts }),
+      ].join("\n"),
+    );
+
+    writeFileSync(
+      path.join(brainDir, ".system_generated", "logs", "transcript.jsonl"),
+      [
+        JSON.stringify({ step_index: 1, type: "USER_INPUT", created_at: ts, content: "<USER_REQUEST>\n先开始吧\n</USER_REQUEST>" }),
+        JSON.stringify({
+          step_index: 2,
+          type: "PLANNER_RESPONSE",
+          created_at: ts,
+          tool_calls: [{ name: "invoke_subagent", args: { Role: "\"Security Auditor\"", TypeName: "\"self\"" } }],
+        }),
+        JSON.stringify({ step_index: 3, type: "GENERIC", created_at: ts, content: `{"conversationId":"${childA}"}` }),
+        JSON.stringify({ step_index: 4, type: "PLANNER_RESPONSE", created_at: ts, response: "已启动安全审计。" }),
+        JSON.stringify({ step_index: 5, type: "USER_INPUT", created_at: ts, content: "<USER_REQUEST>\n继续下一步\n</USER_REQUEST>" }),
+        JSON.stringify({
+          step_index: 6,
+          type: "PLANNER_RESPONSE",
+          created_at: ts,
+          tool_calls: [{ name: "invoke_subagent", args: { Role: "\"Hub Engineer\"", TypeName: "\"self\"" } }],
+        }),
+        JSON.stringify({ step_index: 7, type: "GENERIC", created_at: ts, content: `{"conversationId":"${childB}"}` }),
+        JSON.stringify({ step_index: 8, type: "PLANNER_RESPONSE", created_at: ts, response: "已启动 Hub 工程。" }),
+        JSON.stringify({ step_index: 9, type: "USER_INPUT", created_at: ts, content: "<USER_REQUEST>\n检查最终进度\n</USER_REQUEST>" }),
+        JSON.stringify({ step_index: 10, type: "PLANNER_RESPONSE", created_at: ts, response: "全部完成。" }),
+      ].join("\n") + "\n",
+    );
+
+    const peer = fake.peerFor("antigravity-cli");
+    peer.on("session/load", () => {
+      peer.update(sessionId, { sessionUpdate: "user_message_chunk", content: { type: "text", text: "先开始吧" } });
+      peer.update(sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "已启动安全审计。" } });
+      peer.update(sessionId, { sessionUpdate: "user_message_chunk", content: { type: "text", text: "继续下一步" } });
+      peer.update(sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "已启动 Hub 工程。" } });
+      peer.update(sessionId, { sessionUpdate: "user_message_chunk", content: { type: "text", text: "检查最终进度" } });
+      peer.update(sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "全部完成。" } });
+      return { sessionId, cwd };
+    });
+
+    const snap = await adapter.getSnapshot({ session_id: sessionId }, ctx);
+    assert.equal(snap.turns.length, 3);
+
+    // Turn 1 has childA BEFORE its concluding message
+    assert.deepEqual(
+      snap.turns[0]!.items.map((it) => it.type),
+      ["user", "slot_ref", "message"],
+    );
+    assert.equal(
+      snap.turns[0]!.items[1]!.type === "slot_ref" ? snap.turns[0]!.items[1]!.slot_id : "",
+      `subagent:${childA}`,
+    );
+
+    // Turn 2 has childB BEFORE its concluding message
+    assert.deepEqual(
+      snap.turns[1]!.items.map((it) => it.type),
+      ["user", "slot_ref", "message"],
+    );
+    assert.equal(
+      snap.turns[1]!.items[1]!.type === "slot_ref" ? snap.turns[1]!.items[1]!.slot_id : "",
+      `subagent:${childB}`,
+    );
+
+    // Turn 3 (last turn) has ZERO stray subagents — neither childA/childB nor orphanChild
+    assert.deepEqual(
+      snap.turns[2]!.items.map((it) => it.type),
+      ["user", "message"],
+    );
+
+    // Unmatched orphan remains in the slot panel without polluting the timeline
+    assert.ok(snap.slots.some((s) => s.id === `subagent:${orphanChild}`));
+    assert.equal(snap.slots.find((s) => s.id === `subagent:${childA}`)?.parent_turn_id, snap.turns[0]!.id);
+    assert.equal(snap.slots.find((s) => s.id === `subagent:${childB}`)?.parent_turn_id, snap.turns[1]!.id);
+
+    // Lazy getSlot hydrates document, log, and subagent bodies on demand while preserving parent_turn_id
+    const docSlot = await adapter.getSlot({ session_id: sessionId, slot_id: "artifact:plan.md" }, ctx);
+    assert.equal(docSlot.kind, "document");
+    assert.equal(docSlot.content, "# Plan\n\nline 2\n");
+
+    const logSlot = await adapter.getSlot({ session_id: sessionId, slot_id: "task:task-1" }, ctx);
+    assert.equal(logSlot.kind, "log");
+    assert.equal(logSlot.text, "build ok\n");
+
+    const subSlot = await adapter.getSlot({ session_id: sessionId, slot_id: `subagent:${childA}` }, ctx);
+    assert.equal(subSlot.kind, "timeline");
+    assert.equal(subSlot.turns.length, 1);
+    assert.equal(subSlot.slot.parent_turn_id, snap.turns[0]!.id);
+  });
+});
