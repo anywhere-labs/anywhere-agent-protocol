@@ -147,6 +147,8 @@ export interface AgyAdapterOptions {
   geminiDir?: string;
   primaryAppDataDir?: string;
   secondaryAppDataDirs?: readonly string[];
+  /** App data directory for newly created sessions. Defaults to `primaryAppDataDir`. */
+  createAppDataDir?: string;
   env?: NodeJS.ProcessEnv;
   clientInfo?: { name: string; version: string };
   cliRunner?: AgyCliRunner;
@@ -433,6 +435,7 @@ export class AgyAgentAdapter implements AapHandler {
   readonly geminiDir: string;
   readonly primaryAppDataDir: string;
   protected readonly secondaryAppDataDirs: readonly string[];
+  protected createAppDataDirValue: string;
   protected readonly agentId: string;
   protected readonly agentTitle: string;
   protected readonly defaultCwd: string;
@@ -470,7 +473,13 @@ export class AgyAgentAdapter implements AapHandler {
     this.geminiDir = options.geminiDir ?? path.join(os.homedir(), ".gemini");
     this.primaryAppDataDir = options.primaryAppDataDir ?? DEFAULT_PRIMARY_APP_DATA_DIR;
     this.secondaryAppDataDirs =
-      options.secondaryAppDataDirs ?? (options.primaryAppDataDir ? [] : [DEFAULT_SECONDARY_APP_DATA_DIR]);
+      options.secondaryAppDataDirs ??
+      (options.primaryAppDataDir
+        ? options.primaryAppDataDir === DEFAULT_SECONDARY_APP_DATA_DIR
+          ? [DEFAULT_PRIMARY_APP_DATA_DIR]
+          : []
+        : [DEFAULT_SECONDARY_APP_DATA_DIR]);
+    this.createAppDataDirValue = options.createAppDataDir?.trim() || this.primaryAppDataDir;
     this.permissionPreset = readAgySettingsPresetSync(this.geminiDir, this.primaryAppDataDir, options.acpArgs);
     // The catalog only changes when the account gains or loses models; fetching it costs a network
     // round trip or a language-server start, so keep it for minutes, not seconds.
@@ -517,10 +526,25 @@ export class AgyAgentAdapter implements AapHandler {
     // lightweight warm-up RPC on the primary worker and any secondary app-data dir present on disk so
     // opening the first conversation does not wait ~2–3s for cold backend boot + OAuth + model fetch.
     void this.warmWorkerBackend(primary);
-    for (const secDir of this.secondaryAppDataDirs) {
-      if (this.hasLocalAppDataDir(secDir)) {
-        void this.ensureAndWarmWorker(secDir);
+    for (const dir of this.appDataDirs()) {
+      if (dir === this.primaryAppDataDir) continue;
+      if (dir === this.createAppDataDirValue || this.hasLocalAppDataDir(dir)) {
+        void this.ensureAndWarmWorker(dir);
       }
+    }
+  }
+
+  get createAppDataDir(): string {
+    return this.createAppDataDirValue;
+  }
+
+  setCreateAppDataDir(appDataDir: string): void {
+    const normalized = appDataDir.trim() || this.primaryAppDataDir;
+    if (this.createAppDataDirValue === normalized) return;
+    this.createAppDataDirValue = normalized;
+    this.syncAgentDescriptor();
+    if (!this.closed) {
+      void this.ensureAndWarmWorker(normalized);
     }
   }
 
@@ -585,7 +609,8 @@ export class AgyAgentAdapter implements AapHandler {
       ext: {
         "agy/acp_protocol_version": this.init.protocolVersion,
         "agy/primary_app_data_dir": this.primaryAppDataDir,
-        "agy/app_data_dirs": [this.primaryAppDataDir, ...this.secondaryAppDataDirs],
+        "agy/create_app_data_dir": this.createAppDataDirValue,
+        "agy/app_data_dirs": this.appDataDirs(),
       },
     };
     this.engine.upsertAgent(desc);
@@ -785,7 +810,7 @@ export class AgyAgentAdapter implements AapHandler {
   protected buildSessionActions(st: ManagedSessionState) {
     return buildAgySessionActions({
       running: st.running,
-      isPrimaryCliDir: st.appDataDir === this.primaryAppDataDir,
+      isPrimaryCliDir: st.appDataDir === DEFAULT_PRIMARY_APP_DATA_DIR,
       hasPrecompactBackup: hasPrecompactBackupSync(this.geminiDir, st.appDataDir, st.sessionId),
     });
   }
@@ -943,7 +968,11 @@ export class AgyAgentAdapter implements AapHandler {
   // ── Local store index & session listing ───────────────────────────────────────────────────────
 
   protected appDataDirs(): string[] {
-    return [this.primaryAppDataDir, ...this.secondaryAppDataDirs];
+    const dirs = [this.primaryAppDataDir, ...this.secondaryAppDataDirs];
+    if (!dirs.includes(this.createAppDataDirValue)) {
+      dirs.push(this.createAppDataDirValue);
+    }
+    return dirs;
   }
 
   protected readIndex() {
@@ -993,7 +1022,7 @@ export class AgyAgentAdapter implements AapHandler {
         summary.stepCount === 0 &&
         !summary.title?.trim() &&
         !summary.preview?.trim() &&
-        !hasSessionContentSync(this.geminiDir, [summary.appDataDir, this.primaryAppDataDir, ...this.secondaryAppDataDirs], id)
+        !hasSessionContentSync(this.geminiDir, [summary.appDataDir, ...this.appDataDirs()], id)
       ) {
         this.listedIds.delete(id);
         continue;
@@ -1014,54 +1043,61 @@ export class AgyAgentAdapter implements AapHandler {
     // Skipped for local fs.watch callbacks because `session/list` itself touches `conversation_summaries.db`,
     // which would otherwise re-trigger the watcher in a tight 300ms feedback loop.
     if (includeServerList) {
-      try {
-        const worker = await this.pool.ensureWorker();
-        let cursor: string | undefined;
-        for (let page = 0; page < 10; page++) {
-          const res = await worker.rpc.request<{ sessions?: AgySessionListEntry[]; nextCursor?: string }>(
-            "session/list",
-            cursor ? { cursor } : {},
-            signal,
-          );
-          for (const entry of res?.sessions ?? []) {
-            const id = entry.sessionId;
-            if (!id) continue;
-            seen.add(id);
-            if (this.childIds.has(id) || this.archivedIds.has(id) || this.deletedIds.has(id)) continue;
-            const summary = index.summaries.get(id);
-            // The server lists the same placeholders the summary rows hold; drop them here too.
-            if (
-              summary &&
-              summary.stepCount === 0 &&
-              !summary.title?.trim() &&
-              !summary.preview?.trim() &&
-              !hasSessionContentSync(this.geminiDir, [summary.appDataDir, this.primaryAppDataDir, ...this.secondaryAppDataDirs], id) &&
-              !this.engine.hasSession(id)
-            ) {
-              continue;
+      const serverListDirs =
+        this.createAppDataDirValue !== this.primaryAppDataDir
+          ? [this.primaryAppDataDir, this.createAppDataDirValue]
+          : [this.primaryAppDataDir];
+      for (const listDir of serverListDirs) {
+        try {
+          const worker = await this.pool.ensureWorker(listDir);
+          let cursor: string | undefined;
+          for (let page = 0; page < 10; page++) {
+            const res = await worker.rpc.request<{ sessions?: AgySessionListEntry[]; nextCursor?: string }>(
+              "session/list",
+              cursor ? { cursor } : {},
+              signal,
+            );
+            for (const entry of res?.sessions ?? []) {
+              const id = entry.sessionId;
+              if (!id) continue;
+              seen.add(id);
+              if (this.childIds.has(id) || this.archivedIds.has(id) || this.deletedIds.has(id)) continue;
+              const summary = index.summaries.get(id);
+              // The server lists the same placeholders the summary rows hold; drop them here too.
+              if (
+                summary &&
+                summary.stepCount === 0 &&
+                !summary.title?.trim() &&
+                !summary.preview?.trim() &&
+                !hasSessionContentSync(this.geminiDir, [summary.appDataDir, ...this.appDataDirs()], id) &&
+                !this.engine.hasSession(id)
+              ) {
+                continue;
+              }
+              const serverTitle = typeof entry.title === "string" ? entry.title : undefined;
+              const title = this.listTitleFor(id, summary?.title?.trim() || serverTitle, summary?.preview);
+              const updatedAt = entry.updatedAt ?? summary?.updatedAt;
+              const diskDir = findConversationFileAppDataDir(this.geminiDir, id, [listDir, ...this.appDataDirs()]);
+              this.ensureManagedSession(id, {
+                appDataDir: summary?.appDataDir ?? diskDir ?? listDir,
+                ...(entry.cwd ?? summary?.cwd ? { cwd: entry.cwd ?? summary?.cwd } : {}),
+                ...(title ? { title } : {}),
+                ...(updatedAt ? { updatedAt } : {}),
+              });
+              this.listedIds.add(id);
             }
-            const serverTitle = typeof entry.title === "string" ? entry.title : undefined;
-            const title = this.listTitleFor(id, summary?.title?.trim() || serverTitle, summary?.preview);
-            const updatedAt = entry.updatedAt ?? summary?.updatedAt;
-            this.ensureManagedSession(id, {
-              appDataDir: summary?.appDataDir ?? this.primaryAppDataDir,
-              ...(entry.cwd ?? summary?.cwd ? { cwd: entry.cwd ?? summary?.cwd } : {}),
-              ...(title ? { title } : {}),
-              ...(updatedAt ? { updatedAt } : {}),
-            });
-            this.listedIds.add(id);
+            if (!res?.nextCursor) break;
+            cursor = res.nextCursor;
           }
-          if (!res?.nextCursor) break;
-          cursor = res.nextCursor;
+        } catch (err) {
+          if (err instanceof AapError && err.code === "cancelled") throw err;
+          const mapped = agyErrorToAapError(err);
+          if (mapped.code === "unauthenticated") {
+            this.authenticated = false;
+            this.syncAgentDescriptor();
+          }
+          // Listing must still work from the local index when the worker is unavailable or signed out.
         }
-      } catch (err) {
-        if (err instanceof AapError && err.code === "cancelled") throw err;
-        const mapped = agyErrorToAapError(err);
-        if (mapped.code === "unauthenticated") {
-          this.authenticated = false;
-          this.syncAgentDescriptor();
-        }
-        // Listing must still work from the local index when the worker is unavailable or signed out.
       }
     }
 
@@ -2521,7 +2557,7 @@ export class AgyAgentAdapter implements AapHandler {
     const selections = params.selections ?? {};
     const agentPersona =
       typeof selections.agent === "string" && selections.agent.trim() ? selections.agent.trim() : undefined;
-    const appDataDir = this.primaryAppDataDir;
+    const appDataDir = this.createAppDataDirValue;
 
     this.currentPermissionPreset(true);
     let requestedModePreset: AgyPermissionPreset | undefined;
@@ -2805,10 +2841,10 @@ export class AgyAgentAdapter implements AapHandler {
   }
 
   protected assertPrimaryAppDataDir(st: ManagedSessionState, operation: string): void {
-    if (st.appDataDir !== this.primaryAppDataDir) {
+    if (st.appDataDir !== DEFAULT_PRIMARY_APP_DATA_DIR) {
       throw new AapError(
         "invalid_argument",
-        `${operation} is only available for conversations in the CLI app data directory (${this.primaryAppDataDir})`,
+        `${operation} is only available for conversations in the CLI app data directory (${DEFAULT_PRIMARY_APP_DATA_DIR})`,
       );
     }
   }
@@ -2883,9 +2919,10 @@ export class AgyAgentAdapter implements AapHandler {
     signal: AbortSignal | undefined,
   ): Promise<void> {
     await writeAgySettingsPreset(this.geminiDir, this.primaryAppDataDir, preset);
-    for (const secDir of this.secondaryAppDataDirs) {
-      if (this.hasLocalAppDataDir(secDir)) {
-        await writeAgySettingsPreset(this.geminiDir, secDir, preset);
+    for (const dir of this.appDataDirs()) {
+      if (dir === this.primaryAppDataDir) continue;
+      if (dir === this.createAppDataDirValue || this.hasLocalAppDataDir(dir)) {
+        await writeAgySettingsPreset(this.geminiDir, dir, preset);
       }
     }
     const changed = this.permissionPreset !== preset;

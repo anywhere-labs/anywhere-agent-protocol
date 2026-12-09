@@ -1732,4 +1732,99 @@ describe("AgyAgentAdapter — fast routing, lazy brain slots & subagent turn pla
     assert.equal(subSlot.turns.length, 1);
     assert.equal(subSlot.slot.parent_turn_id, snap.turns[0]!.id);
   });
+
+  it("createAppDataDir and setCreateAppDataDir route new sessions without hiding the other store", async () => {
+    const tmp = mkdtempSync(path.join(os.tmpdir(), "agy-create-dir-"));
+    const cwd = path.join(tmp, "work");
+    const geminiDir = path.join(tmp, "gemini");
+    mkdirSync(cwd, { recursive: true });
+    const existingCliId = "11111111-1111-4111-8111-111111111111";
+    mkdirSync(path.join(geminiDir, "antigravity-cli", "conversations"), { recursive: true });
+    writeFileSync(path.join(geminiDir, "antigravity-cli", "conversations", `${existingCliId}.db`), "cli-db");
+    createSummariesDb(geminiDir, "antigravity-cli", [
+      { id: existingCliId, appDataDir: "antigravity-cli", title: "Existing CLI chat", updatedAt: "2026-12-09 09:00:00+00:00" },
+    ]);
+
+    const fake = new FakeAgy();
+    const adapter = await AgyAgentAdapter.connect({
+      geminiDir,
+      defaultCwd: cwd,
+      createAppDataDir: DEFAULT_SECONDARY_APP_DATA_DIR,
+      spawner: fake.spawner,
+      cliRunner: makeCli(),
+    });
+    try {
+      const ctx = { signal: new AbortController().signal };
+      const { agents: initialAgents } = await adapter.getAgents({}, ctx);
+      assert.equal(initialAgents[0]!.ext?.["agy/create_app_data_dir"], DEFAULT_SECONDARY_APP_DATA_DIR);
+      assert.deepEqual(initialAgents[0]!.ext?.["agy/app_data_dirs"], ["antigravity-cli", DEFAULT_SECONDARY_APP_DATA_DIR]);
+
+      const createdDesktop = await adapter.createSession({ cwd, title: "Desktop chat" }, ctx);
+      assert.equal(createdDesktop.session.ext?.["agy/app_data_dir"], DEFAULT_SECONDARY_APP_DATA_DIR);
+      assert.equal(createdDesktop.session.actions?.some((a) => a.id === "compact_db"), false);
+      await assert.rejects(
+        () => adapter.runSessionAction({ session_id: createdDesktop.session.id, action_id: "compact_db" }, ctx),
+        /CLI app data directory \(antigravity-cli\)/,
+      );
+      const desktopPeer = fake.peerFor(DEFAULT_SECONDARY_APP_DATA_DIR);
+      assert.ok(desktopPeer.requestsOf("session/new").length >= 1);
+      desktopPeer.sessionListEntries.push({
+        sessionId: createdDesktop.session.id,
+        cwd,
+        title: "Desktop chat",
+      });
+
+      // Existing CLI history remains listed and openable even while new sessions go to Desktop dir.
+      const listed = await adapter.getSessions({}, ctx);
+      const listedIds = new Set(listed.sessions.map((s) => s.id));
+      assert.ok(listedIds.has(existingCliId));
+      assert.ok(listedIds.has(createdDesktop.session.id));
+
+      // Switching back to CLI takes effect immediately for the next session without restarting.
+      adapter.setCreateAppDataDir("antigravity-cli");
+      assert.equal(adapter.createAppDataDir, "antigravity-cli");
+      const { agents: updatedAgents } = await adapter.getAgents({}, ctx);
+      assert.equal(updatedAgents[0]!.ext?.["agy/create_app_data_dir"], "antigravity-cli");
+
+      const cliPeer = fake.peerFor("antigravity-cli");
+      cliPeer.on("session/new", (params) => ({
+        sessionId: "cli-sess-2",
+        cwd: params.cwd,
+      }));
+      const createdCli = await adapter.createSession({ cwd, title: "CLI chat" }, ctx);
+      assert.equal(createdCli.session.id, "cli-sess-2");
+      assert.equal(createdCli.session.ext?.["agy/app_data_dir"], "antigravity-cli");
+      assert.equal(createdCli.session.actions?.some((a) => a.id === "compact_db"), true);
+      assert.ok(cliPeer.requestsOf("session/new").length >= 1);
+    } finally {
+      await adapter.close();
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("primaryAppDataDir=antigravity keeps antigravity-cli as secondary and gates compact_db on CLI dir", async () => {
+    const tmp = mkdtempSync(path.join(os.tmpdir(), "agy-primary-desktop-"));
+    const cwd = path.join(tmp, "work");
+    const geminiDir = path.join(tmp, "gemini");
+    mkdirSync(cwd, { recursive: true });
+    const fake = new FakeAgy();
+    const adapter = await AgyAgentAdapter.connect({
+      geminiDir,
+      defaultCwd: cwd,
+      primaryAppDataDir: DEFAULT_SECONDARY_APP_DATA_DIR,
+      spawner: fake.spawner,
+      cliRunner: makeCli(),
+    });
+    try {
+      const ctx = { signal: new AbortController().signal };
+      const { agents } = await adapter.getAgents({}, ctx);
+      assert.deepEqual(agents[0]!.ext?.["agy/app_data_dirs"], [DEFAULT_SECONDARY_APP_DATA_DIR, "antigravity-cli"]);
+      const created = await adapter.createSession({ cwd }, ctx);
+      assert.equal(created.session.ext?.["agy/app_data_dir"], DEFAULT_SECONDARY_APP_DATA_DIR);
+      assert.equal(created.session.actions?.some((a) => a.id === "compact_db"), false);
+    } finally {
+      await adapter.close();
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
 });
