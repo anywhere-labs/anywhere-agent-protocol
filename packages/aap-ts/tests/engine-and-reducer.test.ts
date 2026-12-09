@@ -441,3 +441,67 @@ test("on-demand projections: summary_only, include_commands=false, slot_kinds, g
   watchAc.abort();
   slotsAc.abort();
 });
+
+test("upsertChecklistSlot enriches summary/ext counters, supports failed status, and honors silent mode", async () => {
+  const engine = new AapSessionEngine();
+  engine.registerSession(sampleSession("s_todo"));
+  const now = "2026-12-01T10:00:00Z";
+
+  const watchAc = new AbortController();
+  const watchIter = engine
+    .watchSession("s_todo", 10, watchAc.signal, { slotKinds: ["timeline", "checklist"] })
+    [Symbol.asyncIterator]();
+  const initEv = await watchIter.next();
+  assert.equal(initEv.done, false);
+  assert.equal(initEv.value.type, "snapshot");
+
+  // Silent replay update updates state without emitting events
+  engine.upsertChecklistSlot(
+    "s_todo",
+    { id: "todos", kind: "checklist", role: "plan", title: "Todos", status: "running", updated_at: now },
+    [
+      { id: "step_1", text: "Step one", status: "completed" },
+      { id: "step_2", text: "Step two", status: "in_progress" },
+      { id: "step_3", text: "Step three", status: "failed" },
+    ],
+    { silent: true },
+  );
+  const snap1 = engine.getSnapshot("s_todo", 10, { slotKinds: ["checklist"] });
+  assert.equal(snap1.slots.length, 1);
+  assert.equal(snap1.slots[0]!.summary, "1/3");
+  assert.equal(snap1.slots[0]!.ext?.["aap/checklist_done"], 1);
+  assert.equal(snap1.slots[0]!.ext?.["aap/checklist_total"], 3);
+  assert.equal(snap1.slots[0]!.ext?.["aap/checklist_active"], "Step two");
+  assert.equal(snap1.slots[0]!.ext?.["aap/checklist_failed"], true);
+
+  // Live update broadcasts slot_summary_upsert and clears stale active/failed flags when all done
+  engine.upsertChecklistSlot(
+    "s_todo",
+    { id: "todos", kind: "checklist", role: "plan", title: "Todos", status: "completed", updated_at: now },
+    [
+      { id: "step_1", text: "Step one", status: "completed" },
+      { id: "step_2", text: "Step two", status: "completed" },
+      { id: "step_3", text: "Step three", status: "skipped" },
+    ],
+  );
+  const liveEv = await watchIter.next();
+  assert.equal(liveEv.done, false);
+  assert.equal(liveEv.value.type, "slot_summary_upsert");
+  if (liveEv.value.type === "slot_summary_upsert") {
+    assert.equal(liveEv.value.slot.summary, "2/3");
+    assert.equal(liveEv.value.slot.ext?.["aap/checklist_done"], 2);
+    assert.equal(liveEv.value.slot.ext?.["aap/checklist_total"], 3);
+    assert.equal(liveEv.value.slot.ext?.["aap/checklist_active"], undefined);
+    assert.equal(liveEv.value.slot.ext?.["aap/checklist_failed"], undefined);
+  }
+  const slotSnap = engine.getSlotSnapshot("s_todo", "todos");
+  assert.equal(slotSnap.kind, "checklist");
+  if (slotSnap.kind === "checklist") {
+    assert.deepEqual(
+      slotSnap.entries.map((e) => `${e.id}:${e.status}`),
+      ["step_1:completed", "step_2:completed", "step_3:skipped"],
+    );
+  }
+
+  watchAc.abort();
+});

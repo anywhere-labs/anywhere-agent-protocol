@@ -856,6 +856,60 @@ export function mapAgyPlanEntries(entries: readonly AgyPlanEntry[] | undefined):
   }));
 }
 
+export function isAgyUpdateStepsTool(nameOrTitle: string | undefined): boolean {
+  if (!nameOrTitle) return false;
+  return /^(?:run\s+)?update_steps$/iu.test(nameOrTitle.trim());
+}
+
+function mapAgyStepStatus(raw: unknown): ChecklistEntry["status"] {
+  const value = typeof raw === "string" ? raw.trim().toLowerCase() : "";
+  if (value === "done" || value === "completed" || value === "complete") return "completed";
+  if (value === "in_progress" || value === "running" || value === "active") return "in_progress";
+  if (value === "skipped" || value === "cancelled" || value === "canceled") return "skipped";
+  if (value === "failed" || value === "error") return "failed";
+  return "pending";
+}
+
+/**
+ * Extracts structured checklist entries from Antigravity's `update_steps` tool input.
+ * Accepts both ACP wire objects (`{ steps: [...] }`) and on-disk transcript strings (`{ steps: "[...]" }`).
+ */
+export function parseAgyUpdateStepsInput(input: unknown): ChecklistEntry[] | null {
+  if (!input || typeof input !== "object" || Array.isArray(input)) return null;
+  let rawSteps = (input as Record<string, unknown>).steps;
+  if (typeof rawSteps === "string") {
+    try {
+      rawSteps = JSON.parse(rawSteps);
+    } catch {
+      return null;
+    }
+  }
+  if (!Array.isArray(rawSteps)) return null;
+  const out: ChecklistEntry[] = [];
+  for (let i = 0; i < rawSteps.length; i++) {
+    const entry = rawSteps[i];
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+    const rec = entry as Record<string, unknown>;
+    const rawText =
+      typeof rec.title === "string"
+        ? rec.title
+        : typeof rec.content === "string"
+          ? rec.content
+          : typeof rec.text === "string"
+            ? rec.text
+            : "";
+    const text = rawText.trim();
+    if (!text) continue;
+    const id = typeof rec.id === "string" && rec.id.trim() ? rec.id.trim() : `step_${out.length + 1}`;
+    out.push({
+      id,
+      text,
+      status: mapAgyStepStatus(rec.status),
+    });
+  }
+  return out;
+}
+
 export function buildAgyCapabilities(flags: {
   running: boolean;
   supportsImage: boolean;

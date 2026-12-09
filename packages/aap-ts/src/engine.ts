@@ -990,18 +990,39 @@ export class AapSessionEngine {
     sessionId: ID,
     summary: SlotSummary & { kind: "checklist" },
     entries: ChecklistEntry[],
+    options?: { silent?: boolean },
   ): void {
     const rec = this.requireRecord(sessionId);
-    rec.slotBaseStatus.set(summary.id, summary.status);
-    rec.slots.set(summary.id, {
+    const clonedEntries = structuredClone(entries);
+    const total = clonedEntries.length;
+    const done = clonedEntries.filter((e) => e.status === "completed").length;
+    const active = clonedEntries.find((e) => e.status === "in_progress")?.text;
+    const hasFailed = clonedEntries.some((e) => e.status === "failed");
+    const clonedSummary: SlotSummary & { kind: "checklist" } = structuredClone(summary);
+    if (clonedSummary.summary === undefined && total > 0) {
+      clonedSummary.summary = `${done}/${total}`;
+    }
+    const nextExt: Record<string, unknown> = { ...(clonedSummary.ext ?? {}) };
+    nextExt["aap/checklist_done"] = done;
+    nextExt["aap/checklist_total"] = total;
+    if (active) nextExt["aap/checklist_active"] = active;
+    else delete nextExt["aap/checklist_active"];
+    if (hasFailed) nextExt["aap/checklist_failed"] = true;
+    else delete nextExt["aap/checklist_failed"];
+    clonedSummary.ext = nextExt;
+
+    rec.slotBaseStatus.set(clonedSummary.id, clonedSummary.status);
+    rec.slots.set(clonedSummary.id, {
       kind: "checklist",
-      summary: structuredClone(summary),
-      entries: structuredClone(entries),
+      summary: clonedSummary,
+      entries: clonedEntries,
     });
     this.recomputeDerivedSessionFields(rec);
-    const slotRec = rec.slots.get(summary.id)!;
-    this.broadcastSlotSummary(rec, slotRec.summary);
-    this.broadcastSlotFullSnapshot(rec, summary.id);
+    if (!options?.silent) {
+      const slotRec = rec.slots.get(clonedSummary.id)!;
+      this.broadcastSlotSummary(rec, slotRec.summary);
+      this.broadcastSlotFullSnapshot(rec, clonedSummary.id);
+    }
   }
 
   upsertLogSlot(
