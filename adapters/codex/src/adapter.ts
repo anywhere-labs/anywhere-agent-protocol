@@ -281,6 +281,7 @@ export class CodexAdapter implements AapHandler {
   protected readonly rpc: CodexRpcLike;
   protected catalog: CodexCatalog | null = null;
   protected catalogInflight: Promise<CodexCatalog> | null = null;
+  protected authState: { status: "authenticated" | "unauthenticated"; accountLabel?: string } | null = null;
   protected readonly states = new Map<ID, SessionState>();
   protected readonly resolving = new Map<ID, Promise<SessionState>>();
   private readonly createRequests = new Map<string, {
@@ -350,14 +351,53 @@ export class CodexAdapter implements AapHandler {
     return { id: this.agentId, title: this.agentTitle };
   }
 
+  protected hasEnvCredentials(): boolean {
+    const merged = { ...process.env, ...(this.options.env ?? {}) };
+    return Boolean(merged.OPENAI_API_KEY?.trim() || merged.CODEX_API_KEY?.trim());
+  }
+
+  protected async refreshAuthState(): Promise<{ status: "authenticated" | "unauthenticated"; accountLabel?: string }> {
+    const envAuthed = this.hasEnvCredentials();
+    const authRes = await this.rpc
+      .request<{ authMethod?: string | null; requiresOpenaiAuth?: boolean }>("getAuthStatus", {})
+      .catch(() => undefined);
+    if (authRes !== undefined) {
+      const method =
+        typeof authRes.authMethod === "string" && authRes.authMethod.trim() !== "" ? authRes.authMethod.trim() : null;
+      const requiresAuth = authRes.requiresOpenaiAuth !== false;
+      const authenticated = Boolean(method) || !requiresAuth || envAuthed;
+      const accountLabel =
+        method === "chatgpt"
+          ? "ChatGPT"
+          : method === "apikey" || method === "api_key"
+            ? "API Key"
+            : method ?? (envAuthed ? "API Key" : undefined);
+      this.authState = {
+        status: authenticated ? "authenticated" : "unauthenticated",
+        ...(authenticated && accountLabel ? { accountLabel } : {}),
+      };
+      return this.authState;
+    }
+    this.authState = envAuthed
+      ? { status: "authenticated", accountLabel: "API Key" }
+      : { status: "unauthenticated" };
+    return this.authState;
+  }
+
   protected syncAgentDescriptor(error?: string): void {
+    const authStatus = this.authState?.status ?? (this.hasEnvCredentials() ? "authenticated" : "unauthenticated");
+    const accountLabel = authStatus === "authenticated" ? this.authState?.accountLabel : undefined;
     const desc: AgentDescriptor = {
       id: this.agentId,
       title: this.agentTitle,
       protocol_version: AAP_PROTOCOL_VERSION,
       status: error ? "error" : "ready",
       ...(error ? { error_message: error } : {}),
-      auth: { status: "authenticated", methods: [] },
+      auth: {
+        status: authStatus,
+        ...(accountLabel ? { account_label: accountLabel } : {}),
+        methods: [],
+      },
       capabilities: {
         create_session: cap(true, !error, error ? "agent_error" : undefined),
         get_sessions: cap(true, true),
@@ -374,10 +414,13 @@ export class CodexAdapter implements AapHandler {
     this.catalogInflight = (async () => {
       const models = await this.rpc.request<{ data: unknown[] }>("model/list", {});
       const profiles = await this.rpc.request<{ data: unknown[] }>("permissionProfile/list", {});
-      const defaultMode = await this.rpc
-        .request<{ config?: Record<string, unknown> }>("config/read", { includeLayers: false })
-        .then((r) => modeFromConfig(r.config))
-        .catch(() => undefined);
+      const [defaultMode] = await Promise.all([
+        this.rpc
+          .request<{ config?: Record<string, unknown> }>("config/read", { includeLayers: false })
+          .then((r) => modeFromConfig(r.config))
+          .catch(() => undefined),
+        this.refreshAuthState(),
+      ]);
       const catalog: CodexCatalog = {
         models: (models.data ?? []).slice(0, 10).map((m: any) => ({
           id: m.id ?? "unknown",
@@ -1079,7 +1122,18 @@ export class CodexAdapter implements AapHandler {
   }
 
   async authenticate(): Promise<AuthenticateResult> {
-    return { status: "authenticated" };
+    const state = await this.refreshAuthState();
+    this.syncAgentDescriptor();
+    if (state.status === "authenticated") {
+      return {
+        status: "authenticated",
+        ...(state.accountLabel ? { account_label: state.accountLabel } : {}),
+      };
+    }
+    throw new AapError(
+      "unauthenticated",
+      "Codex is not signed in. Run `codex login` or configure a model credential.",
+    );
   }
 
   async inspectContext(params: InspectContextRequest, _ctx: CallOptions): Promise<InspectContextResponse> {

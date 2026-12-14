@@ -191,6 +191,7 @@ interface ClaudeCatalog {
   commands: Command[];
   version?: string;
   account?: string;
+  authenticated: boolean;
   /** Context window of the default model, read once from the catalog query (`getContextUsage`). */
   contextLimit?: number;
 }
@@ -463,7 +464,17 @@ export class ClaudeAgentAdapter implements AapHandler {
     };
   }
 
+  protected hasEnvCredentials(): boolean {
+    const merged = { ...process.env, ...(this.options.env ?? {}) };
+    return Boolean(
+      merged.ANTHROPIC_API_KEY?.trim() ||
+        merged.ANTHROPIC_AUTH_TOKEN?.trim() ||
+        merged.CLAUDE_CODE_OAUTH_TOKEN?.trim(),
+    );
+  }
+
   protected syncAgentDescriptor(error?: string): void {
+    const authenticated = this.catalog ? this.catalog.authenticated : this.hasEnvCredentials();
     const desc: AgentDescriptor = {
       id: this.agentId,
       title: this.agentTitle,
@@ -472,8 +483,8 @@ export class ClaudeAgentAdapter implements AapHandler {
       status: error ? "error" : "ready",
       ...(error ? { error_message: error } : {}),
       auth: {
-        status: "authenticated",
-        ...(this.catalog?.account ? { account_label: this.catalog.account } : {}),
+        status: authenticated ? "authenticated" : "unauthenticated",
+        ...(authenticated && this.catalog?.account ? { account_label: this.catalog.account } : {}),
         methods: [],
       },
       capabilities: {
@@ -521,7 +532,20 @@ export class ClaudeAgentAdapter implements AapHandler {
           };
         });
         const version = (init as { claude_code_version?: string }).claude_code_version;
-        const account = init.account?.email ?? init.account?.organization;
+        const accountInfo = init.account;
+        const hasAccount = Boolean(
+          accountInfo?.email?.trim() ||
+            accountInfo?.organization?.trim() ||
+            accountInfo?.subscriptionType?.trim() ||
+            accountInfo?.tokenSource?.trim() ||
+            accountInfo?.apiKeySource?.trim() ||
+            (accountInfo?.apiProvider && accountInfo.apiProvider !== "firstParty"),
+        );
+        const authenticated = hasAccount || this.hasEnvCredentials();
+        const account =
+          accountInfo?.email?.trim() ||
+          accountInfo?.organization?.trim() ||
+          (accountInfo?.apiKeySource?.trim() ? "API Key" : undefined);
         // "default" follows the CLI's configured default instead of naming a model; a picker always shows a
         // concrete choice, so it is dropped here and the first concrete model is the fallback everywhere.
         const concreteModels = init.models.filter((m) => m.value !== "default");
@@ -530,6 +554,7 @@ export class ClaudeAgentAdapter implements AapHandler {
           at: Date.now(),
           models: concreteModels.length > 0 ? concreteModels : init.models,
           commands,
+          authenticated,
           ...(version ? { version } : {}),
           ...(account ? { account } : {}),
           ...(contextLimit ? { contextLimit } : {}),
@@ -1015,7 +1040,18 @@ export class ClaudeAgentAdapter implements AapHandler {
   }
 
   async authenticate(): Promise<AuthenticateResult> {
-    return { status: "authenticated" };
+    this.catalog = null;
+    const cat = await this.loadCatalog().catch(() => null);
+    if (cat?.authenticated || this.hasEnvCredentials()) {
+      return {
+        status: "authenticated",
+        ...(cat?.account ? { account_label: cat.account } : {}),
+      };
+    }
+    throw new AapError(
+      "unauthenticated",
+      "Claude Code is not signed in. Run `claude auth login` or configure a model credential.",
+    );
   }
 
   /** Reads `permissions.defaultMode` from Claude user & project settings (project-local > project > user). */

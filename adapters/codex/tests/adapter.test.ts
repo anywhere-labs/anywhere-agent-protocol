@@ -1201,3 +1201,34 @@ test("mid-session lock collision on send marks session locked and returns busy w
     await adapter.close();
   }
 });
+
+test("CodexAdapter reports real auth status from getAuthStatus instead of hardcoded authenticated", async () => {
+  const fake = new FakeRpc();
+  fake.willRespond("initialize", {});
+  fake.willRespond("model/list", { data: [] });
+  fake.willRespond("permissionProfile/list", { data: [] });
+  fake.willRespond("getAuthStatus", { authMethod: null, requiresOpenaiAuth: true });
+  const adapter = await CodexAdapter.connect({
+    rpc: fake,
+    defaultCwd: "/tmp/codex-auth",
+    env: { OPENAI_API_KEY: "", CODEX_API_KEY: "" },
+  });
+  try {
+    const ctx = { signal: new AbortController().signal };
+    const before = await adapter.getAgents({}, ctx);
+    assert.equal(before.agents[0]?.auth.status, "unauthenticated");
+
+    fake.willRespond("getAuthStatus", { authMethod: null, requiresOpenaiAuth: true });
+    await assert.rejects(() => adapter.authenticate(), /not signed in/i);
+
+    fake.willRespond("getAuthStatus", { authMethod: "chatgpt", requiresOpenaiAuth: true });
+    const authed = await adapter.authenticate();
+    assert.equal(authed.status, "authenticated");
+    assert.equal(authed.account_label, "ChatGPT");
+    const after = await adapter.getAgents({}, ctx);
+    assert.equal(after.agents[0]?.auth.status, "authenticated");
+    assert.equal(after.agents[0]?.auth.account_label, "ChatGPT");
+  } finally {
+    await adapter.close();
+  }
+});
