@@ -1,0 +1,55 @@
+export {
+  PiAgentAdapter,
+  PI_ALL_PROVIDER_ENV_VARS,
+  inspectPiLocalAuth,
+  type PiAgentAdapterOptions,
+  type PiWorkerFactory,
+  type PiWorkerSpawnRequest,
+} from "./adapter.js";
+export {
+  AA_EXT_INTERNAL_CMD_PREFIX,
+  AA_EXT_PERM_PREFIX,
+  AA_EXT_PLAN_PREFIX,
+  AA_EXT_STATUS_EVENT,
+  AA_EXT_STATUS_INFO,
+  AA_EXT_STATUS_MODE,
+  AA_PI_EXTENSION_SOURCE,
+  AA_SUBMIT_PLAN_TOOL,
+  ensureAaPiExtensionFile,
+} from "./aa-extension.js";
+export { PiRpcWorker, type PiRpcTransport, type PiRpcWorkerSpawnOptions } from "./rpc-worker.js";
+export {
+  AA_REWIND_CUSTOM_TYPE,
+  PI_CURRENT_SESSION_VERSION,
+  appendPiRewindMarker,
+  appendPiSessionName,
+  collectPiSessionFiles,
+  createEmptyPiSessionFile,
+  deletePiSessionFile,
+  encodePiSessionDirName,
+  extractPiContentText,
+  extractPiToolDiffs,
+  extractPiToolLocations,
+  forkPiSessionFile,
+  formatPiToolTitle,
+  getActiveBranch,
+  mapPiToolKind,
+  parsePiSessionFile,
+  resolveConfiguredSessionDir,
+  resolveDefaultSessionDirForCwd,
+  resolveSessionTargetDir,
+  type PiParsedSession,
+  type PiSessionFileMeta,
+} from "./store.js";
+export {
+  inspectProjectTrust,
+  listTrustRequiringProjectResources,
+  normalizeTrustPath,
+  readDefaultProjectTrust,
+  resolvePiAgentDir,
+  saveProjectTrustDecision,
+  type DefaultProjectTrust,
+  type ProjectTrustDecision,
+  type ProjectTrustStatus,
+} from "./trust.js";
+export * from "./types.js";
