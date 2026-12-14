@@ -557,6 +557,12 @@ export class AcpAgentAdapter implements AapHandler {
       };
       this.managedSessions.set(sessionId, st);
 
+      const updatedAt = meta.updatedAt ?? meta.createdAt ?? now;
+      const createdAt =
+        meta.createdAt && meta.createdAt <= updatedAt
+          ? meta.createdAt
+          : updatedAt;
+
       const sessionObj: Session = {
         id: sessionId,
         agent: {
@@ -568,8 +574,8 @@ export class AcpAgentAdapter implements AapHandler {
         title: meta.title || "Untitled session",
         cwd: st.cwd,
         status: "idle",
-        created_at: meta.createdAt ?? now,
-        updated_at: meta.updatedAt ?? now,
+        created_at: createdAt,
+        updated_at: updatedAt,
         capabilities: this.buildSessionCapabilities(false),
         selections: [],
         commands: [],
@@ -579,12 +585,19 @@ export class AcpAgentAdapter implements AapHandler {
         epoch: `ep_${sessionId}_1`,
         load: { state: st.hydrated ? "ready" : "loading" },
       });
-    } else if (meta.title || meta.updatedAt) {
-      this.engine.updateSession(sessionId, (cur) => ({
-        ...cur,
-        ...(meta.title ? { title: meta.title } : {}),
-        ...(meta.updatedAt ? { updated_at: meta.updatedAt } : {}),
-      }));
+    } else if (meta.title || meta.updatedAt || meta.createdAt) {
+      this.engine.updateSession(sessionId, (cur) => {
+        const nextUpdatedAt = meta.updatedAt ?? cur.updated_at;
+        let nextCreatedAt = cur.created_at;
+        if (meta.createdAt && meta.createdAt < nextCreatedAt) nextCreatedAt = meta.createdAt;
+        if (nextUpdatedAt < nextCreatedAt) nextCreatedAt = nextUpdatedAt;
+        return {
+          ...cur,
+          ...(meta.title ? { title: meta.title } : {}),
+          created_at: nextCreatedAt,
+          updated_at: nextUpdatedAt,
+        };
+      });
     }
     return st;
   }

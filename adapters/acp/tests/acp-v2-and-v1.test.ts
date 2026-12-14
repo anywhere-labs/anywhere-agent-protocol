@@ -2288,3 +2288,49 @@ test("ACP adapter closes pending URL elicitation on elicitation/complete notific
     await adapter.close();
   }
 });
+
+test("ACP session/list preserves historical updatedAt when createdAt is omitted", async () => {
+  const { adapterConn, mockAgentConn } = createDuplexJsonRpcPair();
+  const historical = "2026-12-09T18:37:55.347Z";
+  mockAgentConn.onRequest(async (method) => {
+    switch (method) {
+      case "initialize":
+        return {
+          protocolVersion: 1,
+          agentInfo: { name: "pi-like", version: "1.0.0" },
+          agentCapabilities: { loadSession: true, sessionCapabilities: { list: {} } },
+        };
+      case "session/list":
+        return {
+          sessions: [
+            { sessionId: "hist_only_updated", cwd: "/tmp/proj", title: "Old chat", updatedAt: historical },
+            {
+              sessionId: "hist_inverted",
+              cwd: "/tmp/proj",
+              title: "Inverted",
+              createdAt: "2099-01-01T00:00:00.000Z",
+              updatedAt: historical,
+            },
+          ],
+        };
+      default:
+        return {};
+    }
+  });
+  const adapter = await AcpAgentAdapter.connect(adapterConn, { agentId: "pi" });
+  try {
+    const { sessions } = await adapter.getSessions({}, {});
+    const onlyUpdated = sessions.find((s) => s.id === "hist_only_updated");
+    assert.ok(onlyUpdated);
+    assert.equal(onlyUpdated.updated_at, historical);
+    assert.equal(onlyUpdated.created_at, historical);
+    assert.ok(onlyUpdated.created_at <= onlyUpdated.updated_at);
+
+    const inverted = sessions.find((s) => s.id === "hist_inverted");
+    assert.ok(inverted);
+    assert.equal(inverted.updated_at, historical);
+    assert.equal(inverted.created_at, historical);
+  } finally {
+    await adapter.close();
+  }
+});
