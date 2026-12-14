@@ -1095,6 +1095,33 @@ describe('ClaudeAgentAdapter — turn completion status & delayed result fallbac
     assert.equal(resolveClaudeCodeExecutable(nativeCmdShim, { platform: 'win32' }), npmNativeExe);
     assert.equal(resolveClaudeCodeExecutable(nativePosixShim, { platform: 'win32' }), npmNativeExe);
   });
+
+  it('reports unauthenticated when SDK account is empty and no API key env is present', async () => {
+    const root = realpathSync(mkdtempSync(path.join(os.tmpdir(), 'claude-unauth-')));
+    const fake = new FakeSdk();
+    fake.initAccount = {};
+    const adapter = await ClaudeAgentAdapter.connect({
+      defaultCwd: root,
+      sdk: fake.sdk,
+      env: { ANTHROPIC_API_KEY: '', ANTHROPIC_AUTH_TOKEN: '', CLAUDE_CODE_OAUTH_TOKEN: '' },
+    });
+    cleanups.push(async () => {
+      await adapter.close();
+      rmSync(root, { recursive: true, force: true });
+    });
+
+    const { agents } = await adapter.getAgents({}, ctx);
+    assert.equal(agents[0]!.auth.status, 'unauthenticated');
+    await assert.rejects(() => adapter.authenticate(), /not signed in/i);
+
+    fake.initAccount = { email: 'signed@example.com' };
+    const authed = await adapter.authenticate();
+    assert.equal(authed.status, 'authenticated');
+    assert.equal(authed.account_label, 'signed@example.com');
+    const after = await adapter.getAgents({}, ctx);
+    assert.equal(after.agents[0]!.auth.status, 'authenticated');
+    assert.equal(after.agents[0]!.auth.account_label, 'signed@example.com');
+  });
 });
 
 
