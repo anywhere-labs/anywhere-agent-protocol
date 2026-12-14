@@ -93,6 +93,10 @@ function fromMeshCallError(err: unknown): AapError {
     switch (err.code) {
       case ErrorCode.INVALID_ARGUMENT:
         return new AapError("invalid_argument", err.message);
+      case ErrorCode.METHOD_NOT_FOUND:
+        return new AapError("unsupported_capability", err.message, {
+          details: { ...(err.details ?? {}), mesh_code: err.code },
+        });
       case ErrorCode.UNAUTHENTICATED:
         return new AapError("unauthenticated", err.message);
       case ErrorCode.CANCELLED:
