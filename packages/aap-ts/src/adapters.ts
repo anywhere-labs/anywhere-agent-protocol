@@ -1,5 +1,6 @@
 import { spawn, type ChildProcess } from "node:child_process";
-import { closeSync, openSync, readFileSync, readSync, readdirSync, statSync } from "node:fs";
+import { closeSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, realpathSync, statSync, writeFileSync } from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import * as readline from "node:readline";
 import type { Readable, Writable } from "node:stream";
@@ -70,22 +71,95 @@ export function isWindowsPosixShim(filePath: string): boolean {
   }
 }
 
+const WINDOWS_CMD_WRAPPER_CALL_RE =
+  /^@?(?:call\s+)?(?:"([^"\r\n<>|?*]+?\.(?:cmd|bat))"|([^\s"&|<>^()!?*]+?\.(?:cmd|bat)))\s+%\*$/iu;
+
+const WINDOWS_CMD_WRAPPER_ALLOWED_LINE_RE =
+  /^(?:rem(?:\s|$)|::|@?echo\s+(?:on|off)$|:[a-z0-9_.-]+$|@?goto\s+[a-z0-9_.:-]+$|@?call\s+:[a-z0-9_.-]+$|@?setlocal(?:\s+[a-z]+)*$|@?endlocal$|@?exit\s+\/b(?:\s+%errorlevel%|\s+\d+)?$|@?set\s+(?:"\s*)?(?:dp0|_prog|pathext|_ret|node_exe|path)\s*=|where\s+node(?:\.exe)?\s*>nul\s*2>nul\s*\|\|\s*set\s+"?path=)/iu;
+
+/**
+ * Follows thin pass-through `.cmd`/`.bat` wrappers that only adjust `PATH` (optional) and forward `%*`
+ * to another `.cmd`/`.bat` file (such as Agents Anywhere's `~/.agents-anywhere/tools/bin/*.cmd` wrappers
+ * delegating to `node_modules/.bin/*.cmd`). Cycle-safe with max depth 3.
+ */
+function unwrapWindowsCmdWrapperChain(cmdPath: string, maxDepth = 3): string {
+  let current = cmdPath;
+  const visited = new Set<string>();
+  for (let depth = 0; depth < maxDepth; depth += 1) {
+    if (!WINDOWS_CMD_EXT_RE.test(current)) break;
+    const key = current.toLowerCase();
+    if (visited.has(key)) break;
+    visited.add(key);
+
+    let content: string;
+    try {
+      const stat = statSync(current);
+      if (!stat.isFile() || stat.size > 64 * 1024) break;
+      content = readFileSync(current, "utf8");
+    } catch {
+      break;
+    }
+
+    const dir = path.dirname(current);
+    const lines = content.replace(/^\uFEFF/u, "").split(/\r?\n/u);
+    let nextTarget: string | undefined;
+    let validWrapper = true;
+
+    for (const rawLine of lines) {
+      const line = rawLine.trim();
+      if (!line) continue;
+      const callMatch = WINDOWS_CMD_WRAPPER_CALL_RE.exec(line);
+      if (callMatch) {
+        if (nextTarget !== undefined) {
+          validWrapper = false;
+          break;
+        }
+        const rawTarget = (callMatch[1] ?? callMatch[2])?.trim();
+        if (!rawTarget) {
+          validWrapper = false;
+          break;
+        }
+        const expanded = rawTarget.replace(/^(?:%dp0%|%~dp0)[\\/]*/iu, "").replace(/[\\/]+/gu, path.sep);
+        const candidate = /^(?:[a-z]:[\\/]|[\\/]{2})/iu.test(rawTarget)
+          ? rawTarget.replace(/[\\/]+/gu, path.sep)
+          : path.resolve(dir, expanded);
+        if (!isRegularFile(candidate)) {
+          validWrapper = false;
+          break;
+        }
+        nextTarget = candidate;
+        continue;
+      }
+      if (!WINDOWS_CMD_WRAPPER_ALLOWED_LINE_RE.test(line)) {
+        validWrapper = false;
+        break;
+      }
+    }
+
+    if (!validWrapper || !nextTarget) break;
+    current = nextTarget;
+  }
+  return current;
+}
+
 /**
  * Resolves a Windows npm / nvm4w / pnpm / yarn / npx `.cmd` or `.bat` shim to its underlying
  * JavaScript / TypeScript entrypoint (e.g. `node_modules/@anthropic-ai/claude-code/cli.js`),
  * returning the absolute path when the target file exists on disk.
+ * Automatically unwraps thin pass-through `.cmd` wrapper chains (e.g. managed-npm `bin/*.cmd`).
  */
 export function resolveWindowsCmdShimToJs(cmdPath: string): string | undefined {
   if (!WINDOWS_CMD_EXT_RE.test(cmdPath)) return undefined;
+  const resolvedCmd = unwrapWindowsCmdWrapperChain(cmdPath);
   let content: string;
   try {
-    const stat = statSync(cmdPath);
+    const stat = statSync(resolvedCmd);
     if (!stat.isFile() || stat.size > 64 * 1024) return undefined;
-    content = readFileSync(cmdPath, "utf8");
+    content = readFileSync(resolvedCmd, "utf8");
   } catch {
     return undefined;
   }
-  const dir = path.dirname(cmdPath);
+  const dir = path.dirname(resolvedCmd);
   // Matches `"%dp0%\node_modules\...\cli.js"` (npm cmd-shim), `"%~dp0\node_modules\npm\bin\npx-cli.js"`
   // (Node.js npx.cmd / pnpm / yarn — note `%~dp0` has NO trailing `%`), and forward-slash variants.
   const pattern = /(?:%dp0%|%~dp0)[\\/]*([^"\r\n<>|?*]+?\.(?:[cm]?js|tsx?|jsx))/giu;
@@ -96,6 +170,226 @@ export function resolveWindowsCmdShimToJs(cmdPath: string): string | undefined {
     const candidate = path.resolve(dir, normalizedRel);
     if (isRegularFile(candidate)) return candidate;
   }
+  return undefined;
+}
+
+/**
+ * Resolves known npm JS wrapper scripts that unconditionally spawn a platform-specific native
+ * `.exe` binary without `windowsHide: true` (notably `@openai/codex`'s `bin/codex.js` and
+ * `@github/copilot`'s `npm-loader.js`) directly to their native `.exe` binary on Windows.
+ *
+ * Launching the native `.exe` directly avoids an intermediate Node.js wrapper that spawns with
+ * `stdio: "inherit"` and no `windowsHide`, eliminating flashing/persistent black console windows
+ * on Windows desktop apps while giving the native console binary a proper `CREATE_NO_WINDOW`
+ * hidden console session.
+ */
+export function resolveWindowsNativeExeFromJsLauncher(
+  jsEntryPath: string,
+  options?: { arch?: string },
+): string | undefined {
+  const arch = options?.arch ?? process.arch;
+  if (arch !== "x64" && arch !== "arm64") return undefined;
+  const normalized = jsEntryPath.replace(/\\/gu, "/");
+
+  const searchRoots = (pkgRoot: string): string[] => {
+    const roots = new Set<string>();
+    const addAncestors = (start: string) => {
+      let cur = path.resolve(start);
+      for (let i = 0; i < 8; i += 1) {
+        roots.add(cur);
+        const parent = path.dirname(cur);
+        if (parent === cur) break;
+        cur = parent;
+      }
+    };
+    addAncestors(pkgRoot);
+    try {
+      addAncestors(realpathSync(pkgRoot));
+    } catch {
+      // ignore realpath errors
+    }
+    return [...roots];
+  };
+
+  // 1. `@openai/codex` (`bin/codex.js`) -> native `codex.exe`
+  if (/(?:^|\/)@openai\/codex\/bin\/codex\.js$/iu.test(normalized)) {
+    const triple = arch === "arm64" ? "aarch64-pc-windows-msvc" : "x86_64-pc-windows-msvc";
+    const pkgName = arch === "arm64" ? "codex-win32-arm64" : "codex-win32-x64";
+    const pkgRoot = path.resolve(path.dirname(jsEntryPath), "..");
+    const relVariants = [
+      path.join("vendor", triple, "bin", "codex.exe"),
+      path.join("vendor", triple, "codex", "codex.exe"),
+    ];
+    for (const root of searchRoots(pkgRoot)) {
+      for (const rel of relVariants) {
+        const hoisted = path.join(root, "node_modules", "@openai", pkgName, rel);
+        if (isRegularFile(hoisted)) return hoisted;
+      }
+    }
+    for (const rel of relVariants) {
+      const embedded = path.join(pkgRoot, rel);
+      if (isRegularFile(embedded)) return embedded;
+    }
+    return undefined;
+  }
+
+  // 2. `@github/copilot` (`npm-loader.js`) -> native `copilot.exe`
+  if (/(?:^|\/)@github\/copilot\/npm-loader\.js$/iu.test(normalized)) {
+    const pkgName = arch === "arm64" ? "copilot-win32-arm64" : "copilot-win32-x64";
+    const pkgRoot = path.dirname(jsEntryPath);
+    for (const root of searchRoots(pkgRoot)) {
+      const candidate = path.join(root, "node_modules", "@github", pkgName, "copilot.exe");
+      if (isRegularFile(candidate)) return candidate;
+    }
+    return undefined;
+  }
+
+  return undefined;
+}
+
+const WINDOWS_HIDE_PRELOAD_FILENAME = "win-hide-preload-v1.cjs";
+const WINDOWS_HIDE_PRELOAD_SOURCE = `"use strict";
+// Agents Anywhere Windows helper: default windowsHide=true for child_process calls
+// spawned by background Node.js agent wrappers (e.g. qoder, qwen, codex, copilot)
+// unless explicitly opted out via options.windowsHide or AA_ALLOW_CONSOLE_WINDOW=1.
+if (
+  (process.platform === "win32" || process.env.AA_TEST_FORCE_WINDOWS_HIDE_PRELOAD === "1") &&
+  process.env.AA_ALLOW_CONSOLE_WINDOW !== "1"
+) {
+  const cp = require("node:child_process");
+  const mod = require("node:module");
+  const util = require("node:util");
+  const customPromisify = util.promisify && util.promisify.custom;
+
+  const withHide = (opts) => {
+    if (opts == null) return { windowsHide: true };
+    if (typeof opts === "object" && !Array.isArray(opts) && opts.windowsHide === undefined) {
+      return Object.assign({}, opts, { windowsHide: true });
+    }
+    return opts;
+  };
+
+  const patchSpawnArgs = (args) => {
+    const out = Array.prototype.slice.call(args);
+    if (out.length === 1) {
+      out.push({ windowsHide: true });
+    } else if (out.length === 2) {
+      if (Array.isArray(out[1])) out.push({ windowsHide: true });
+      else out[1] = withHide(out[1]);
+    } else if (out.length >= 3) {
+      out[2] = withHide(out[2]);
+    }
+    return out;
+  };
+
+  const patchExecFileArgs = (args) => {
+    const out = Array.prototype.slice.call(args);
+    if (out.length === 1) {
+      out.push({ windowsHide: true });
+    } else if (out.length === 2) {
+      if (typeof out[1] === "function") out.splice(1, 0, { windowsHide: true });
+      else if (Array.isArray(out[1])) out.push({ windowsHide: true });
+      else out[1] = withHide(out[1]);
+    } else if (out.length === 3) {
+      if (Array.isArray(out[1])) {
+        if (typeof out[2] === "function") out.splice(2, 0, { windowsHide: true });
+        else out[2] = withHide(out[2]);
+      } else {
+        out[1] = withHide(out[1]);
+      }
+    } else if (out.length >= 4) {
+      out[2] = withHide(out[2]);
+    }
+    return out;
+  };
+
+  const patchExecArgs = (args) => {
+    const out = Array.prototype.slice.call(args);
+    if (out.length === 1) {
+      out.push({ windowsHide: true });
+    } else if (out.length === 2) {
+      if (typeof out[1] === "function") out.splice(1, 0, { windowsHide: true });
+      else out[1] = withHide(out[1]);
+    } else if (out.length >= 3) {
+      out[1] = withHide(out[1]);
+    }
+    return out;
+  };
+
+  const wrap = (name, patcher) => {
+    const orig = cp[name];
+    if (typeof orig !== "function") return;
+    const wrapped = function () {
+      return orig.apply(this, patcher(arguments));
+    };
+    if (customPromisify && typeof orig[customPromisify] === "function") {
+      const origCustom = orig[customPromisify];
+      Object.defineProperty(wrapped, customPromisify, {
+        value: function () {
+          return origCustom.apply(this, patcher(arguments));
+        },
+        configurable: true,
+      });
+    }
+    cp[name] = wrapped;
+  };
+
+  wrap("spawn", patchSpawnArgs);
+  wrap("spawnSync", patchSpawnArgs);
+  wrap("execFile", patchExecFileArgs);
+  wrap("execFileSync", patchSpawnArgs);
+  wrap("exec", patchExecArgs);
+  wrap("execSync", patchExecArgs);
+
+  if (typeof mod.syncBuiltinESMExports === "function") {
+    try {
+      mod.syncBuiltinESMExports();
+    } catch {
+      // ignore if unsupported in restricted runtimes
+    }
+  }
+}
+`;
+
+let cachedWindowsHidePreloadPath: string | null | undefined;
+
+/**
+ * Ensures the idempotent CommonJS preload script that defaults `windowsHide: true` for background
+ * Node.js child processes exists on disk and returns its absolute path.
+ */
+export function ensureWindowsHidePreloadScript(options?: { dir?: string }): string | undefined {
+  if (!options?.dir && cachedWindowsHidePreloadPath !== undefined) {
+    if (cachedWindowsHidePreloadPath && isRegularFile(cachedWindowsHidePreloadPath)) {
+      return cachedWindowsHidePreloadPath;
+    }
+  }
+
+  const dirs = options?.dir
+    ? [options.dir]
+    : [path.join(os.homedir(), ".agents-anywhere", "runtime"), path.join(os.tmpdir(), "agents-anywhere-runtime")];
+
+  for (const dir of dirs) {
+    try {
+      mkdirSync(dir, { recursive: true, mode: 0o700 });
+      const filePath = path.join(dir, WINDOWS_HIDE_PRELOAD_FILENAME);
+      let needsWrite = true;
+      try {
+        if (readFileSync(filePath, "utf8") === WINDOWS_HIDE_PRELOAD_SOURCE) {
+          needsWrite = false;
+        }
+      } catch {
+        needsWrite = true;
+      }
+      if (needsWrite) {
+        writeFileSync(filePath, WINDOWS_HIDE_PRELOAD_SOURCE, { encoding: "utf8", mode: 0o600 });
+      }
+      if (!options?.dir) cachedWindowsHidePreloadPath = filePath;
+      return filePath;
+    } catch {
+      // try next candidate directory
+    }
+  }
+  if (!options?.dir) cachedWindowsHidePreloadPath = null;
   return undefined;
 }
 
@@ -118,15 +412,16 @@ const WINDOWS_CMD_EXE_INVOKE_RE =
  */
 export function resolveWindowsCmdShimToExe(cmdPath: string): string | undefined {
   if (!WINDOWS_CMD_EXT_RE.test(cmdPath)) return undefined;
+  const resolvedCmd = unwrapWindowsCmdWrapperChain(cmdPath);
   let content: string;
   try {
-    const stat = statSync(cmdPath);
+    const stat = statSync(resolvedCmd);
     if (!stat.isFile() || stat.size > 64 * 1024) return undefined;
-    content = readFileSync(cmdPath, "utf8");
+    content = readFileSync(resolvedCmd, "utf8");
   } catch {
     return undefined;
   }
-  const dir = path.dirname(cmdPath);
+  const dir = path.dirname(resolvedCmd);
   const lines = content.replace(/^\uFEFF/u, "").split(/\r?\n/u);
   let matchedRel: string | undefined;
 
@@ -307,10 +602,10 @@ function resolveWindowsBinaryOnPath(name: string, env: NodeJS.ProcessEnv): strin
   return undefined;
 }
 
-function resolveWindowsNodeBinary(env: NodeJS.ProcessEnv, nodeExecPath?: string): string {
+function resolveWindowsNodeBinary(env: NodeJS.ProcessEnv, nodeExecPath?: string): string | undefined {
   if (nodeExecPath) return nodeExecPath;
   if (!process.versions.electron) return process.execPath;
-  return resolveWindowsBinaryOnPath("node.exe", env) ?? "node.exe";
+  return resolveWindowsBinaryOnPath("node.exe", env);
 }
 
 function quoteForCmdExe(token: string): string {
@@ -340,7 +635,19 @@ export interface ResolvedWindowsSpawn {
 export function resolveWindowsSpawnCommand(
   command: string,
   args: readonly string[] = [],
-  options?: { platform?: NodeJS.Platform; env?: NodeJS.ProcessEnv; nodeExecPath?: string },
+  options?: {
+    platform?: NodeJS.Platform;
+    arch?: string;
+    env?: NodeJS.ProcessEnv;
+    nodeExecPath?: string;
+    /**
+     * Inject `-r <win-hide-preload-v1.cjs>` when launching a JS `.cmd` shim via Node on Windows
+     * so third-party wrappers that omit `windowsHide: true` never flash console windows.
+     * Defaults to `true` when actually running on `win32` (and `false` when simulating `platform: "win32"`
+     * on POSIX unless explicitly passed `true` or an explicit preload script path).
+     */
+    windowsHidePreload?: boolean | string;
+  },
 ): ResolvedWindowsSpawn {
   const platform = options?.platform ?? process.platform;
   if (platform !== "win32") {
@@ -361,10 +668,32 @@ export function resolveWindowsSpawnCommand(
   if (WINDOWS_CMD_EXT_RE.test(target)) {
     const jsEntry = resolveWindowsCmdShimToJs(target);
     if (jsEntry) {
-      return {
-        command: resolveWindowsNodeBinary(env, options?.nodeExecPath),
-        args: [jsEntry, ...args],
-      };
+      const nativeExe = resolveWindowsNativeExeFromJsLauncher(
+        jsEntry,
+        options?.arch ? { arch: options.arch } : undefined,
+      );
+      if (nativeExe) {
+        return {
+          command: nativeExe,
+          args: [...args],
+        };
+      }
+      const nodeBinary = resolveWindowsNodeBinary(env, options?.nodeExecPath);
+      if (nodeBinary) {
+        const preloadOpt = options?.windowsHidePreload;
+        const preloadPath =
+          typeof preloadOpt === "string"
+            ? preloadOpt
+            : (preloadOpt ?? process.platform === "win32")
+              ? ensureWindowsHidePreloadScript()
+              : undefined;
+        return {
+          command: nodeBinary,
+          args: preloadPath ? ["-r", preloadPath, jsEntry, ...args] : [jsEntry, ...args],
+        };
+      }
+      // Inside Electron without a system `node.exe` on PATH, fall through to `cmd.exe` so
+      // managed-npm wrappers that point to `.runtime-bin\node.cmd` (`ELECTRON_RUN_AS_NODE=1`) still work.
     }
     const exeEntry = resolveWindowsCmdShimToExe(target);
     if (exeEntry) {

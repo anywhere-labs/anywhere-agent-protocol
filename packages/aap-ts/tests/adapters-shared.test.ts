@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -9,6 +10,7 @@ import {
   JsonRpcRemoteError,
   StdioJsonRpcConnection,
   classifyAcpLikeDomainError,
+  ensureWindowsHidePreloadScript,
   formatSlashCommandLine,
   inspectWindowsPeExecutable,
   isWindowsPosixShim,
@@ -19,6 +21,7 @@ import {
   normalizeCommandName,
   resolveWindowsCmdShimToExe,
   resolveWindowsCmdShimToJs,
+  resolveWindowsNativeExeFromJsLauncher,
   resolveWindowsSpawnCommand,
   sanitizeChildEnv,
 } from "../src/adapters.js";
@@ -473,6 +476,235 @@ describe("@anywhere-labs/aap/adapters shared primitives", () => {
       if (!htmlRes.valid) {
         assert.match(htmlRes.reason, /missing Windows MZ/i);
       }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("unwraps chained managed-npm .cmd wrappers and resolves @openai/codex and @github/copilot directly to native .exe", () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "aap-win-native-launcher-"));
+    try {
+      // Simulate AA managed-npm layout:
+      //   <dir>/bin/codex.cmd -> CALL "<dir>/node_modules/.bin/codex.cmd" %*
+      //   <dir>/node_modules/.bin/codex.cmd -> "%dp0%\..\@openai\codex\bin\codex.js" %*
+      //   <dir>/node_modules/@openai/codex-win32-x64/vendor/x86_64-pc-windows-msvc/bin/codex.exe
+      const codexJs = path.join(dir, "node_modules", "@openai", "codex", "bin", "codex.js");
+      const codexExeX64 = path.join(
+        dir,
+        "node_modules",
+        "@openai",
+        "codex-win32-x64",
+        "vendor",
+        "x86_64-pc-windows-msvc",
+        "bin",
+        "codex.exe",
+      );
+      const codexExeArm64 = path.join(
+        dir,
+        "node_modules",
+        "@openai",
+        "codex-win32-arm64",
+        "vendor",
+        "aarch64-pc-windows-msvc",
+        "bin",
+        "codex.exe",
+      );
+      const dotBinCodexCmd = path.join(dir, "node_modules", ".bin", "codex.cmd");
+      const wrapperCodexCmd = path.join(dir, "bin", "codex.cmd");
+
+      mkdirSync(path.dirname(codexJs), { recursive: true });
+      mkdirSync(path.dirname(codexExeX64), { recursive: true });
+      mkdirSync(path.dirname(codexExeArm64), { recursive: true });
+      mkdirSync(path.dirname(dotBinCodexCmd), { recursive: true });
+      mkdirSync(path.dirname(wrapperCodexCmd), { recursive: true });
+
+      writeFileSync(codexJs, "// @openai/codex launcher\n");
+      writeFileSync(codexExeX64, "MZ-x64");
+      writeFileSync(codexExeArm64, "MZ-arm64");
+      writeFileSync(
+        dotBinCodexCmd,
+        '@ECHO off\r\n"%_prog%" "%dp0%\\..\\@openai\\codex\\bin\\codex.js" %*\r\n',
+      );
+      writeFileSync(
+        wrapperCodexCmd,
+        [
+          "@ECHO OFF",
+          "SETLOCAL",
+          `WHERE node.exe >NUL 2>NUL || SET "PATH=%PATH%;${path.join(dir, ".runtime-bin")}"`,
+          `CALL "${dotBinCodexCmd}" %*`,
+          "EXIT /B %ERRORLEVEL%",
+          "",
+        ].join("\r\n"),
+      );
+
+      // Chained wrapper resolves to codex.js, and native launcher lookup resolves straight to codex.exe!
+      assert.equal(resolveWindowsCmdShimToJs(wrapperCodexCmd), codexJs);
+      assert.equal(resolveWindowsNativeExeFromJsLauncher(codexJs, { arch: "x64" }), codexExeX64);
+      assert.equal(resolveWindowsNativeExeFromJsLauncher(codexJs, { arch: "arm64" }), codexExeArm64);
+
+      assert.deepEqual(
+        resolveWindowsSpawnCommand(wrapperCodexCmd, ["app-server"], {
+          platform: "win32",
+          arch: "x64",
+          nodeExecPath: "C:\\nodejs\\node.exe",
+        }),
+        { command: codexExeX64, args: ["app-server"] },
+      );
+
+      // Also verify legacy AA managed-npm wrapper (`SET "PATH=...;%PATH%"`) unwraps cleanly too.
+      const legacyWrapperCmd = path.join(dir, "bin", "codex-legacy.cmd");
+      writeFileSync(
+        legacyWrapperCmd,
+        [
+          "@ECHO OFF",
+          "SETLOCAL",
+          `SET "PATH=${path.join(dir, ".runtime-bin")};%PATH%"`,
+          `CALL "${dotBinCodexCmd}" %*`,
+          "EXIT /B %ERRORLEVEL%",
+          "",
+        ].join("\r\n"),
+      );
+      assert.deepEqual(
+        resolveWindowsSpawnCommand(legacyWrapperCmd, ["--version"], {
+          platform: "win32",
+          arch: "x64",
+        }),
+        { command: codexExeX64, args: ["--version"] },
+      );
+
+      // `@github/copilot` (`npm-loader.js`) -> `copilot.exe`
+      const copilotLoader = path.join(dir, "node_modules", "@github", "copilot", "npm-loader.js");
+      const copilotExe = path.join(dir, "node_modules", "@github", "copilot-win32-x64", "copilot.exe");
+      const copilotCmd = path.join(dir, "copilot.cmd");
+      mkdirSync(path.dirname(copilotLoader), { recursive: true });
+      mkdirSync(path.dirname(copilotExe), { recursive: true });
+      writeFileSync(copilotLoader, "// copilot loader\n");
+      writeFileSync(copilotExe, "MZ-copilot");
+      writeFileSync(
+        copilotCmd,
+        '@ECHO off\r\n"%_prog%" "%dp0%\\node_modules\\@github\\copilot\\npm-loader.js" %*\r\n',
+      );
+      assert.deepEqual(
+        resolveWindowsSpawnCommand(copilotCmd, ["--acp"], {
+          platform: "win32",
+          arch: "x64",
+          nodeExecPath: "C:\\nodejs\\node.exe",
+        }),
+        { command: copilotExe, args: ["--acp"] },
+      );
+
+      // Chained wrapper around native-exe .cmd shim (e.g. managed-npm claude.cmd -> bin/claude.exe).
+      const claudeExe = path.join(dir, "node_modules", "@anthropic-ai", "claude-code", "bin", "claude.exe");
+      const dotBinClaudeCmd = path.join(dir, "node_modules", ".bin", "claude.cmd");
+      const wrapperClaudeCmd = path.join(dir, "bin", "claude.cmd");
+      mkdirSync(path.dirname(claudeExe), { recursive: true });
+      writeFileSync(claudeExe, "MZ-claude");
+      writeFileSync(
+        dotBinClaudeCmd,
+        '@ECHO off\r\n"%dp0%\\..\\@anthropic-ai\\claude-code\\bin\\claude.exe" %*\r\n',
+      );
+      writeFileSync(
+        wrapperClaudeCmd,
+        `@ECHO OFF\r\nSETLOCAL\r\nCALL "${dotBinClaudeCmd}" %*\r\nEXIT /B %ERRORLEVEL%\r\n`,
+      );
+      assert.equal(resolveWindowsCmdShimToExe(wrapperClaudeCmd), claudeExe);
+      assert.deepEqual(resolveWindowsSpawnCommand(wrapperClaudeCmd, ["--version"], { platform: "win32" }), {
+        command: claudeExe,
+        args: ["--version"],
+      });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("injects windowsHide preload for JS-launched .cmd shims and defaults windowsHide=true across CJS/ESM/promisify", () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "aap-win-hide-preload-"));
+    try {
+      const preloadPath = ensureWindowsHidePreloadScript({ dir });
+      assert.ok(preloadPath);
+
+      const jsCli = path.join(dir, "node_modules", "@qoder-ai", "qodercli", "bundle", "qoder.cjs");
+      mkdirSync(path.dirname(jsCli), { recursive: true });
+      writeFileSync(jsCli, "// qoder\n");
+      const qoderCmd = path.join(dir, "qoder.cmd");
+      writeFileSync(
+        qoderCmd,
+        '@ECHO off\r\n"%_prog%" "%dp0%\\node_modules\\@qoder-ai\\qodercli\\bundle\\qoder.cjs" %*\r\n',
+      );
+
+      const resolved = resolveWindowsSpawnCommand(qoderCmd, ["--acp"], {
+        platform: "win32",
+        nodeExecPath: "C:\\nodejs\\node.exe",
+        windowsHidePreload: preloadPath,
+      });
+      assert.deepEqual(resolved, {
+        command: "C:\\nodejs\\node.exe",
+        args: ["-r", preloadPath, jsCli, "--acp"],
+      });
+
+      // Execute a real ESM script with `-r <preloadPath>` and inspect patched behavior across spawn/execFile/promisify.
+      const probeScript = path.join(dir, "probe.mjs");
+      writeFileSync(
+        probeScript,
+        `
+import cp, { spawn, spawnSync, execFile } from "node:child_process";
+import util from "node:util";
+
+// Run a harmless command with promisify(execFile) to confirm util.promisify.custom still returns { stdout, stderr }.
+const execFileAsync = util.promisify(execFile);
+const res = await execFileAsync(process.execPath, ["-e", "process.stdout.write('ok')"]);
+const rSync = spawnSync(process.execPath, ["-e", "process.stdout.write('sync')"], { encoding: "utf8" });
+
+console.log(JSON.stringify({
+  hasStdout: res.stdout === "ok",
+  syncOut: rSync.stdout,
+  spawnWrapped: cp.spawn.toString().includes("patcher"),
+  esmMatchesCjs: spawn === cp.spawn,
+  execFileCustomPreserved: typeof execFile[util.promisify.custom] === "function",
+}));
+`,
+      );
+      const output = execFileSync(process.execPath, ["-r", preloadPath, probeScript], {
+        encoding: "utf8",
+        env: { ...process.env, AA_TEST_FORCE_WINDOWS_HIDE_PRELOAD: "1" },
+      });
+      const parsed = JSON.parse(output.trim()) as Record<string, unknown>;
+      assert.deepEqual(parsed, {
+        hasStdout: true,
+        syncOut: "sync",
+        spawnWrapped: true,
+        esmMatchesCjs: true,
+        execFileCustomPreserved: true,
+      });
+
+      // Verify default windowsHide: true injection, explicit windowsHide: false preservation, and AA_ALLOW_CONSOLE_WINDOW opt-out.
+      const optProbe = path.join(dir, "opt-probe.cjs");
+      writeFileSync(
+        optProbe,
+        `
+const cp = require("node:child_process");
+const seen = [];
+cp.spawn = (cmd, args, opts) => { seen.push({ fn: "spawn", args, opts }); return null; };
+cp.execFile = (file, a, b, c) => { seen.push({ fn: "execFile", a, b, c }); return null; };
+require(${JSON.stringify(preloadPath)});
+cp.spawn("foo", ["--bar"]);
+cp.spawn("foo", ["--bar"], { stdio: "inherit" });
+cp.spawn("foo", ["--bar"], { windowsHide: false });
+cp.execFile("foo", () => {});
+cp.execFile("foo", ["--v"], () => {});
+console.log(JSON.stringify(seen));
+`,
+      );
+      const optOut = execFileSync(process.execPath, [optProbe], {
+        encoding: "utf8",
+        env: { ...process.env, AA_TEST_FORCE_WINDOWS_HIDE_PRELOAD: "1" },
+      });
+      const seenCalls = JSON.parse(optOut.trim()) as Array<Record<string, unknown>>;
+      assert.deepEqual(seenCalls[0]?.opts, { windowsHide: true });
+      assert.deepEqual(seenCalls[1]?.opts, { stdio: "inherit", windowsHide: true });
+      assert.deepEqual(seenCalls[2]?.opts, { windowsHide: false });
+      assert.deepEqual(seenCalls[3]?.a, { windowsHide: true });
+      assert.deepEqual(seenCalls[4]?.b, { windowsHide: true });
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

@@ -61,7 +61,12 @@ import {
   type UsageSummary,
   type WatchEvent,
 } from "@anywhere-labs/aap";
-import { formatSlashCommandLine, normalizeCommandName, sanitizeChildEnv } from "@anywhere-labs/aap/adapters";
+import {
+  formatSlashCommandLine,
+  normalizeCommandName,
+  resolveWindowsSpawnCommand,
+  sanitizeChildEnv,
+} from "@anywhere-labs/aap/adapters";
 
 import {
   AA_EXT_INTERNAL_CMD_PREFIX,
@@ -624,15 +629,26 @@ export function inspectPiLocalAuth(agentDir: string, env: NodeJS.ProcessEnv = pr
 
 async function detectPiVersion(executable: string, env: NodeJS.ProcessEnv): Promise<string | undefined> {
   return new Promise((resolve) => {
-    execFile(executable, ["--version"], { env, timeout: 4_000, windowsHide: true }, (err, stdout, stderr) => {
-      if (err) {
-        resolve(undefined);
-        return;
-      }
-      const combined = `${stdout}\n${stderr}`.trim();
-      const match = /\bv?(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)\b/u.exec(combined);
-      resolve(match?.[1] ?? (combined.split(/\r?\n/u)[0]?.trim() || undefined));
-    });
+    const resolved = resolveWindowsSpawnCommand(executable, ["--version"], { env });
+    execFile(
+      resolved.command,
+      resolved.args,
+      {
+        env,
+        timeout: 4_000,
+        windowsHide: true,
+        ...(resolved.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
+      },
+      (err, stdout, stderr) => {
+        if (err) {
+          resolve(undefined);
+          return;
+        }
+        const combined = `${stdout}\n${stderr}`.trim();
+        const match = /\bv?(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)\b/u.exec(combined);
+        resolve(match?.[1] ?? (combined.split(/\r?\n/u)[0]?.trim() || undefined));
+      },
+    );
   });
 }
 
