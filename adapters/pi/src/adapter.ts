@@ -629,26 +629,30 @@ export function inspectPiLocalAuth(agentDir: string, env: NodeJS.ProcessEnv = pr
 
 async function detectPiVersion(executable: string, env: NodeJS.ProcessEnv): Promise<string | undefined> {
   return new Promise((resolve) => {
-    const resolved = resolveWindowsSpawnCommand(executable, ["--version"], { env });
-    execFile(
-      resolved.command,
-      resolved.args,
-      {
-        env,
-        timeout: 4_000,
-        windowsHide: true,
-        ...(resolved.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
-      },
-      (err, stdout, stderr) => {
-        if (err) {
-          resolve(undefined);
-          return;
-        }
-        const combined = `${stdout}\n${stderr}`.trim();
-        const match = /\bv?(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)\b/u.exec(combined);
-        resolve(match?.[1] ?? (combined.split(/\r?\n/u)[0]?.trim() || undefined));
-      },
-    );
+    try {
+      const resolved = resolveWindowsSpawnCommand(executable, ["--version"], { env });
+      execFile(
+        resolved.command,
+        resolved.args,
+        {
+          env,
+          timeout: 4_000,
+          windowsHide: true,
+          ...(resolved.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
+        },
+        (err, stdout, stderr) => {
+          if (err) {
+            resolve(undefined);
+            return;
+          }
+          const combined = `${stdout}\n${stderr}`.trim();
+          const match = /\bv?(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)\b/u.exec(combined);
+          resolve(match?.[1] ?? (combined.split(/\r?\n/u)[0]?.trim() || undefined));
+        },
+      );
+    } catch {
+      resolve(undefined);
+    }
   });
 }
 
@@ -3630,7 +3634,12 @@ export class PiAgentAdapter implements AapHandler {
       if (params.action_id === "approve") {
         pending.resolveWorker?.({ value: "approve" });
       } else if (params.action_id === "revise") {
-        const feedback = typeof params.input === "string" ? params.input.trim() : "";
+        const feedback =
+          typeof params.input === "string"
+            ? params.input.trim()
+            : params.input && typeof params.input === "object" && typeof (params.input as Record<string, unknown>).text === "string"
+              ? ((params.input as Record<string, unknown>).text as string).trim()
+              : "";
         pending.resolveWorker?.({ value: `revise\n${feedback}` });
       } else {
         pending.resolveWorker?.({ cancelled: true });
@@ -3662,7 +3671,13 @@ export class PiAgentAdapter implements AapHandler {
 
     // `input` / `editor`
     if (params.action_id === "submit") {
-      pending.resolveWorker?.({ value: typeof params.input === "string" ? params.input : "" });
+      const value =
+        typeof params.input === "string"
+          ? params.input
+          : params.input && typeof params.input === "object" && typeof (params.input as Record<string, unknown>).text === "string"
+            ? ((params.input as Record<string, unknown>).text as string)
+            : "";
+      pending.resolveWorker?.({ value });
     } else {
       pending.resolveWorker?.({ cancelled: true });
     }

@@ -2128,7 +2128,7 @@ export class ClaudeAgentAdapter implements AapHandler {
       return { resolved: true };
     }
 
-    const text = typeof params.input === "string" ? params.input.trim() : "";
+    const text = extractInteractionTextInput(params.input);
     let result: PermissionResult;
     let nextMode: PermissionMode | undefined;
 
@@ -2167,6 +2167,7 @@ export class ClaudeAgentAdapter implements AapHandler {
       result = { behavior: "deny", message: text };
     } else {
       result = { behavior: "deny", message: "The user denied this request.", interrupt: true };
+      if (st.turn) st.turn.interrupted = true;
     }
 
     // First responder wins: throws `interaction_closed` if someone else answered meanwhile.
@@ -2942,9 +2943,18 @@ export class ClaudeAgentAdapter implements AapHandler {
     const failed = m.subtype !== "success" || m.is_error === true;
     if (!failed || !turnId) return;
     const turn = this.engine.getTurn(st.id, turnId);
-    if (!turn || turn.status === "error") return;
+    if (!turn || turn.status === "error" || turn.status === "interrupted") return;
     const errors = Array.isArray(m.errors) ? m.errors.filter((e): e is string => typeof e === "string") : [];
-    const text = errors.join("\n") || (typeof m.result === "string" ? m.result : "") || "Claude stopped with an error";
+    const rawResult = typeof m.result === "string" ? m.result : "";
+    if (isClaudeEdeInterruptedDiagnostic(m.subtype, errors, rawResult)) {
+      this.engine.upsertTurn(st.id, {
+        ...turn,
+        status: "interrupted",
+        error: undefined,
+      });
+      return;
+    }
+    const text = sanitizeClaudeResultErrors(errors, rawResult) || "Claude stopped with an error";
     this.engine.upsertTurn(st.id, {
       ...turn,
       status: "error",
@@ -3012,7 +3022,11 @@ export class ClaudeAgentAdapter implements AapHandler {
     if (st.turn.interrupted) return this.finishTurn(st, "interrupted");
     if (!failed) return this.finishTurn(st, "completed");
     const errors = Array.isArray(m.errors) ? m.errors.filter((e): e is string => typeof e === "string") : [];
-    const text = errors.join("\n") || (typeof m.result === "string" ? m.result : "") || "Claude stopped with an error";
+    const rawResult = typeof m.result === "string" ? m.result : "";
+    if (isClaudeEdeInterruptedDiagnostic(m.subtype, errors, rawResult)) {
+      return this.finishTurn(st, "interrupted");
+    }
+    const text = sanitizeClaudeResultErrors(errors, rawResult) || "Claude stopped with an error";
     this.finishTurn(st, "error", {
       code: typeof m.subtype === "string" && m.subtype !== "success" ? m.subtype : "claude_error",
       message: text,
@@ -3144,4 +3158,35 @@ export class ClaudeAgentAdapter implements AapHandler {
     this.armIdleClose(st);
     void this.drainQueue(st);
   }
+}
+
+const CLAUDE_EDE_DIAGNOSTIC_BLOCK_RE = /\[ede_diagnostic\](?:\r?\n[a-z0-9_]+=[^\r\n]*)*/gi;
+
+function extractInteractionTextInput(input: unknown): string {
+  if (typeof input === "string") return input.trim();
+  if (isRec(input) && typeof input.text === "string") return input.text.trim();
+  return "";
+}
+
+function stripClaudeEdeDiagnosticBlocks(raw: string): string {
+  return raw.replace(CLAUDE_EDE_DIAGNOSTIC_BLOCK_RE, "").trim();
+}
+
+function isClaudeEdeInterruptedDiagnostic(
+  subtype: unknown,
+  errors: readonly string[],
+  rawResult: string,
+): boolean {
+  if (subtype !== "error_during_execution") return false;
+  const combined = (errors.length > 0 ? errors.join("\n") : rawResult).trim();
+  if (!combined || !combined.includes("[ede_diagnostic]")) return false;
+  const hasUserToolUseTermination =
+    /\bresult_type=user\b/i.test(combined) && /\bstop_reason=tool_use\b/i.test(combined);
+  return hasUserToolUseTermination && stripClaudeEdeDiagnosticBlocks(combined).length === 0;
+}
+
+function sanitizeClaudeResultErrors(errors: readonly string[], rawResult: string): string {
+  const cleanedErrors = errors.map((e) => stripClaudeEdeDiagnosticBlocks(e)).filter(Boolean);
+  if (cleanedErrors.length > 0) return cleanedErrors.join("\n");
+  return stripClaudeEdeDiagnosticBlocks(rawResult);
 }
