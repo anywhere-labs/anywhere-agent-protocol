@@ -2334,3 +2334,264 @@ test("ACP session/list preserves historical updatedAt when createdAt is omitted"
     await adapter.close();
   }
 });
+
+test("ACP v1 sends type: 'id' on session/set_config_option and falls back without type on legacy -32602", async () => {
+  // Case 1: Strict modern ACP v1 server (like CodeBuddy @genie/agent-harness) requires `type: "id"` on non-boolean options.
+  {
+    const { adapterConn, mockAgentConn } = createDuplexJsonRpcPair();
+    const seenConfigParams: Record<string, unknown>[] = [];
+    let currentModel = "hy4-preview";
+    let fastMode = false;
+
+    mockAgentConn.onRequest(async (method, rawParams) => {
+      const params = (rawParams ?? {}) as Record<string, unknown>;
+      switch (method) {
+        case "initialize":
+          return {
+            protocolVersion: 1,
+            agentInfo: { name: "codebuddy", version: "2.191.3" },
+            agentCapabilities: { loadSession: true, sessionCapabilities: { list: {} } },
+          };
+        case "session/list":
+          return { sessions: [] };
+        case "session/new":
+          return {
+            sessionId: "cb_1",
+            configOptions: [
+              {
+                id: "model",
+                name: "Model",
+                category: "model",
+                type: "select",
+                currentValue: currentModel,
+                options: [
+                  { value: "hy4-preview", name: "HY4 Preview" },
+                  { value: "deepseek-v4.1-flash", name: "DeepSeek V4.1 Flash" },
+                ],
+              },
+              {
+                id: "fast",
+                name: "Fast Mode",
+                type: "boolean",
+                currentValue: fastMode,
+              },
+            ],
+          };
+        case "session/set_config_option":
+          seenConfigParams.push(params);
+          if (params.configId === "model") {
+            if (params.type !== "id") {
+              throw new JsonRpcRemoteError({
+                code: -32602,
+                message: "SetSessionConfigOptionRequest must have required property 'type'",
+              });
+            }
+            currentModel = String(params.value);
+          } else if (params.configId === "fast") {
+            if (params.type !== "boolean") {
+              throw new JsonRpcRemoteError({ code: -32602, message: "missing boolean type" });
+            }
+            fastMode = Boolean(params.value);
+          }
+          return {
+            configOptions: [
+              {
+                id: "model",
+                name: "Model",
+                category: "model",
+                type: "select",
+                currentValue: currentModel,
+                options: [
+                  { value: "hy4-preview", name: "HY4 Preview" },
+                  { value: "deepseek-v4.1-flash", name: "DeepSeek V4.1 Flash" },
+                ],
+              },
+              {
+                id: "fast",
+                name: "Fast Mode",
+                type: "boolean",
+                currentValue: fastMode,
+              },
+            ],
+          };
+        default:
+          return {};
+      }
+    });
+
+    const adapter = await AcpAgentAdapter.connect(adapterConn, { agentId: "codebuddy", preferredVersion: 1 });
+    try {
+      const created = await adapter.createSession(
+        { cwd: "/tmp/proj", selections: { model: "deepseek-v4.1-flash", fast: true } },
+        {},
+      );
+      const snap = await adapter.getSnapshot({ session_id: created.session.id }, {});
+      const modelSel = snap.session.selections.find((s) => s.id === "model");
+      const fastSel = snap.session.selections.find((s) => s.id === "fast");
+      assert.equal(modelSel?.value, "deepseek-v4.1-flash");
+      assert.equal(fastSel?.value, true);
+      assert.equal(seenConfigParams.length, 2);
+      assert.deepEqual(seenConfigParams[0], {
+        sessionId: "cb_1",
+        configId: "model",
+        type: "id",
+        value: "deepseek-v4.1-flash",
+      });
+      assert.deepEqual(seenConfigParams[1], {
+        sessionId: "cb_1",
+        configId: "fast",
+        type: "boolean",
+        value: true,
+      });
+    } finally {
+      await adapter.close();
+    }
+  }
+
+  // Case 2: Legacy ACP v1 server rejects unknown `type: "id"` with -32602; driver retries once without `type`.
+  {
+    const { adapterConn, mockAgentConn } = createDuplexJsonRpcPair();
+    const seenConfigParams: Record<string, unknown>[] = [];
+    let currentModel = "a";
+
+    mockAgentConn.onRequest(async (method, rawParams) => {
+      const params = (rawParams ?? {}) as Record<string, unknown>;
+      switch (method) {
+        case "initialize":
+          return {
+            protocolVersion: 1,
+            agentInfo: { name: "legacy-v1", version: "0.9.0" },
+            agentCapabilities: { loadSession: true, sessionCapabilities: { list: {} } },
+          };
+        case "session/list":
+          return { sessions: [] };
+        case "session/new":
+          return {
+            sessionId: "leg_1",
+            configOptions: [
+              {
+                id: "model",
+                name: "Model",
+                category: "model",
+                type: "select",
+                currentValue: currentModel,
+                options: [
+                  { value: "a", name: "A" },
+                  { value: "b", name: "B" },
+                ],
+              },
+            ],
+          };
+        case "session/set_config_option":
+          seenConfigParams.push(params);
+          if ("type" in params) {
+            throw new JsonRpcRemoteError({ code: -32602, message: "unexpected property 'type'" });
+          }
+          currentModel = String(params.value);
+          return {
+            configOptions: [
+              {
+                id: "model",
+                name: "Model",
+                category: "model",
+                type: "select",
+                currentValue: currentModel,
+                options: [
+                  { value: "a", name: "A" },
+                  { value: "b", name: "B" },
+                ],
+              },
+            ],
+          };
+        default:
+          return {};
+      }
+    });
+
+    const adapter = await AcpAgentAdapter.connect(adapterConn, { agentId: "legacy-v1", preferredVersion: 1 });
+    try {
+      const created = await adapter.createSession({ cwd: "/tmp/proj", selections: { model: "b" } }, {});
+      const snap = await adapter.getSnapshot({ session_id: created.session.id }, {});
+      assert.equal(snap.session.selections.find((s) => s.id === "model")?.value, "b");
+      assert.equal(seenConfigParams.length, 2);
+      assert.deepEqual(seenConfigParams[0], { sessionId: "leg_1", configId: "model", type: "id", value: "b" });
+      assert.deepEqual(seenConfigParams[1], { sessionId: "leg_1", configId: "model", value: "b" });
+    } finally {
+      await adapter.close();
+    }
+  }
+});
+
+test("ACP advertises fs.readTextFile and serves fs/read_text_file reverse requests with slicing & validation", async () => {
+  const { adapterConn, mockAgentConn } = createDuplexJsonRpcPair();
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "aap-acp-fsread-"));
+  const filePath = path.join(tmpDir, "notes.txt");
+  await fs.writeFile(filePath, "line1\nline2\nline3\nline4\nline5", "utf8");
+
+  let observedInitParams: Record<string, unknown> | undefined;
+
+  mockAgentConn.onRequest(async (method, rawParams) => {
+    const params = (rawParams ?? {}) as Record<string, unknown>;
+    switch (method) {
+      case "initialize":
+        observedInitParams = params;
+        return {
+          protocolVersion: 1,
+          agentInfo: { name: "doubao-cli", version: "1.0.0" },
+          agentCapabilities: { loadSession: true, sessionCapabilities: { list: {} } },
+        };
+      case "session/list":
+        return { sessions: [] };
+      case "session/new":
+        return { sessionId: "db_1" };
+      default:
+        return {};
+    }
+  });
+
+  const adapter = await AcpAgentAdapter.connect(adapterConn, { agentId: "doubao" });
+  try {
+    // 1. Verify both v2 capabilities and v1 clientCapabilities advertise fs.readTextFile.
+    const clientCaps = observedInitParams?.clientCapabilities as Record<string, unknown> | undefined;
+    const caps = observedInitParams?.capabilities as Record<string, unknown> | undefined;
+    assert.deepEqual(clientCaps?.fs, { readTextFile: true });
+    assert.deepEqual(caps?.fs, { readTextFile: {} });
+
+    await adapter.createSession({ cwd: tmpDir }, {});
+
+    // 2. Full absolute path read.
+    const full = await mockAgentConn.request<{ content: string }>("fs/read_text_file", {
+      sessionId: "db_1",
+      path: filePath,
+    });
+    assert.equal(full.content, "line1\nline2\nline3\nline4\nline5");
+
+    // 3. Relative path resolved against session cwd + 1-based line & limit slicing.
+    const slice = await mockAgentConn.request<{ content: string }>("fs/read_text_file", {
+      sessionId: "db_1",
+      path: "notes.txt",
+      line: 2,
+      limit: 2,
+    });
+    assert.equal(slice.content, "line2\nline3");
+
+    // 4. Invalid line/limit returns JSON-RPC -32602.
+    await assert.rejects(
+      () => mockAgentConn.request("fs/read_text_file", { sessionId: "db_1", path: filePath, line: 0 }),
+      (err: unknown) => err instanceof JsonRpcRemoteError && err.code === -32602,
+    );
+
+    // 5. Missing file or directory returns JSON-RPC -32000.
+    await assert.rejects(
+      () => mockAgentConn.request("fs/read_text_file", { sessionId: "db_1", path: path.join(tmpDir, "missing.txt") }),
+      (err: unknown) => err instanceof JsonRpcRemoteError && err.code === -32000,
+    );
+    await assert.rejects(
+      () => mockAgentConn.request("fs/read_text_file", { sessionId: "db_1", path: tmpDir }),
+      (err: unknown) => err instanceof JsonRpcRemoteError && err.code === -32000,
+    );
+  } finally {
+    await adapter.close();
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});

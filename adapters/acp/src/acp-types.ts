@@ -377,3 +377,10 @@ export interface AcpSessionUpdateNotificationParams {
   parentSessionId?: string;
   update: AcpSessionUpdate;
 }
+
+export interface AcpFsReadTextFileParams {
+  sessionId?: string;
+  path: string;
+  line?: number | null;
+  limit?: number | null;
+}

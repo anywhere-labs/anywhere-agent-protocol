@@ -86,6 +86,7 @@ export class AcpV2Driver implements AcpVersionDriver {
         protocolVersion: 2,
         info: clientInfo,
         capabilities: {
+          fs: { readTextFile: {} },
           auth: { terminal: {} },
           elicitation: { form: {}, url: {} },
         },

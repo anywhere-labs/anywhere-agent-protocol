@@ -1,5 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { realpathSync } from "node:fs";
+import { readFile, stat } from "node:fs/promises";
+import path from "node:path";
 
 import {
   AAP_PROTOCOL_VERSION,
@@ -44,6 +46,7 @@ import {
 
 import type {
   AcpElicitationParams,
+  AcpFsReadTextFileParams,
   AcpImplementationInfo,
   AcpRequestPermissionParams,
   AcpSessionConfigOption,
@@ -88,6 +91,7 @@ interface ManagedTurnAccumulator {
 }
 
 const STREAM_FLUSH_INTERVAL_MS = 40;
+const MAX_FS_READ_TEXT_FILE_BYTES = 10 * 1024 * 1024;
 
 interface PendingDeltaItem {
   sessionId: ID;
@@ -469,8 +473,8 @@ export class AcpAgentAdapter implements AapHandler {
           protocolVersion: 2,
           info: clientInfo,
           clientInfo, // Helps dual-stack v1/v2 agents parse clientInfo cleanly during negotiation
-          capabilities: { auth: { terminal: {} }, elicitation: { form: {}, url: {} } },
-          clientCapabilities: { auth: { terminal: true }, elicitation: { form: {}, url: {} } },
+          capabilities: { fs: { readTextFile: {} }, auth: { terminal: {} }, elicitation: { form: {}, url: {} } },
+          clientCapabilities: { fs: { readTextFile: true }, auth: { terminal: true }, elicitation: { form: {}, url: {} } },
         });
         if (raw.protocolVersion === 2) {
           this.driver = new AcpV2Driver(this.rpc, raw, { strictHardGate: options.strictHardGate });
@@ -2091,10 +2095,84 @@ export class AcpAgentAdapter implements AapHandler {
       });
     }
 
+    if (method === "fs/read_text_file") {
+      return this.handleFsReadTextFile(rawParams as AcpFsReadTextFileParams | null | undefined, ctx);
+    }
+
     throw new JsonRpcRemoteError({
       code: -32601,
       message: `Unsupported reverse request method: ${method}`,
     });
+  }
+
+  private async handleFsReadTextFile(
+    params: AcpFsReadTextFileParams | null | undefined,
+    ctx: AcpReverseRequestContext,
+  ): Promise<{ content: string }> {
+    if (!params || typeof params !== "object") {
+      throw new JsonRpcRemoteError({ code: -32602, message: "fs/read_text_file requires params object" });
+    }
+    const rawPath = params.path;
+    if (typeof rawPath !== "string" || rawPath.trim().length === 0 || rawPath.includes("\0")) {
+      throw new JsonRpcRemoteError({ code: -32602, message: "fs/read_text_file requires a valid non-empty path" });
+    }
+
+    const line = params.line;
+    if (line !== undefined && line !== null && (!Number.isInteger(line) || line < 1)) {
+      throw new JsonRpcRemoteError({ code: -32602, message: "fs/read_text_file `line` must be a 1-based positive integer" });
+    }
+    const limit = params.limit;
+    if (limit !== undefined && limit !== null && (!Number.isInteger(limit) || limit < 1)) {
+      throw new JsonRpcRemoteError({ code: -32602, message: "fs/read_text_file `limit` must be a positive integer" });
+    }
+
+    let targetPath = rawPath;
+    if (!path.isAbsolute(targetPath)) {
+      const parentId = params.sessionId ? this.subagentParentMap.get(params.sessionId) : undefined;
+      const targetSid = parentId ?? params.sessionId;
+      const baseCwd = (targetSid ? this.managedSessions.get(targetSid)?.cwd : undefined) ?? this.defaultCwd;
+      if (!baseCwd) {
+        throw new JsonRpcRemoteError({
+          code: -32602,
+          message: "fs/read_text_file requires an absolute path when no session cwd is available",
+        });
+      }
+      targetPath = path.resolve(baseCwd, targetPath);
+    }
+
+    let fileStat;
+    try {
+      fileStat = await stat(targetPath);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      throw new JsonRpcRemoteError({ code: -32000, message: `Unable to stat file: ${msg}` });
+    }
+
+    if (!fileStat.isFile()) {
+      throw new JsonRpcRemoteError({ code: -32000, message: `Path is not a regular file: ${targetPath}` });
+    }
+    if (fileStat.size > MAX_FS_READ_TEXT_FILE_BYTES) {
+      throw new JsonRpcRemoteError({
+        code: -32000,
+        message: `File exceeds ${MAX_FS_READ_TEXT_FILE_BYTES} byte read limit (${fileStat.size} bytes)`,
+      });
+    }
+
+    let text: string;
+    try {
+      text = await readFile(targetPath, { encoding: "utf8", signal: ctx.signal });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      throw new JsonRpcRemoteError({ code: -32000, message: `Unable to read file: ${msg}` });
+    }
+
+    if (line != null || limit != null) {
+      const lines = text.split("\n");
+      const startIndex = (line ?? 1) - 1;
+      const sliced = limit != null ? lines.slice(startIndex, startIndex + limit) : lines.slice(startIndex);
+      return { content: sliced.join("\n") };
+    }
+    return { content: text };
   }
 
   // ── AapHandler Implementation ──────────────────────────────────────────────────────────────────

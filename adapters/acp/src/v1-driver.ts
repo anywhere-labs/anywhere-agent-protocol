@@ -84,6 +84,7 @@ export class AcpV1Driver implements AcpVersionDriver {
         protocolVersion: 1,
         clientInfo,
         clientCapabilities: {
+          fs: { readTextFile: true },
           auth: { terminal: true },
           elicitation: { form: {}, url: {} },
         },
@@ -282,8 +283,21 @@ export class AcpV1Driver implements AcpVersionDriver {
     const isBoolean = selection.kind === "toggle" || typeof value === "boolean";
     const params = isBoolean
       ? { sessionId, configId: selection.id, type: "boolean", value: Boolean(value) }
-      : { sessionId, configId: selection.id, value: String(value) };
-    const res = await this.rpc.request<AcpSessionSetupResult>("session/set_config_option", params, signal);
-    return res ?? null;
+      : { sessionId, configId: selection.id, type: "id", value: String(value) };
+    try {
+      const res = await this.rpc.request<AcpSessionSetupResult>("session/set_config_option", params, signal);
+      return res ?? null;
+    } catch (err) {
+      // Legacy ACP v1 servers without discriminated `type` on string options may reject `type: "id"` with -32602.
+      if (!isBoolean && err instanceof JsonRpcRemoteError && err.code === -32602) {
+        const res = await this.rpc.request<AcpSessionSetupResult>(
+          "session/set_config_option",
+          { sessionId, configId: selection.id, value: String(value) },
+          signal,
+        );
+        return res ?? null;
+      }
+      throw err;
+    }
   }
 }
