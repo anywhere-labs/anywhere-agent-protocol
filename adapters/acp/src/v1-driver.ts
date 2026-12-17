@@ -58,6 +58,7 @@ export class AcpV1Driver implements AcpVersionDriver {
 
     this.agentInfo = initResult.agentInfo ?? { name: "acp-v1-agent", version: "1.0" };
     this.authMethods = mapAcpAuthMethods(initResult.authMethods);
+    const authCaps = (caps as { auth?: { status?: unknown } } | undefined)?.auth;
     this.capabilities = {
       supportsList: hasList,
       supportsClose: caps?.sessionCapabilities?.close != null,
@@ -70,6 +71,7 @@ export class AcpV1Driver implements AcpVersionDriver {
       supportsSessionRead: metaSessionRead,
       supportsSessionOptions: caps?.sessionCapabilities?.options != null,
       supportsResume: caps?.sessionCapabilities?.resume != null,
+      supportsAuthStatus: authCaps?.status != null,
     };
   }
 
@@ -96,6 +98,14 @@ export class AcpV1Driver implements AcpVersionDriver {
 
   async authenticate(methodId: string, signal?: AbortSignal): Promise<void> {
     await this.rpc.request("authenticate", { methodId }, signal);
+  }
+
+  async getAuthStatus(signal?: AbortSignal): Promise<Record<string, unknown> | null> {
+    if (!this.capabilities.supportsAuthStatus) return null;
+    const res = await this.rpc.request<unknown>("auth/status", {}, signal);
+    return res && typeof res === "object" && !Array.isArray(res)
+      ? (res as Record<string, unknown>)
+      : null;
   }
 
   async listSessions(
@@ -131,22 +141,42 @@ export class AcpV1Driver implements AcpVersionDriver {
     return { sessionId: res.sessionId, setup: res };
   }
 
-  async hydrateSession(sessionId: string, cwd: string, signal?: AbortSignal): Promise<AcpSessionSetupResult> {
+  private async requestSessionLoadOrResume(
+    method: "session/load" | "session/resume",
+    sessionId: string,
+    cwd: string,
+    signal?: AbortSignal,
+  ): Promise<AcpSessionSetupResult> {
     try {
+      // Include `replayFrom: { type: "start" }` so ACP v1 bridges that forward `session/load`
+      // straight to v2 `session/resume` (notably CodeBuddy's AcpV1Bridge) replay prior history
+      // instead of returning an empty turn list. Non-strict v1 servers strip the extra field;
+      // strict servers that reject it with -32602 fall back cleanly without `replayFrom`.
       const res = await this.rpc.request<AcpSessionSetupResult>(
-        "session/load",
-        { sessionId, cwd, mcpServers: [] },
+        method,
+        { sessionId, cwd, mcpServers: [], replayFrom: { type: "start" } },
         signal,
       );
       return res ?? {};
     } catch (err) {
-      if (this.capabilities.supportsResume && err instanceof JsonRpcRemoteError && err.code === -32002) {
+      if (err instanceof JsonRpcRemoteError && err.code === -32602) {
         const res = await this.rpc.request<AcpSessionSetupResult>(
-          "session/resume",
+          method,
           { sessionId, cwd, mcpServers: [] },
           signal,
         );
         return res ?? {};
+      }
+      throw err;
+    }
+  }
+
+  async hydrateSession(sessionId: string, cwd: string, signal?: AbortSignal): Promise<AcpSessionSetupResult> {
+    try {
+      return await this.requestSessionLoadOrResume("session/load", sessionId, cwd, signal);
+    } catch (err) {
+      if (this.capabilities.supportsResume && err instanceof JsonRpcRemoteError && err.code === -32002) {
+        return await this.requestSessionLoadOrResume("session/resume", sessionId, cwd, signal);
       }
       throw err;
     }
@@ -245,6 +275,7 @@ export class AcpV1Driver implements AcpVersionDriver {
     const completion = this.rpc.request<{
       stopReason: string;
       usage?: { inputTokens?: number; outputTokens?: number; totalTokens?: number; costUsd?: number };
+      _meta?: Record<string, unknown>;
     }>("session/prompt", {
       sessionId,
       prompt: blocks,

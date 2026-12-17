@@ -215,6 +215,7 @@ interface ActiveTurnState {
   thinkingItemsByIndex: Map<number, ID>;
   toolItemsByCallId: Map<string, ID>;
   activeCompactionItemId?: ID;
+  standaloneCompaction?: boolean;
   activeRetryItemId?: ID;
   aborted: boolean;
   error?: { code: string; message: string; retryable: boolean };
@@ -1967,7 +1968,11 @@ export class PiAgentAdapter implements AapHandler {
         rec.compacting = true;
         const reason = typeof ev.reason === "string" ? ev.reason : "threshold";
         const trigger = reason === "manual" ? "manual" : "auto";
+        const openedStandalone = !rec.running && !rec.activeTurn;
         const acc = this.ensureActiveTurn(rec);
+        if (openedStandalone) {
+          acc.standaloneCompaction = true;
+        }
         this.flushPendingDeltas(rec.id);
         const seq = this.engine.allocateItemSeq(rec.id, acc.turnId);
         const itemId = `cmp_${acc.turnId}_${seq}`;
@@ -1996,7 +2001,8 @@ export class PiAgentAdapter implements AapHandler {
         const aborted = Boolean(ev.aborted);
         const result = isRec(ev.result) ? (ev.result as unknown as PiRpcCompactionResult) : undefined;
         const errMsg = typeof ev.errorMessage === "string" ? ev.errorMessage : undefined;
-        const status = aborted ? "cancelled" : result ? "completed" : "failed";
+        const benignNoop = Boolean(errMsg && /nothing to compact|session too small|already compacted/iu.test(errMsg));
+        const status = aborted ? "cancelled" : result || benignNoop ? "completed" : "failed";
 
         const acc = this.ensureActiveTurn(rec);
         const existingId = acc.activeCompactionItemId;
@@ -2011,16 +2017,21 @@ export class PiAgentAdapter implements AapHandler {
           type: "notice",
           kind: "compaction",
           title:
-            status === "completed"
-              ? "Context compacted"
-              : status === "cancelled"
-                ? "Context compaction cancelled"
-                : "Context compaction failed",
+            benignNoop
+              ? /already compacted/iu.test(errMsg ?? "")
+                ? "Already compacted"
+                : "Nothing to compact"
+              : status === "completed"
+                ? "Context compacted"
+                : status === "cancelled"
+                  ? "Context compaction cancelled"
+                  : "Context compaction failed",
           ...(result?.summary ? { detail: result.summary } : errMsg ? { detail: errMsg } : {}),
           ext: {
             "aap/status": status,
             "aap/compaction_trigger": trigger,
             "pi/compaction_reason": reason,
+            ...(benignNoop ? { "aap/compaction_noop": true } : {}),
             ...(typeof result?.tokensBefore === "number"
               ? { "aap/tokens_before": Math.round(result.tokensBefore) }
               : {}),
@@ -2030,6 +2041,17 @@ export class PiAgentAdapter implements AapHandler {
           },
         };
         this.engine.upsertItem(rec.id, acc.turnId, notice);
+        if (acc.standaloneCompaction && !rec.running) {
+          const openTurn = this.engine.getTurn(rec.id, acc.turnId);
+          if (openTurn && openTurn.status === "running") {
+            this.engine.upsertTurn(rec.id, {
+              ...openTurn,
+              status: "completed",
+              ended_at: new Date().toISOString(),
+            });
+          }
+          rec.activeTurn = null;
+        }
         this.syncSessionHeader(rec);
         void this.refreshSessionStats(rec);
         break;
@@ -3528,14 +3550,30 @@ export class PiAgentAdapter implements AapHandler {
 
     if (cmdId === "compact") {
       if (this.engine.getTurns(rec.id).length === 0) {
-        throw new AapError("invalid_argument", "Nothing to compact: the conversation has no messages yet");
+        return { notice: "Nothing to compact: the conversation has no messages yet." };
       }
       const instructions = params.args?.trim();
-      const result = await worker.command<PiRpcCompactionResult>(
-        "compact",
-        instructions ? { customInstructions: instructions } : {},
-        { timeoutMs: 120_000, signal: ctx.signal },
-      );
+      let result: PiRpcCompactionResult;
+      try {
+        result = await worker.command<PiRpcCompactionResult>(
+          "compact",
+          instructions ? { customInstructions: instructions } : {},
+          { timeoutMs: 120_000, signal: ctx.signal },
+        );
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (/nothing to compact|session too small|already compacted/iu.test(msg)) {
+          this.scheduleWorkerIdleEviction(rec);
+          return { notice: msg };
+        }
+        if (/compaction cancelled|aborted/iu.test(msg)) {
+          throw new AapError("cancelled", msg, { retryable: false, cause: err });
+        }
+        if (/no model selected|model.*not found/iu.test(msg)) {
+          throw new AapError("invalid_argument", msg, { retryable: false, cause: err });
+        }
+        throw err;
+      }
       await this.refreshSessionStats(rec);
       this.scheduleWorkerIdleEviction(rec);
       const before = typeof result?.tokensBefore === "number" ? `${Math.round(result.tokensBefore)} tokens` : "";

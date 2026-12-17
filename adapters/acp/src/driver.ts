@@ -19,6 +19,7 @@ export interface AcpDriverCapabilities {
   supportsSessionRead: boolean;
   supportsSessionOptions: boolean;
   supportsResume: boolean;
+  supportsAuthStatus: boolean;
 }
 
 export type AcpPromptSubmission =
@@ -36,6 +37,7 @@ export type AcpPromptSubmission =
           totalTokens?: number;
           costUsd?: number;
         };
+        _meta?: Record<string, unknown>;
       }>;
     };
 
@@ -46,6 +48,7 @@ export interface AcpVersionDriver {
   readonly capabilities: AcpDriverCapabilities;
 
   authenticate(methodId: string, signal?: AbortSignal): Promise<void>;
+  getAuthStatus?(signal?: AbortSignal): Promise<Record<string, unknown> | null>;
   listSessions(
     options?: { cwd?: string; cursor?: string },
     signal?: AbortSignal,

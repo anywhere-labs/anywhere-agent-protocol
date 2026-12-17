@@ -347,6 +347,35 @@ function isGroupOption(entry: AcpConfigSelectOption | AcpConfigSelectGroup): ent
   return "options" in entry && Array.isArray(entry.options);
 }
 
+function extractConfigOptionDisabled(
+  meta: Record<string, unknown> | null | undefined,
+): { disabled: boolean; disabledReason?: string } {
+  if (!meta || typeof meta !== "object") return { disabled: false };
+  const qwenWorkflow = meta["qwen.workflowMode"];
+  if (qwenWorkflow && typeof qwenWorkflow === "object" && !Array.isArray(qwenWorkflow)) {
+    const rec = qwenWorkflow as Record<string, unknown>;
+    if (rec.available === false) {
+      return {
+        disabled: true,
+        ...(typeof rec.reason === "string" && rec.reason.trim() ? { disabledReason: rec.reason.trim() } : {}),
+      };
+    }
+  }
+  if (meta.disabled === true || meta.available === false) {
+    const reason =
+      typeof meta.disabledReason === "string"
+        ? meta.disabledReason.trim()
+        : typeof meta.reason === "string"
+          ? meta.reason.trim()
+          : "";
+    return {
+      disabled: true,
+      ...(reason ? { disabledReason: reason } : {}),
+    };
+  }
+  return { disabled: false };
+}
+
 export function mapAcpSelections(
   configOptions: readonly AcpSessionConfigOption[] | null | undefined,
   legacyModes?: AcpSessionModeState | null,
@@ -361,6 +390,7 @@ export function mapAcpSelections(
       const role = inferSelectionRole(opt);
       const rawValue = opt.currentValue !== undefined ? opt.currentValue : opt.value;
       const isBoolean = opt.type === "boolean" || typeof rawValue === "boolean";
+      const availability = extractConfigOptionDisabled(opt._meta);
 
       if (isBoolean) {
         selections.push({
@@ -370,6 +400,8 @@ export function mapAcpSelections(
           label: opt.name,
           placement: role === "model" || role === "mode" || role === "permission" || role === "effort" ? "primary" : "overflow",
           value: Boolean(rawValue),
+          ...(availability.disabled ? { disabled: true } : {}),
+          ...(availability.disabledReason ? { disabled_reason: availability.disabledReason } : {}),
         });
         continue;
       }
@@ -406,6 +438,8 @@ export function mapAcpSelections(
         ...(inferOptionTone(role, currentStr) ? { tone: inferOptionTone(role, currentStr) } : {}),
         value: currentStr,
         options: flatOptions,
+        ...(availability.disabled ? { disabled: true } : {}),
+        ...(availability.disabledReason ? { disabled_reason: availability.disabledReason } : {}),
       });
     }
   }

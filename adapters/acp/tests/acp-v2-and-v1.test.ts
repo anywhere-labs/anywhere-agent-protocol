@@ -2595,3 +2595,236 @@ test("ACP advertises fs.readTextFile and serves fs/read_text_file reverse reques
     await fs.rm(tmpDir, { recursive: true, force: true });
   }
 });
+
+test("ACP v1 cold-start hydration and fork recover Qoder-style Windows cwd mismatches via session/list", async () => {
+  const { adapterConn, mockAgentConn } = createDuplexJsonRpcPair();
+  const realCwd = "D:\\anywhere-labs\\project";
+  const loadCwds: string[] = [];
+  const forkCwds: string[] = [];
+
+  mockAgentConn.onRequest(async (method, params) => {
+    const p = (params ?? {}) as Record<string, unknown>;
+    switch (method) {
+      case "initialize":
+        return {
+          protocolVersion: 1,
+          agentInfo: { name: "qoder-mock", version: "1.0.0" },
+          agentCapabilities: {
+            loadSession: true,
+            sessionCapabilities: { list: {}, fork: {} },
+          },
+        };
+      case "session/list":
+        // Simulate Qoder strict bucket key: scoped query with wrong casing returns empty, unscoped returns realCwd
+        if (typeof p.cwd === "string" && p.cwd !== realCwd) {
+          return { sessions: [] };
+        }
+        return {
+          sessions: [
+            { sessionId: "q_1", cwd: realCwd, title: "Qoder Session", updatedAt: "2026-12-17T00:00:00Z" },
+          ],
+        };
+      case "session/load": {
+        const cwd = String(p.cwd ?? "");
+        loadCwds.push(cwd);
+        if (cwd !== realCwd) {
+          throw new JsonRpcRemoteError({ code: -32002, message: "Session not found for cwd" });
+        }
+        mockAgentConn.notify("session/update", {
+          sessionId: String(p.sessionId),
+          update: { sessionUpdate: "user_message_chunk", content: { type: "text", text: "Hello Qoder" } },
+        });
+        mockAgentConn.notify("session/update", {
+          sessionId: String(p.sessionId),
+          update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Hi back" } },
+        });
+        return {};
+      }
+      case "session/fork": {
+        const cwd = String(p.cwd ?? "");
+        forkCwds.push(cwd);
+        if (cwd !== realCwd) {
+          throw new JsonRpcRemoteError({ code: -32002, message: "Session not found for fork cwd" });
+        }
+        return { sessionId: "q_1_fork", title: "Qoder Session (Fork)" };
+      }
+      default:
+        return {};
+    }
+  });
+
+  // Adapter starts with a different defaultCwd (simulating Connector cwd vs session project cwd)
+  const adapter = await AcpAgentAdapter.connect(adapterConn, {
+    agentId: "qoder",
+    defaultCwd: "C:\\Connector\\Runtime",
+  });
+  try {
+    // 1. Cold-start getSnapshot BEFORE getSessions() must discover realCwd via session/list and hydrate!
+    const snap = await adapter.getSnapshot({ session_id: "q_1" }, {});
+    assert.equal(snap.load.state, "ready");
+    assert.equal(snap.turns.length, 1);
+    assert.equal(snap.session.cwd, realCwd);
+    assert.deepEqual(loadCwds, [realCwd]);
+
+    // 2. Fork must pass realCwd and hydrate the forked session cleanly!
+    const forked = await adapter.forkSession({ session_id: "q_1" }, {});
+    assert.equal(forked.session.id, "q_1_fork");
+    assert.deepEqual(forkCwds, [realCwd]);
+    const forkSnap = await adapter.getSnapshot({ session_id: "q_1_fork" }, {});
+    assert.equal(forkSnap.load.state, "ready");
+    assert.equal(forkSnap.turns.length, 1);
+
+    // 3. Windows case-insensitive / forward-slash cwd filter in getSessions() still finds the session!
+    const listed = await adapter.getSessions({ cwd: "d:/anywhere-labs/project/" }, {});
+    assert.ok(listed.sessions.some((s) => s.id === "q_1"));
+  } finally {
+    await adapter.close();
+  }
+});
+
+test("ACP v1 CodeBuddy replayFrom hydration, auth/status guard, idempotent cancelQueued, and Qwen disabled workflow_mode", async () => {
+  const { adapterConn, mockAgentConn } = createDuplexJsonRpcPair();
+  let loggedIn = false;
+  const loadParamsSeen: Array<Record<string, unknown>> = [];
+
+  mockAgentConn.onRequest(async (method, params) => {
+    const p = (params ?? {}) as Record<string, unknown>;
+    switch (method) {
+      case "initialize":
+        return {
+          protocolVersion: 1,
+          agentInfo: { name: "codebuddy-mock", version: "2.0.0" },
+          agentCapabilities: {
+            loadSession: true,
+            auth: { status: {} },
+            sessionCapabilities: { list: {}, fork: {}, resume: {} },
+          },
+        };
+      case "auth/status":
+        return loggedIn
+          ? { state: "authenticated", accounts: [{ email: "dev@example.com", active: true }] }
+          : { state: "unauthenticated", accounts: [] };
+      case "session/list":
+        return { sessions: [{ sessionId: "cb_1", cwd: "/repo", title: "Existing" }] };
+      case "session/new":
+        return {
+          sessionId: "cb_new",
+          configOptions: [
+            {
+              id: "workflow_mode",
+              name: "Workflow Mode",
+              type: "select",
+              currentValue: "off",
+              options: [
+                { value: "off", name: "Off" },
+                { value: "on", name: "On" },
+              ],
+              _meta: { "qwen.workflowMode": { available: false, effective: false, reason: "workflow_unavailable" } },
+            },
+            {
+              id: "strict_opt",
+              name: "Strict Option",
+              type: "select",
+              currentValue: "a",
+              options: [
+                { value: "a", name: "A" },
+                { value: "b", name: "B" },
+              ],
+            },
+          ],
+        };
+      case "session/load":
+        loadParamsSeen.push(p);
+        // Only replay history when replayFrom: { type: "start" } is supplied (mirrors CodeBuddy AcpV1Bridge)
+        if ((p.replayFrom as { type?: string } | undefined)?.type === "start") {
+          mockAgentConn.notify("session/update", {
+            sessionId: String(p.sessionId),
+            update: { sessionUpdate: "user_message_chunk", content: { type: "text", text: "Saved prompt" } },
+          });
+          mockAgentConn.notify("session/update", {
+            sessionId: String(p.sessionId),
+            update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Saved reply" } },
+          });
+        }
+        return {};
+      case "session/set_config_option":
+        if (p.configId === "strict_opt") {
+          throw new JsonRpcRemoteError({ code: -32603, message: "Option is unavailable in this session" });
+        }
+        return {};
+      case "session/prompt":
+        // Simulate CodeBuddy silently returning end_turn with empty output when auth expires mid-session
+        if (!loggedIn) {
+          return { stopReason: "end_turn" };
+        }
+        mockAgentConn.notify("session/update", {
+          sessionId: String(p.sessionId),
+          update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Hello!" } },
+        });
+        return { stopReason: "end_turn" };
+      default:
+        return {};
+    }
+  });
+
+  const adapter = await AcpAgentAdapter.connect(adapterConn, { agentId: "codebuddy", defaultCwd: "/repo" });
+  try {
+    // 1. Initial auth/status probe detects unauthenticated right at startup
+    const agents = await adapter.getAgents({}, {});
+    assert.equal(agents.agents[0]?.status, "unauthenticated");
+
+    // 2. Cold-start hydration sends replayFrom: { type: "start" } so turns are restored (not turns=0)
+    const snap = await adapter.getSnapshot({ session_id: "cb_1" }, {});
+    assert.equal(snap.turns.length, 1);
+    assert.deepEqual(loadParamsSeen[0]?.replayFrom, { type: "start" });
+
+    // 3. Sending while unauthenticated rejects with AapError("unauthenticated") instead of silent empty reply
+    const created = await adapter.createSession({ cwd: "/repo" }, {});
+    await assert.rejects(
+      () =>
+        adapter.send(
+          { session_id: created.session.id, client_msg_id: "m1", parts: [{ type: "text", text: "Hi" }] },
+          {},
+        ),
+      (err: unknown) => err instanceof AapError && err.code === "unauthenticated",
+    );
+
+    // 4. Qwen unavailable workflow_mode is marked disabled=true and rejects with invalid_argument (never 500)
+    const wfSel = created.session.selections.find((s) => s.id === "workflow_mode");
+    assert.equal(wfSel?.disabled, true);
+    assert.equal(wfSel?.disabled_reason, "workflow_unavailable");
+    await assert.rejects(
+      () => adapter.setSelections({ session_id: created.session.id, values: { workflow_mode: "on" } }, {}),
+      (err: unknown) => err instanceof AapError && err.code === "invalid_argument",
+    );
+    await assert.rejects(
+      () => adapter.setSelections({ session_id: created.session.id, values: { strict_opt: "b" } }, {}),
+      (err: unknown) => err instanceof AapError && err.code === "invalid_argument",
+    );
+
+    // 5. Idempotent cancelQueued succeeds even if queue_id is already drained or missing
+    const cancelRes = await adapter.cancelQueued({ session_id: created.session.id, queue_id: "q_already_gone" }, {});
+    assert.deepEqual(cancelRes, { ok: true });
+
+    // 6. Signing in externally recovers automatically on next send; mid-turn logout + empty reply yields auth_required error
+    loggedIn = true;
+    const sentOk = await adapter.send(
+      { session_id: created.session.id, client_msg_id: "m2", parts: [{ type: "text", text: "Hi" }] },
+      {},
+    );
+    assert.equal(sentOk.outcome, "started");
+    await new Promise((r) => setTimeout(r, 40));
+    loggedIn = false;
+    await adapter.send(
+      { session_id: created.session.id, client_msg_id: "m3", parts: [{ type: "text", text: "After logout" }] },
+      {},
+    );
+    await new Promise((r) => setTimeout(r, 60));
+    const afterEmpty = await adapter.getSnapshot({ session_id: created.session.id }, {});
+    const lastTurn = afterEmpty.turns[afterEmpty.turns.length - 1];
+    assert.equal(lastTurn?.status, "error");
+    assert.equal(lastTurn?.error?.code, "auth_required");
+  } finally {
+    await adapter.close();
+  }
+});

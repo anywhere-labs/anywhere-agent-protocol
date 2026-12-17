@@ -134,6 +134,10 @@ interface HydrationTask {
 interface ManagedSessionState {
   sessionId: ID;
   cwd: string;
+  /** Verbatim `cwd` last returned by the ACP agent (preserved for strict bucket-keyed agents like Qoder on Windows). */
+  nativeCwd?: string;
+  /** True once `cwd` came from `createSession`, `forkSession`, or `session/list` rather than falling back to `defaultCwd`. */
+  cwdKnown: boolean;
   hydrated: boolean;
   resumed: boolean;
   hydrating: HydrationTask | null;
@@ -255,12 +259,60 @@ function awaitWithAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T
   });
 }
 
-function tryCanonicalizeCwd(cwd: string): string {
-  try {
-    return realpathSync(cwd);
-  } catch {
-    return cwd;
+function isWindowsStylePath(p: string): boolean {
+  return process.platform === "win32" || /^(?:\\\\\?\\)?[A-Za-z]:[\\/]/u.test(p) || /^\\\\[^\\]/u.test(p);
+}
+
+function normalizeCwdString(cwd: string): string {
+  let out = cwd.trim();
+  if (!out) return out;
+  if (/^\\\\\?\\[A-Za-z]:[\\/]/u.test(out)) {
+    out = out.slice(4);
   }
+  if (isWindowsStylePath(out)) {
+    out = out.replace(/\//gu, "\\");
+    if (/^[a-z]:/u.test(out)) {
+      out = out[0]!.toUpperCase() + out.slice(1);
+    }
+    if (!/^[A-Za-z]:\\$/u.test(out)) {
+      out = out.replace(/\\+$/u, "");
+      if (/^[A-Za-z]:$/u.test(out)) out += "\\";
+    }
+    return out;
+  }
+  if (out !== "/") {
+    out = out.replace(/\/+$/u, "");
+    if (!out && cwd.trim().startsWith("/")) return "/";
+  }
+  return out;
+}
+
+function tryCanonicalizeCwd(cwd: string): string {
+  const trimmed = cwd.trim();
+  if (!trimmed) return cwd;
+  // Avoid mangling synthetic Windows drive paths (e.g. `D:\repo`) via POSIX `path.resolve` during cross-platform tests.
+  if (process.platform !== "win32" && /^(?:\\\\\?\\)?[A-Za-z]:[\\/]/u.test(trimmed)) {
+    return normalizeCwdString(trimmed);
+  }
+  try {
+    const resolved = typeof realpathSync.native === "function" ? realpathSync.native(trimmed) : realpathSync(trimmed);
+    return normalizeCwdString(resolved);
+  } catch {
+    try {
+      return normalizeCwdString(realpathSync(trimmed));
+    } catch {
+      return normalizeCwdString(path.resolve(trimmed));
+    }
+  }
+}
+
+function sameCwd(a: string, b: string): boolean {
+  const na = normalizeCwdString(a);
+  const nb = normalizeCwdString(b);
+  if (isWindowsStylePath(na) || isWindowsStylePath(nb)) {
+    return na.toLowerCase() === nb.toLowerCase();
+  }
+  return na === nb;
 }
 
 function decodeTerminalOutput(output: { data?: string; text?: string } | string | undefined): string | undefined {
@@ -494,6 +546,16 @@ export class AcpAgentAdapter implements AapHandler {
     if (!options.agentId) {
       this.agentId = this.driver.agentInfo.name;
     }
+    if (this.driver.capabilities.supportsAuthStatus && this.driver.getAuthStatus) {
+      try {
+        const authStatus = await this.driver.getAuthStatus();
+        if (authStatus) {
+          this.handleAuthStatusNotification(authStatus);
+        }
+      } catch {
+        // Best-effort initial auth status probe; do not block startup if the server rejects it.
+      }
+    }
     this.syncAgentDescriptor();
   }
 
@@ -536,14 +598,17 @@ export class AcpAgentAdapter implements AapHandler {
 
   private ensureManagedSession(
     sessionId: ID,
-    meta: { cwd?: string; title?: string; createdAt?: string; updatedAt?: string; hydrated?: boolean },
+    meta: { cwd?: string; nativeCwd?: string; title?: string; createdAt?: string; updatedAt?: string; hydrated?: boolean },
   ): ManagedSessionState {
     let st = this.managedSessions.get(sessionId);
     const now = new Date().toISOString();
+    const rawCwd = meta.nativeCwd ?? meta.cwd;
     if (!st) {
       st = {
         sessionId,
-        cwd: meta.cwd ? tryCanonicalizeCwd(meta.cwd) : this.defaultCwd,
+        cwd: rawCwd ? tryCanonicalizeCwd(rawCwd) : this.defaultCwd,
+        ...(rawCwd ? { nativeCwd: rawCwd } : {}),
+        cwdKnown: Boolean(rawCwd),
         hydrated: Boolean(meta.hydrated),
         resumed: Boolean(meta.hydrated),
         hydrating: null,
@@ -589,21 +654,61 @@ export class AcpAgentAdapter implements AapHandler {
         epoch: `ep_${sessionId}_1`,
         load: { state: st.hydrated ? "ready" : "loading" },
       });
-    } else if (meta.title || meta.updatedAt || meta.createdAt) {
-      this.engine.updateSession(sessionId, (cur) => {
-        const nextUpdatedAt = meta.updatedAt ?? cur.updated_at;
-        let nextCreatedAt = cur.created_at;
-        if (meta.createdAt && meta.createdAt < nextCreatedAt) nextCreatedAt = meta.createdAt;
-        if (nextUpdatedAt < nextCreatedAt) nextCreatedAt = nextUpdatedAt;
-        return {
-          ...cur,
-          ...(meta.title ? { title: meta.title } : {}),
-          created_at: nextCreatedAt,
-          updated_at: nextUpdatedAt,
-        };
-      });
+    } else {
+      let cwdChanged = false;
+      if (rawCwd && (!st.cwdKnown || st.nativeCwd !== rawCwd)) {
+        st.nativeCwd = rawCwd;
+        st.cwd = tryCanonicalizeCwd(rawCwd);
+        st.cwdKnown = true;
+        cwdChanged = true;
+      }
+      if (cwdChanged || meta.title || meta.updatedAt || meta.createdAt) {
+        this.engine.updateSession(sessionId, (cur) => {
+          const nextUpdatedAt = meta.updatedAt ?? cur.updated_at;
+          let nextCreatedAt = cur.created_at;
+          if (meta.createdAt && meta.createdAt < nextCreatedAt) nextCreatedAt = meta.createdAt;
+          if (nextUpdatedAt < nextCreatedAt) nextCreatedAt = nextUpdatedAt;
+          return {
+            ...cur,
+            ...(cwdChanged ? { cwd: st!.cwd } : {}),
+            ...(meta.title ? { title: meta.title } : {}),
+            created_at: nextCreatedAt,
+            updated_at: nextUpdatedAt,
+          };
+        });
+      }
     }
     return st;
+  }
+
+  private effectiveDriverCwd(st: ManagedSessionState): string {
+    return st.nativeCwd ?? st.cwd;
+  }
+
+  private async discoverSessionCwd(sessionId: ID, signal?: AbortSignal): Promise<boolean> {
+    if (!this.driver.capabilities.supportsList) return false;
+    const before = this.managedSessions.get(sessionId);
+    const prevEffective = before ? this.effectiveDriverCwd(before) : undefined;
+    try {
+      const listed = await this.driver.listSessions({}, signal);
+      for (const entry of listed.sessions) {
+        if (entry.sessionId === this.draftSession?.sessionId) continue;
+        if (entry.sessionId === this.activeProbeSession?.sessionId) continue;
+        if (this.hiddenProbeSessionIds.has(entry.sessionId)) continue;
+        if (!entry.cwd) continue;
+        this.ensureManagedSession(entry.sessionId, {
+          cwd: entry.cwd,
+          nativeCwd: entry.cwd,
+          title: entry.title ?? undefined,
+          createdAt: entry.createdAt,
+          updatedAt: entry.updatedAt,
+        });
+      }
+    } catch {
+      return false;
+    }
+    const after = this.managedSessions.get(sessionId);
+    return Boolean(after && after.cwdKnown && this.effectiveDriverCwd(after) !== prevEffective);
   }
 
   private recordObservedCatalog(
@@ -987,7 +1092,24 @@ export class AcpAgentAdapter implements AapHandler {
         }
         st.activeTurn = null;
         try {
-          const { setup, resumed } = await this.driver.readSession(sessionId, st.cwd, abort.signal);
+          if (!st.cwdKnown && this.driver.capabilities.supportsList) {
+            await this.discoverSessionCwd(sessionId, abort.signal);
+          }
+          let readRes: { setup: AcpSessionSetupResult; resumed: boolean };
+          try {
+            readRes = await this.driver.readSession(sessionId, this.effectiveDriverCwd(st), abort.signal);
+          } catch (err) {
+            if (
+              err instanceof JsonRpcRemoteError &&
+              err.code === -32002 &&
+              (await this.discoverSessionCwd(sessionId, abort.signal))
+            ) {
+              readRes = await this.driver.readSession(sessionId, this.effectiveDriverCwd(st), abort.signal);
+            } else {
+              throw err;
+            }
+          }
+          const { setup, resumed } = readRes;
           this.flushPendingDeltas(sessionId);
           // Finalize any open replay turn populated asynchronously by `session/update` notifications
           const replayTurn = st.activeTurn as ManagedTurnAccumulator | null;
@@ -1099,7 +1221,7 @@ export class AcpAgentAdapter implements AapHandler {
     }
     const runResume = async () => {
       try {
-        const setup = await this.driver.attachSession(st.sessionId, st.cwd, signal);
+        const setup = await this.driver.attachSession(st.sessionId, this.effectiveDriverCwd(st), signal);
         this.applySetupToSession(st, setup);
         st.resumed = true;
       } catch (err) {
@@ -2211,7 +2333,7 @@ export class AcpAgentAdapter implements AapHandler {
 
     let baseSelections = this.observedSelections;
     let baseCommands = this.observedCommands;
-    if (this.draftSession && this.draftSession.cwd === cwd) {
+    if (this.draftSession && sameCwd(this.draftSession.cwd, cwd)) {
       const draftSelections = mapAcpSelections(
         this.draftSession.configOptions,
         this.draftSession.legacyModes,
@@ -2242,13 +2364,19 @@ export class AcpAgentAdapter implements AapHandler {
     let nextCursor: string | undefined;
     if (this.driver.capabilities.supportsList) {
       try {
-        const listed = await this.driver.listSessions(
+        let listed = await this.driver.listSessions(
           {
             ...(filterCwd ? { cwd: filterCwd } : {}),
             ...(params.cursor ? { cursor: params.cursor } : {}),
           },
           ctx.signal,
         );
+        // On Windows, agents that key transcripts by raw cwd string (e.g. drive-letter case or slash style)
+        // can return 0 rows for a canonicalized cwd filter; fall back once to an unscoped list so local
+        // case-insensitive `sameCwd` filtering in `engine.listSessions` still finds them.
+        if (filterCwd && !params.cursor && listed.sessions.length === 0 && isWindowsStylePath(filterCwd)) {
+          listed = await this.driver.listSessions({}, ctx.signal);
+        }
         nextCursor = listed.nextCursor;
         for (const entry of listed.sessions) {
           if (entry.sessionId === this.draftSession?.sessionId) continue;
@@ -2256,6 +2384,7 @@ export class AcpAgentAdapter implements AapHandler {
           if (this.hiddenProbeSessionIds.has(entry.sessionId)) continue;
           this.ensureManagedSession(entry.sessionId, {
             cwd: entry.cwd,
+            nativeCwd: entry.cwd,
             title: entry.title ?? undefined,
             createdAt: entry.createdAt,
             updatedAt: entry.updatedAt,
@@ -2309,7 +2438,7 @@ export class AcpAgentAdapter implements AapHandler {
     let sessionId: string;
     let setup: AcpSessionSetupResult;
     let adoptedDraft: DraftSessionState | null = null;
-    if (this.draftSession && this.draftSession.cwd === cwd) {
+    if (this.draftSession && sameCwd(this.draftSession.cwd, cwd)) {
       adoptedDraft = this.draftSession;
       this.draftSession = null;
       sessionId = adoptedDraft.sessionId;
@@ -2398,9 +2527,23 @@ export class AcpAgentAdapter implements AapHandler {
     ctx: CallOptions,
   ): Promise<{ session: Session }> {
     const st = await this.ensureHydrated(params.session_id, ctx.signal);
-    const forked = await this.driver.forkSession(params.session_id, st.cwd, ctx.signal);
+    let forked: { sessionId: string; setup: AcpSessionSetupResult };
+    try {
+      forked = await this.driver.forkSession(params.session_id, this.effectiveDriverCwd(st), ctx.signal);
+    } catch (err) {
+      if (
+        err instanceof JsonRpcRemoteError &&
+        err.code === -32002 &&
+        (await this.discoverSessionCwd(params.session_id, ctx.signal))
+      ) {
+        forked = await this.driver.forkSession(params.session_id, this.effectiveDriverCwd(st), ctx.signal);
+      } else {
+        throw acpErrorToAapError(err);
+      }
+    }
     const newSt = this.ensureManagedSession(forked.sessionId, {
       cwd: st.cwd,
+      nativeCwd: this.effectiveDriverCwd(st),
       title: params.title ?? forked.setup.title ?? `${this.engine.getSession(params.session_id).title} (Fork)`,
       hydrated: false,
     });
@@ -2501,6 +2644,19 @@ export class AcpAgentAdapter implements AapHandler {
     },
     signal?: AbortSignal,
   ): Promise<{ turn_id: ID; item_id: ID }> {
+    if (this.driver.capabilities.supportsAuthStatus && this.driver.getAuthStatus && !this.authenticated) {
+      try {
+        const authStatus = await this.driver.getAuthStatus(signal);
+        if (authStatus) {
+          this.handleAuthStatusNotification(authStatus);
+        }
+      } catch {
+        // keep last known auth state
+      }
+      if (!this.authenticated) {
+        throw new AapError("unauthenticated", "Authentication required. Please sign in first.");
+      }
+    }
     await this.ensureResumed(st, signal);
 
     const blocks = await aapPartsToAcpPrompt(input.parts, input.command, {
@@ -2563,7 +2719,7 @@ export class AcpAgentAdapter implements AapHandler {
       } else {
         // ACP v1: `completion` resolves when the turn ends
         void submission.completion.then(
-          (res) => {
+          async (res) => {
             if (res.usage) {
               this.engine.updateSession(st.sessionId, (cur) => ({
                 ...cur,
@@ -2580,6 +2736,64 @@ export class AcpAgentAdapter implements AapHandler {
                     : {}),
                 },
               }));
+            }
+            const metaErrRaw = res._meta?.["codebuddy.ai/error"] ?? res._meta?.error;
+            const metaErrObj =
+              metaErrRaw && typeof metaErrRaw === "object" && !Array.isArray(metaErrRaw)
+                ? (metaErrRaw as Record<string, unknown>)
+                : undefined;
+            if (res.stopReason === "error" || metaErrObj) {
+              const rawCode = typeof metaErrObj?.code === "string" ? metaErrObj.code : "turn_error";
+              const rawMsg =
+                typeof metaErrObj?.message === "string" && metaErrObj.message.trim()
+                  ? metaErrObj.message.trim()
+                  : "Agent turn failed";
+              const isAuthErr = /auth|unauthenticated|login|sign.?in/iu.test(`${rawCode} ${rawMsg}`);
+              if (isAuthErr) {
+                this.authenticated = false;
+                this.syncAgentDescriptor();
+              }
+              this.finishForegroundTurn(st, {
+                stopReason: res.stopReason,
+                error: {
+                  code: isAuthErr ? "auth_required" : rawCode,
+                  message: rawMsg,
+                  retryable: !isAuthErr,
+                },
+              });
+              return;
+            }
+            // Some ACP v1 bridges (e.g. CodeBuddy) collapse unauthenticated errors into `{ stopReason: "end_turn" }`
+            // with zero assistant items. Re-check `auth/status` before marking an empty turn completed.
+            if (
+              res.stopReason !== "cancelled" &&
+              this.driver.capabilities.supportsAuthStatus &&
+              this.driver.getAuthStatus
+            ) {
+              this.flushPendingDeltas(st.sessionId);
+              const curTurn = this.engine.getTurn(st.sessionId, turnId);
+              const hasNonUserOutput = Boolean(curTurn?.items.some((item) => item.type !== "user"));
+              if (!hasNonUserOutput) {
+                try {
+                  const authStatus = await this.driver.getAuthStatus();
+                  if (authStatus) {
+                    this.handleAuthStatusNotification(authStatus);
+                  }
+                  if (!this.authenticated) {
+                    this.finishForegroundTurn(st, {
+                      stopReason: "error",
+                      error: {
+                        code: "auth_required",
+                        message: "Authentication required. Please sign in first.",
+                        retryable: false,
+                      },
+                    });
+                    return;
+                  }
+                } catch {
+                  // Ignore probe failure and fall through to normal turn completion.
+                }
+              }
             }
             this.finishForegroundTurn(st, { stopReason: res.stopReason });
           },
@@ -2626,7 +2840,9 @@ export class AcpAgentAdapter implements AapHandler {
             created_at: new Date().toISOString(),
           };
           this.engine.setQueued(params.session_id, [...this.engine.getQueued(params.session_id), nextQueue]);
-          void this.drainQueue(st);
+          queueMicrotask(() => {
+            void this.drainQueue(st);
+          });
           return { outcome: "queued", queue_id: queueId };
         }
         const started = await this.dispatchNewForegroundTurn(st, params, ctx.signal);
@@ -2680,10 +2896,11 @@ export class AcpAgentAdapter implements AapHandler {
   async cancelQueued(params: { session_id: ID; queue_id: ID }, _ctx: CallOptions): Promise<{ ok: true }> {
     const current = this.engine.getQueued(params.session_id);
     const filtered = current.filter((q) => q.id !== params.queue_id);
-    if (filtered.length === current.length) {
-      throw new AapError("not_found", `Queued message not found: ${params.queue_id}`);
+    if (filtered.length !== current.length) {
+      this.engine.setQueued(params.session_id, filtered);
     }
-    this.engine.setQueued(params.session_id, filtered);
+    // `sessions.cancel_queued` is idempotent per AAP spec: if the message was already drained or cancelled,
+    // succeed cleanly rather than raising `not_found` (HTTP 400).
     return { ok: true };
   }
 
@@ -2757,10 +2974,25 @@ export class AcpAgentAdapter implements AapHandler {
       if (!targetSel) {
         throw new AapError("invalid_argument", `Unknown selection ID: ${selId}`);
       }
+      if (targetSel.disabled && targetSel.value !== rawVal) {
+        throw new AapError(
+          "invalid_argument",
+          targetSel.disabled_reason
+            ? `Selection "${selId}" is currently unavailable (${targetSel.disabled_reason})`
+            : `Selection "${selId}" is currently disabled`,
+        );
+      }
       let updatedSetup: AcpSessionSetupResult | null;
       try {
         updatedSetup = await this.driver.setSelection(params.session_id, targetSel, rawVal, ctx.signal);
       } catch (err) {
+        if (
+          err instanceof JsonRpcRemoteError &&
+          err.code === -32603 &&
+          /unavailable|unsupported|not trusted|invalid|disabled|must be/iu.test(err.message)
+        ) {
+          throw new AapError("invalid_argument", err.message, { retryable: false, cause: err });
+        }
         throw acpErrorToAapError(err);
       }
       if (updatedSetup && (updatedSetup.configOptions || updatedSetup.modes || updatedSetup.models || updatedSetup.availableCommands)) {

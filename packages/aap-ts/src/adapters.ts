@@ -143,9 +143,13 @@ function unwrapWindowsCmdWrapperChain(cmdPath: string, maxDepth = 3): string {
 }
 
 /**
- * Resolves a Windows npm / nvm4w / pnpm / yarn / npx `.cmd` or `.bat` shim to its underlying
- * JavaScript / TypeScript entrypoint (e.g. `node_modules/@anthropic-ai/claude-code/cli.js`),
- * returning the absolute path when the target file exists on disk.
+ * Resolves a Windows npm / nvm4w / pnpm / yarn / npx / corepack `.cmd` or `.bat` shim to its
+ * underlying JavaScript / TypeScript entrypoint (e.g. `node_modules/@anthropic-ai/claude-code/cli.js`
+ * or `node_modules/npm/bin/npm-cli.js`), returning the absolute path when the target file exists on disk.
+ *
+ * Uses a two-pass line-aware resolver so helper scripts assigned earlier in the batch file (such as
+ * Node.js's official `npm.cmd` / `npx.cmd` declaring `SET "NPM_PREFIX_JS=%~dp0\...\npm-prefix.js"`
+ * before `NPM_CLI_JS` / `NPX_CLI_JS`) are never mistaken for the real `%*` entrypoint.
  * Automatically unwraps thin pass-through `.cmd` wrapper chains (e.g. managed-npm `bin/*.cmd`).
  */
 export function resolveWindowsCmdShimToJs(cmdPath: string): string | undefined {
@@ -161,15 +165,55 @@ export function resolveWindowsCmdShimToJs(cmdPath: string): string | undefined {
   }
   const dir = path.dirname(resolvedCmd);
   // Matches `"%dp0%\node_modules\...\cli.js"` (npm cmd-shim), `"%~dp0\node_modules\npm\bin\npx-cli.js"`
-  // (Node.js npx.cmd / pnpm / yarn — note `%~dp0` has NO trailing `%`), and forward-slash variants.
-  const pattern = /(?:%dp0%|%~dp0)[\\/]*([^"\r\n<>|?*]+?\.(?:[cm]?js|tsx?|jsx))/giu;
-  for (const match of content.matchAll(pattern)) {
-    const rawRel = match[1]?.trim();
-    if (!rawRel) continue;
-    const normalizedRel = rawRel.replace(/[\\/]+/gu, path.sep);
-    const candidate = path.resolve(dir, normalizedRel);
-    if (isRegularFile(candidate)) return candidate;
+  // (Node.js npx.cmd / pnpm / yarn / corepack — note `%~dp0` has NO trailing `%`), and forward-slash variants.
+  const dp0JsRe = /(?:%dp0%|%~dp0)[\\/]*([^"\r\n<>|?*]+?\.(?:[cm]?js|tsx?|jsx))/giu;
+  const resolveDp0Js = (text: string): string | undefined => {
+    for (const match of text.matchAll(dp0JsRe)) {
+      const rawRel = match[1]?.trim();
+      if (!rawRel) continue;
+      const normalizedRel = rawRel.replace(/[\\/]+/gu, path.sep);
+      const candidate = path.resolve(dir, normalizedRel);
+      if (isRegularFile(candidate)) return candidate;
+    }
+    return undefined;
+  };
+
+  const lines = content.replace(/^\uFEFF/u, "").split(/\r?\n/u);
+  const varToJs = new Map<string, string>();
+  const setAssignRe = /^@?set\s+(?:"\s*([a-z_][a-z0-9_]*)\s*=([^"\r\n]+)"|([a-z_][a-z0-9_]*)\s*=\s*([^\r\n]+))$/iu;
+
+  // Pass 1: collect `SET VAR=%~dp0\...\entry.js` bindings without letting later dynamic overrides
+  // (e.g. `IF EXIST "%NPM_PREFIX_NPM_CLI_JS%" SET "NPM_CLI_JS=..."`) erase a verified local target.
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    if (!line || /^(?:rem(?:\s|$)|::)/iu.test(line)) continue;
+    const setMatch = setAssignRe.exec(line);
+    if (!setMatch) continue;
+    const varName = (setMatch[1] ?? setMatch[3])?.trim().toLowerCase();
+    const rhs = (setMatch[2] ?? setMatch[4])?.trim();
+    if (!varName || !rhs) continue;
+    const resolved = resolveDp0Js(rhs);
+    if (resolved) {
+      varToJs.set(varName, resolved);
+    }
   }
+
+  // Pass 2: inspect non-comment, non-`FOR` lines that forward `%*` to find the actual entrypoint.
+  const varRefRe = /%([a-z_][a-z0-9_]*)%/giu;
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    if (!line || /^(?:rem(?:\s|$)|::|@?for\b)/iu.test(line)) continue;
+    if (!/%\*/u.test(line)) continue;
+    const direct = resolveDp0Js(line);
+    if (direct) return direct;
+    for (const refMatch of line.matchAll(varRefRe)) {
+      const varName = refMatch[1]?.toLowerCase();
+      if (!varName) continue;
+      const resolved = varToJs.get(varName);
+      if (resolved) return resolved;
+    }
+  }
+
   return undefined;
 }
 
@@ -1509,6 +1553,13 @@ export function mapAcpLikeErrorToAapError(err: unknown): AapError {
     }
     if (err.code === -32601) {
       return new AapError("unsupported_capability", err.message, {
+        retryable: false,
+        ...(details ? { details } : {}),
+        cause: err,
+      });
+    }
+    if (err.code === -32602) {
+      return new AapError("invalid_argument", err.message, {
         retryable: false,
         ...(details ? { details } : {}),
         cause: err,

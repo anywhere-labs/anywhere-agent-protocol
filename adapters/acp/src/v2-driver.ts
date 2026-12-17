@@ -60,6 +60,7 @@ export class AcpV2Driver implements AcpVersionDriver {
 
     this.agentInfo = initResult.info ?? initResult.agentInfo ?? { name: "acp-v2-agent", version: "2.0" };
     this.authMethods = mapAcpAuthMethods(initResult.authMethods);
+    const authCaps = (initResult.capabilities as { auth?: { status?: unknown } } | undefined)?.auth;
     this.capabilities = {
       supportsList: true,
       supportsClose: isPresentCapability(sessionCaps.close),
@@ -72,6 +73,7 @@ export class AcpV2Driver implements AcpVersionDriver {
       supportsSessionRead: metaSessionRead,
       supportsSessionOptions: isPresentCapability(sessionCaps.options),
       supportsResume: true,
+      supportsAuthStatus: isPresentCapability(authCaps?.status),
     };
   }
 
@@ -101,6 +103,14 @@ export class AcpV2Driver implements AcpVersionDriver {
 
   async authenticate(methodId: string, signal?: AbortSignal): Promise<void> {
     await this.rpc.request("authenticate", { methodId }, signal);
+  }
+
+  async getAuthStatus(signal?: AbortSignal): Promise<Record<string, unknown> | null> {
+    if (!this.capabilities.supportsAuthStatus) return null;
+    const res = await this.rpc.request<unknown>("auth/status", {}, signal);
+    return res && typeof res === "object" && !Array.isArray(res)
+      ? (res as Record<string, unknown>)
+      : null;
   }
 
   async listSessions(

@@ -295,9 +295,26 @@ export class AapSessionEngine {
     }
   }
 
+  private normalizeCwdForCompare(cwd: string): string {
+    let out = cwd.trim();
+    if (/^\\\\\?\\[A-Za-z]:[\\/]/u.test(out)) {
+      out = out.slice(4);
+    }
+    const isWinDrive = /^[A-Za-z]:[\\/]/u.test(out);
+    if (isWinDrive || process.platform === "win32") {
+      out = out.replace(/\//gu, "\\").replace(/\\+$/u, "");
+      if (/^[A-Za-z]:$/u.test(out)) out += "\\";
+      return out.toLowerCase();
+    }
+    out = out.replace(/\/+$/u, "");
+    return out === "" && cwd.trim().startsWith("/") ? "/" : out;
+  }
+
   private matchesSessionFilter(session: Session, filter: { agent?: string; cwd?: string }): boolean {
     if (filter.agent && session.agent.id !== filter.agent) return false;
-    if (filter.cwd && session.cwd !== filter.cwd) return false;
+    if (filter.cwd && (!session.cwd || this.normalizeCwdForCompare(session.cwd) !== this.normalizeCwdForCompare(filter.cwd))) {
+      return false;
+    }
     return true;
   }
 

@@ -709,4 +709,130 @@ console.log(JSON.stringify(seen));
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it("resolves official Windows npm.cmd / npx.cmd to npm-cli.js / npx-cli.js (never npm-prefix.js) and supports corepack shims", () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "aap-win-npm-real-"));
+    try {
+      const npmBinDir = path.join(dir, "node_modules", "npm", "bin");
+      mkdirSync(npmBinDir, { recursive: true });
+      const npmPrefixJs = path.join(npmBinDir, "npm-prefix.js");
+      const npmCliJs = path.join(npmBinDir, "npm-cli.js");
+      const npxCliJs = path.join(npmBinDir, "npx-cli.js");
+      writeFileSync(npmPrefixJs, "console.log('C:\\\\Users\\\\Admin\\\\AppData\\\\Roaming\\\\npm');\n");
+      writeFileSync(npmCliJs, "// npm-cli\n");
+      writeFileSync(npxCliJs, "// npx-cli\n");
+
+      // Verbatim official Node.js npm.cmd template where NPM_PREFIX_JS appears BEFORE NPM_CLI_JS.
+      const npmCmd = path.join(dir, "npm.cmd");
+      writeFileSync(
+        npmCmd,
+        [
+          ":: Created by npm, please don't edit manually.",
+          "@ECHO OFF",
+          "",
+          "SETLOCAL",
+          "",
+          'SET "NODE_EXE=%~dp0\\node.exe"',
+          'IF NOT EXIST "%NODE_EXE%" (',
+          '  SET "NODE_EXE=node"',
+          ")",
+          "",
+          'SET "NPM_PREFIX_JS=%~dp0\\node_modules\\npm\\bin\\npm-prefix.js"',
+          'SET "NPM_CLI_JS=%~dp0\\node_modules\\npm\\bin\\npm-cli.js"',
+          'FOR /F "delims=" %%F IN (\'CALL "%NODE_EXE%" "%NPM_PREFIX_JS%"\') DO (',
+          '  SET "NPM_PREFIX_NPM_CLI_JS=%%F\\node_modules\\npm\\bin\\npm-cli.js"',
+          ")",
+          'IF EXIST "%NPM_PREFIX_NPM_CLI_JS%" (',
+          '  SET "NPM_CLI_JS=%NPM_PREFIX_NPM_CLI_JS%"',
+          ")",
+          "",
+          '"%NODE_EXE%" "%NPM_CLI_JS%" %*',
+          "",
+        ].join("\r\n"),
+      );
+
+      // Verbatim official Node.js npx.cmd template where NPM_PREFIX_JS appears BEFORE NPX_CLI_JS.
+      const npxCmd = path.join(dir, "npx.cmd");
+      writeFileSync(
+        npxCmd,
+        [
+          ":: Created by npm, please don't edit manually.",
+          "@ECHO OFF",
+          "",
+          "SETLOCAL",
+          "",
+          'SET "NODE_EXE=%~dp0\\node.exe"',
+          'IF NOT EXIST "%NODE_EXE%" (',
+          '  SET "NODE_EXE=node"',
+          ")",
+          "",
+          'SET "NPM_PREFIX_JS=%~dp0\\node_modules\\npm\\bin\\npm-prefix.js"',
+          'SET "NPX_CLI_JS=%~dp0\\node_modules\\npm\\bin\\npx-cli.js"',
+          'FOR /F "delims=" %%F IN (\'CALL "%NODE_EXE%" "%NPM_PREFIX_JS%"\') DO (',
+          '  SET "NPM_PREFIX_NPX_CLI_JS=%%F\\node_modules\\npm\\bin\\npx-cli.js"',
+          ")",
+          'IF EXIST "%NPM_PREFIX_NPX_CLI_JS%" (',
+          '  SET "NPX_CLI_JS=%NPM_PREFIX_NPX_CLI_JS%"',
+          ")",
+          "",
+          '"%NODE_EXE%" "%NPX_CLI_JS%" %*',
+          "",
+        ].join("\r\n"),
+      );
+
+      // Corepack shim template
+      const corepackDist = path.join(dir, "dist", "yarn.js");
+      mkdirSync(path.dirname(corepackDist), { recursive: true });
+      writeFileSync(corepackDist, "// corepack yarn\n");
+      const shimsDir = path.join(dir, "shims");
+      mkdirSync(shimsDir, { recursive: true });
+      const yarnCmd = path.join(shimsDir, "yarn.cmd");
+      writeFileSync(
+        yarnCmd,
+        [
+          "@echo off",
+          'IF EXIST "%~dp0\\node.exe" (',
+          '  "%~dp0\\node.exe"  "%~dp0\\..\\dist\\yarn.js" %*',
+          ") ELSE (",
+          '  node  "%~dp0\\..\\dist\\yarn.js" %*',
+          ")",
+          "",
+        ].join("\r\n"),
+      );
+
+      assert.equal(resolveWindowsCmdShimToJs(npmCmd), npmCliJs);
+      assert.equal(resolveWindowsCmdShimToJs(npxCmd), npxCliJs);
+      assert.equal(resolveWindowsCmdShimToJs(yarnCmd), corepackDist);
+
+      const resolvedNpm = resolveWindowsSpawnCommand(npmCmd, ["install", "@openai/codex"], {
+        platform: "win32",
+        nodeExecPath: "C:\\Program Files\\nodejs\\node.exe",
+        windowsHidePreload: false,
+      });
+      assert.deepEqual(resolvedNpm, {
+        command: "C:\\Program Files\\nodejs\\node.exe",
+        args: [npmCliJs, "install", "@openai/codex"],
+      });
+
+      const resolvedNpx = resolveWindowsSpawnCommand("npx", ["-y", "amp-acp"], {
+        platform: "win32",
+        env: { PATH: dir, PATHEXT: ".COM;.EXE;.BAT;.CMD" },
+        nodeExecPath: "C:\\Program Files\\nodejs\\node.exe",
+        windowsHidePreload: false,
+      });
+      assert.deepEqual(resolvedNpx, {
+        command: "C:\\Program Files\\nodejs\\node.exe",
+        args: [npxCliJs, "-y", "amp-acp"],
+      });
+
+      // JSON-RPC -32602 maps cleanly to AAP invalid_argument (not internal 500)
+      const mapped = mapAcpLikeErrorToAapError(
+        new JsonRpcRemoteError({ code: -32602, message: "Invalid params: bad value" }),
+      );
+      assert.equal(mapped.code, "invalid_argument");
+      assert.equal(mapped.retryable, false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

@@ -475,4 +475,78 @@ describe("PiAgentAdapter", () => {
       rmSync(tmp, { recursive: true, force: true });
     }
   });
+
+  it("handles small-session compact gracefully with a benign notice and closes standalone compaction turn", async () => {
+    const tmp = mkdtempSync(path.join(os.tmpdir(), "pi-compact-small-"));
+    try {
+      const agentDir = path.join(tmp, "agent");
+      const sessionsRoot = path.join(tmp, "sessions");
+      const repoDir = path.join(tmp, "repo");
+      mkdirSync(agentDir, { recursive: true });
+      mkdirSync(sessionsRoot, { recursive: true });
+      mkdirSync(repoDir, { recursive: true });
+
+      let activeWorker: FakePiRpcTransport | undefined;
+      const adapter = await PiAgentAdapter.connect({
+        agentDir,
+        defaultCwd: repoDir,
+        workerFactory: (req) => {
+          const worker = new FakePiRpcTransport(req);
+          activeWorker = worker;
+          worker.customCommandHandler = (type, _payload, self) => {
+            if (type === "compact") {
+              self.emitEvent({ type: "compaction_start", reason: "manual" });
+              self.emitEvent({
+                type: "compaction_end",
+                reason: "manual",
+                result: undefined,
+                aborted: false,
+                willRetry: false,
+                errorMessage: "Compaction failed: Nothing to compact (session too small)",
+              });
+              throw new AapError("internal", "Nothing to compact (session too small)");
+            }
+            return undefined;
+          };
+          return worker;
+        },
+      });
+
+      const created = await adapter.createSession({ cwd: repoDir }, {});
+      await adapter.send(
+        { session_id: created.session.id, client_msg_id: "m-small-1", parts: [{ type: "text", text: "hi" }] },
+        {},
+      );
+      activeWorker!.emitEvent({ type: "agent_settled", aborted: false });
+      await new Promise((r) => setTimeout(r, 20));
+
+      const compactCmdRes = await adapter.runCommand({ session_id: created.session.id, command_id: "compact" }, {});
+      assert.match(compactCmdRes.notice ?? "", /Nothing to compact/i);
+
+      const compactActionRes = await adapter.runSessionAction(
+        { session_id: created.session.id, action_id: "compact" },
+        {},
+      );
+      assert.match(compactActionRes.notice ?? "", /Nothing to compact/i);
+
+      const snap = await adapter.getSnapshot({ session_id: created.session.id }, {});
+      assert.equal(
+        snap.turns.some((t) => t.status === "running"),
+        false,
+        "standalone compaction must not leave an orphaned running turn",
+      );
+      const compNotice = snap.turns
+        .flatMap((t) => t.items)
+        .find((i) => i.type === "notice" && i.kind === "compaction");
+      assert.equal(compNotice?.type, "notice");
+      if (compNotice?.type === "notice") {
+        assert.equal(compNotice.title, "Nothing to compact");
+        assert.equal(compNotice.ext?.["aap/status"], "completed");
+      }
+
+      await adapter.close();
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
 });
