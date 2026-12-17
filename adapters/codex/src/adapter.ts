@@ -49,10 +49,13 @@ import { AsyncQuestions, displayParts, isAsyncQuestion, questionForm } from "./a
 import {
   CODEX_LOCKED_REASON,
   CODEX_MODES,
+  CODEX_PROVIDER_UNAVAILABLE_REASON,
   buildCodexCapabilities,
   buildCodexCommands,
   buildCodexPreSessionSelections,
   type CodexCatalog,
+  type CodexModelProviderSummary,
+  type CodexProviderCatalog,
 } from "./mapper.js";
 import { CodexRpc, REQUEST_RESOLVED, type CodexRpcLike, type RpcId, type ServerRequestHandler } from "./rpc.js";
 
@@ -120,6 +123,7 @@ export interface CodexAdapterOptions {
 interface ThreadResumeResult {
   thread?: any;
   model?: string | null;
+  modelProvider?: string | null;
   reasoningEffort?: string | null;
   approvalPolicy?: unknown;
   approvalsReviewer?: unknown;
@@ -138,6 +142,10 @@ interface SessionState {
   cwd: string;
   model?: string;
   effort?: string;
+  /** Recorded Codex `modelProvider` ID for this thread (e.g. `"openai"`, `"custom"`, `"aa"`). */
+  threadModelProvider?: string;
+  /** True when `threadModelProvider` is not configured in the active `codex app-server` config (read-only lock). */
+  providerUnavailable: boolean;
   mode: string;
   modeOverridden?: boolean;
   exists: boolean;
@@ -201,14 +209,122 @@ function isMethodUnsupportedError(err: unknown): boolean {
 /** True when an older `codex app-server` rejects `sortKey: "recency_at"` on `thread/list`. */
 function isSortKeyUnsupportedError(err: unknown): boolean {
   const msg = rpcErrorMessage(err).toLowerCase();
+  if (msg.includes("modelproviders") || msg.includes("model_providers")) return false;
   return (
-    msg.includes("-32602") ||
-    msg.includes("invalid params") ||
-    msg.includes("unknown variant") ||
     msg.includes("recency_at") ||
     msg.includes("sortkey") ||
-    msg.includes("sort_key")
+    msg.includes("sort_key") ||
+    msg.includes("unknown variant")
   );
+}
+
+/** True when an older `codex app-server` rejects `modelProviders: []` on `thread/list`. */
+function isModelProvidersUnsupportedError(err: unknown): boolean {
+  const msg = rpcErrorMessage(err).toLowerCase();
+  return msg.includes("modelproviders") || msg.includes("model_providers");
+}
+
+/** True when `codex app-server` returns a generic invalid-params rejection on `thread/list`. */
+function isGenericInvalidParamsError(err: unknown): boolean {
+  const msg = rpcErrorMessage(err).toLowerCase();
+  return msg.includes("-32602") || msg.includes("invalid params") || msg.includes("unknown field");
+}
+
+/** Extracts the missing Codex model provider ID from a `modelProviderNotConfigured` RPC error, if present. */
+function extractUnconfiguredModelProvider(err: unknown): string | undefined {
+  if (err && typeof err === "object" && "data" in err) {
+    const data = (err as { data?: unknown }).data;
+    if (data && typeof data === "object") {
+      const rec = data as Record<string, unknown>;
+      if (rec.type === "modelProviderNotConfigured" && typeof rec.modelProvider === "string" && rec.modelProvider.trim()) {
+        return rec.modelProvider.trim();
+      }
+    }
+  }
+  const msg = rpcErrorMessage(err);
+  const m = msg.match(/model provider\s+[“"']?([^”"'\s,]+)[”"']?,?\s+which is no longer configured/iu);
+  return m?.[1]?.trim() || undefined;
+}
+
+/** True when `codex app-server` refuses to resume a thread because its recorded `modelProvider` is no longer configured. */
+function isModelProviderNotConfiguredError(err: unknown): boolean {
+  if (err && typeof err === "object" && "data" in err) {
+    const data = (err as { data?: unknown }).data;
+    if (data && typeof data === "object" && (data as Record<string, unknown>).type === "modelProviderNotConfigured") {
+      return true;
+    }
+  }
+  const msg = rpcErrorMessage(err).toLowerCase();
+  return (
+    msg.includes("modelprovidernotconfigured") ||
+    (msg.includes("model provider") && msg.includes("no longer configured"))
+  );
+}
+
+function providerUnavailableError(providerId?: string): AapError {
+  const label = providerId ? `“${providerId}”` : "used by this conversation";
+  return new AapError(
+    "unsupported_capability",
+    `This Codex conversation uses model provider ${label}, which is no longer configured. Restore that provider or continue with an active Codex provider.`,
+    {
+      retryable: false,
+      details: {
+        reason: CODEX_PROVIDER_UNAVAILABLE_REASON,
+        ...(providerId ? { model_provider: providerId } : {}),
+      },
+    },
+  );
+}
+
+function parseProviderCatalogFromList(res: unknown): CodexProviderCatalog | null {
+  if (!res || typeof res !== "object") return null;
+  const rec = res as { data?: unknown; defaultProviderId?: unknown };
+  if (!Array.isArray(rec.data)) return null;
+  const seen = new Set<string>();
+  const providers: CodexModelProviderSummary[] = [];
+  for (const item of rec.data) {
+    if (!item || typeof item !== "object") continue;
+    const raw = item as { id?: unknown; name?: unknown };
+    const id = typeof raw.id === "string" ? raw.id.trim() : "";
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    const name = typeof raw.name === "string" && raw.name.trim() ? raw.name.trim() : id;
+    providers.push({ id, name });
+  }
+  if (providers.length === 0) return null;
+  const rawDefault = typeof rec.defaultProviderId === "string" ? rec.defaultProviderId.trim() : "";
+  const defaultProviderId = rawDefault && seen.has(rawDefault) ? rawDefault : providers[0]!.id;
+  return { defaultProviderId, providers };
+}
+
+function parseProviderCatalogFromConfig(config: Record<string, unknown> | undefined): CodexProviderCatalog | null {
+  if (!config || typeof config !== "object") return null;
+  const rawDefault = typeof config.model_provider === "string" ? config.model_provider.trim() : "";
+  const rawProviders =
+    config.model_providers && typeof config.model_providers === "object" && !Array.isArray(config.model_providers)
+      ? (config.model_providers as Record<string, unknown>)
+      : null;
+  if (!rawDefault && !rawProviders) return null;
+  const seen = new Set<string>();
+  const providers: CodexModelProviderSummary[] = [];
+  if (rawProviders) {
+    for (const [key, val] of Object.entries(rawProviders)) {
+      const id = key.trim();
+      if (!id || seen.has(id)) continue;
+      seen.add(id);
+      const rawName =
+        val && typeof val === "object" && typeof (val as Record<string, unknown>).name === "string"
+          ? String((val as Record<string, unknown>).name).trim()
+          : "";
+      providers.push({ id, name: rawName || id });
+    }
+  }
+  if (!seen.has("openai")) {
+    seen.add("openai");
+    providers.push({ id: "openai", name: "OpenAI" });
+  }
+  const defaultProviderId = rawDefault && seen.has(rawDefault) ? rawDefault : "openai";
+  return { defaultProviderId, providers };
 }
 
 /** True when another Codex process (e.g. Codex Desktop or another CLI) holds this thread's exclusive writer lock. */
@@ -414,13 +530,14 @@ export class CodexAdapter implements AapHandler {
     this.catalogInflight = (async () => {
       const models = await this.rpc.request<{ data: unknown[] }>("model/list", {});
       const profiles = await this.rpc.request<{ data: unknown[] }>("permissionProfile/list", {});
-      const [defaultMode] = await Promise.all([
+      const [configRes] = await Promise.all([
         this.rpc
           .request<{ config?: Record<string, unknown> }>("config/read", { includeLayers: false })
-          .then((r) => modeFromConfig(r.config))
           .catch(() => undefined),
         this.refreshAuthState(),
       ]);
+      const defaultMode = modeFromConfig(configRes?.config);
+      await this.refreshProviderCatalog(configRes?.config);
       const catalog: CodexCatalog = {
         models: (models.data ?? []).slice(0, 10).map((m: any) => ({
           id: m.id ?? "unknown",
@@ -442,6 +559,88 @@ export class CodexAdapter implements AapHandler {
       return catalog;
     })();
     return this.catalogInflight;
+  }
+
+  protected async refreshProviderCatalog(configFromRead?: Record<string, unknown>): Promise<CodexProviderCatalog | null> {
+    const listed = await this.rpc
+      .request<unknown>("modelProvider/list", {})
+      .then((res) => parseProviderCatalogFromList(res))
+      .catch(() => null);
+    if (listed) {
+      this.providerCatalog = listed;
+      return listed;
+    }
+    const cfg =
+      configFromRead ??
+      (await this.rpc
+        .request<{ config?: Record<string, unknown> }>("config/read", { includeLayers: false })
+        .then((r) => r.config)
+        .catch(() => undefined));
+    const fromCfg = parseProviderCatalogFromConfig(cfg);
+    if (fromCfg) {
+      this.providerCatalog = fromCfg;
+      return fromCfg;
+    }
+    return this.providerCatalog;
+  }
+
+  protected isProviderConfigured(providerId: string | undefined): boolean {
+    if (!providerId || !this.providerCatalog) return true;
+    return this.providerCatalog.providers.some((p) => p.id === providerId);
+  }
+
+  protected syncProviderAvailability(st: SessionState, threadModelProvider?: unknown): boolean {
+    if (typeof threadModelProvider === "string" && threadModelProvider.trim()) {
+      st.threadModelProvider = threadModelProvider.trim();
+    }
+    const prev = st.providerUnavailable;
+    if (st.threadModelProvider && this.providerCatalog) {
+      st.providerUnavailable = !this.isProviderConfigured(st.threadModelProvider);
+    }
+    return prev !== st.providerUnavailable;
+  }
+
+  protected markProviderUnavailable(st: SessionState, providerId?: string): void {
+    st.resumed = false;
+    if (providerId && providerId.trim()) {
+      st.threadModelProvider = providerId.trim();
+    }
+    if (!st.providerUnavailable) {
+      st.providerUnavailable = true;
+      if (this.engine.hasSession(st.id)) this.syncHeader(st);
+    }
+  }
+
+  protected mergeProviderExt(
+    existing: Record<string, unknown> | undefined,
+    st: SessionState,
+  ): Record<string, unknown> | undefined {
+    const next: Record<string, unknown> = { ...(existing ?? {}) };
+    if (st.providerUnavailable) {
+      if (st.threadModelProvider) {
+        next["codex/thread_model_provider"] = st.threadModelProvider;
+      } else {
+        delete next["codex/thread_model_provider"];
+      }
+      if (this.providerCatalog?.defaultProviderId) {
+        next["codex/active_model_provider"] = this.providerCatalog.defaultProviderId;
+      } else {
+        delete next["codex/active_model_provider"];
+      }
+      if (this.providerCatalog && this.providerCatalog.providers.length > 0) {
+        next["codex/available_model_providers"] = this.providerCatalog.providers.map((p) => ({
+          id: p.id,
+          name: p.name,
+        }));
+      } else {
+        delete next["codex/available_model_providers"];
+      }
+    } else {
+      delete next["codex/thread_model_provider"];
+      delete next["codex/active_model_provider"];
+      delete next["codex/available_model_providers"];
+    }
+    return Object.keys(next).length > 0 ? next : undefined;
   }
 
   protected readonly pending = new Map<ID, { sessionId: ID; requestId: RpcId; method: string; params: Record<string, any>; resolve: (result: unknown) => void }>();
@@ -1150,6 +1349,8 @@ export class CodexAdapter implements AapHandler {
   protected listedAt = 0;
   protected listInflight: Promise<void> | null = null;
   protected supportsRecencySortKey = true;
+  protected supportsAllModelProviders = true;
+  protected providerCatalog: CodexProviderCatalog | null = null;
 
   protected toOptionalIso(ts: unknown): string | undefined {
     if (typeof ts === "number" && Number.isFinite(ts)) {
@@ -1195,12 +1396,20 @@ export class CodexAdapter implements AapHandler {
     return fallback;
   }
 
-  protected newState(id: ID, cwd: string, exists: boolean, resumed = false, lockedByOtherWriter = false): SessionState {
+  protected newState(
+    id: ID,
+    cwd: string,
+    exists: boolean,
+    resumed = false,
+    lockedByOtherWriter = false,
+    providerUnavailable = false,
+  ): SessionState {
     const st: SessionState = {
       id,
       questions: new AsyncQuestions(this.engine, id, this.options.hasInteractionReceipt),
       threadId: exists ? id : "",
       cwd,
+      providerUnavailable,
       mode: this.catalog?.defaultMode ?? "default",
       exists,
       resumed,
@@ -1232,6 +1441,7 @@ export class CodexAdapter implements AapHandler {
     }
     if (!st.model && typeof thread.model === "string" && thread.model) st.model = thread.model;
     if (!st.effort && typeof thread.reasoningEffort === "string" && thread.reasoningEffort) st.effort = thread.reasoningEffort;
+    this.syncProviderAvailability(st, thread.modelProvider);
     if (thread.name) st.autoTitle = undefined;
     const resolvedTitle = this.threadTitle(thread, st.cwd);
     if (resolvedTitle) {
@@ -1249,6 +1459,11 @@ export class CodexAdapter implements AapHandler {
     if (typeof cwd === "string" && cwd) st.cwd = canonicalCwd(cwd);
     if (!st.model && typeof res.model === "string" && res.model) st.model = res.model;
     if (!st.effort && typeof res.reasoningEffort === "string" && res.reasoningEffort) st.effort = res.reasoningEffort;
+    const prov = res.modelProvider ?? res.thread?.modelProvider;
+    if (typeof prov === "string" && prov.trim()) {
+      st.threadModelProvider = prov.trim();
+      st.providerUnavailable = false;
+    }
     if (!st.modeOverridden) {
       const mode = modeFromResume(res);
       if (mode) st.mode = mode;
@@ -1313,6 +1528,11 @@ export class CodexAdapter implements AapHandler {
         this.markLocked(st);
         throw lockedByOtherWriterError();
       }
+      if (isModelProviderNotConfiguredError(err)) {
+        const missing = extractUnconfiguredModelProvider(err) ?? st.threadModelProvider;
+        this.markProviderUnavailable(st, missing);
+        throw providerUnavailableError(missing);
+      }
       if (!st.exists || !isThreadUnloadedError(err)) throw err;
       st.resumed = false;
       try {
@@ -1323,6 +1543,11 @@ export class CodexAdapter implements AapHandler {
         if (isThreadLockedError(retryErr)) {
           this.markLocked(st);
           throw lockedByOtherWriterError();
+        }
+        if (isModelProviderNotConfiguredError(retryErr)) {
+          const missing = extractUnconfiguredModelProvider(retryErr) ?? st.threadModelProvider;
+          this.markProviderUnavailable(st, missing);
+          throw providerUnavailableError(missing);
         }
         throw retryErr;
       }
@@ -1341,6 +1566,8 @@ export class CodexAdapter implements AapHandler {
     const createdAt = this.toIso(t.createdAt ?? t.created);
     const updatedAt = this.threadActivityIso(t) ?? createdAt;
     const cwd = t.cwd ? canonicalCwd(String(t.cwd)) : st.cwd;
+    this.syncProviderAvailability(st, t.modelProvider);
+    const ext = this.mergeProviderExt(undefined, st);
     return {
       id: String(t.id),
       agent: this.agentRef(),
@@ -1351,10 +1578,20 @@ export class CodexAdapter implements AapHandler {
       status: "idle",
       created_at: createdAt,
       updated_at: updatedAt,
-      capabilities: buildCodexCapabilities({ running: false, locked: st.lockedByOtherWriter }),
+      capabilities: buildCodexCapabilities({
+        running: false,
+        locked: st.lockedByOtherWriter,
+        providerUnavailable: st.providerUnavailable,
+      }),
       selections: this.selectionsFor(st),
-      commands: buildCodexCommands({ running: false, exists: st.exists, locked: st.lockedByOtherWriter }),
+      commands: buildCodexCommands({
+        running: false,
+        exists: st.exists,
+        locked: st.lockedByOtherWriter,
+        providerUnavailable: st.providerUnavailable,
+      }),
       actions: this.sessionActions(st),
+      ...(ext ? { ext } : {}),
     };
   }
 
@@ -1364,40 +1601,68 @@ export class CodexAdapter implements AapHandler {
    */
   protected sessionActions(st: SessionState): SessionAction[] {
     if (!st.exists) return [];
+    const actions: SessionAction[] = [];
+    if (st.providerUnavailable && !st.lockedByOtherWriter) {
+      const available = this.providerCatalog?.providers ?? [];
+      const active = available.find((p) => p.id === this.providerCatalog?.defaultProviderId) ?? available[0];
+      actions.push({
+        id: "continue_with_provider",
+        label: active ? `Continue with ${active.name}` : "Continue with active provider",
+        description: "Continue this conversation in a new thread using an active Codex provider",
+        kind: "button",
+        ...(available.length === 0 ? { disabled: true, disabled_reason: "no_active_provider" } : {}),
+      });
+    }
     const disabledReason = st.lockedByOtherWriter
       ? CODEX_LOCKED_REASON
       : st.turn || st.compacting
         ? "turn_running"
         : undefined;
-    return [
-      {
-        id: "archive",
-        label: "Archive conversation",
-        description: "Archive this conversation in Codex",
-        kind: "button",
-        ...(disabledReason ? { disabled: true, disabled_reason: disabledReason } : {}),
-      },
-    ];
+    actions.push({
+      id: "archive",
+      label: "Archive conversation",
+      description: "Archive this conversation in Codex",
+      kind: "button",
+      ...(disabledReason ? { disabled: true, disabled_reason: disabledReason } : {}),
+    });
+    return actions;
   }
+
   protected async requestThreadListPage(
     cursor: string | null,
   ): Promise<{ data?: any[]; nextCursor?: string | null }> {
-    try {
-      return await this.rpc.request("thread/list", {
-        limit: 100,
-        archived: false,
-        ...(this.supportsRecencySortKey ? { sortKey: "recency_at" } : {}),
-        ...(cursor ? { cursor } : {}),
-      });
-    } catch (err) {
-      if (this.supportsRecencySortKey && cursor === null && isSortKeyUnsupportedError(err)) {
-        this.supportsRecencySortKey = false;
-        return await this.rpc.request("thread/list", {
-          limit: 100,
-          archived: false,
-        });
+    const buildParams = () => ({
+      limit: 100,
+      archived: false,
+      ...(this.supportsAllModelProviders ? { modelProviders: [] } : {}),
+      ...(this.supportsRecencySortKey ? { sortKey: "recency_at" } : {}),
+      ...(cursor ? { cursor } : {}),
+    });
+    while (true) {
+      try {
+        return await this.rpc.request("thread/list", buildParams());
+      } catch (err) {
+        if (cursor !== null) throw err;
+        if (this.supportsRecencySortKey && isSortKeyUnsupportedError(err)) {
+          this.supportsRecencySortKey = false;
+          continue;
+        }
+        if (this.supportsAllModelProviders && isModelProvidersUnsupportedError(err)) {
+          this.supportsAllModelProviders = false;
+          continue;
+        }
+        if (isGenericInvalidParamsError(err)) {
+          if (this.supportsRecencySortKey) {
+            this.supportsRecencySortKey = false;
+            continue;
+          }
+          if (this.supportsAllModelProviders) {
+            this.supportsAllModelProviders = false;
+            continue;
+          }
+        }
+        throw err;
       }
-      throw err;
     }
   }
 
@@ -1407,6 +1672,9 @@ export class CodexAdapter implements AapHandler {
     if (this.listInflight) return this.listInflight;
     this.listInflight = (async () => {
       try {
+        if (force || !this.providerCatalog) {
+          await this.refreshProviderCatalog();
+        }
         let cursor: string | null = null;
         let seen = 0;
         do {
@@ -1423,6 +1691,7 @@ export class CodexAdapter implements AapHandler {
             }
             known.exists = true;
             if (t.name) known.autoTitle = undefined;
+            const availabilityChanged = this.syncProviderAvailability(known, t.modelProvider);
             if (known.turn) continue;
             const cur = this.engine.getSession(known.id);
             const title =
@@ -1430,12 +1699,14 @@ export class CodexAdapter implements AapHandler {
                 ? cur.title
                 : this.threadTitle(t, t.cwd ? canonicalCwd(String(t.cwd)) : known.cwd, "Untitled");
             const nextUpdatedAt = this.threadActivityIso(t) ?? cur.updated_at;
-            if (cur.title !== title || cur.updated_at !== nextUpdatedAt) {
+            if (availabilityChanged) {
+              this.syncHeader(known, { title, updated_at: nextUpdatedAt });
+            } else if (cur.title !== title || cur.updated_at !== nextUpdatedAt) {
               this.engine.updateSession(known.id, (prev) => ({ ...prev, title, updated_at: nextUpdatedAt }));
             }
           }
           cursor = page.nextCursor ?? null;
-        } while (cursor && seen < 300);
+        } while (cursor && seen < 2000);
         this.listedAt = Date.now();
       } finally {
         this.listInflight = null;
@@ -1515,12 +1786,16 @@ export class CodexAdapter implements AapHandler {
     const cwd = params.cwd ? canonicalCwd(params.cwd) : this.defaultCwd;
     const wantedModel = params.selections?.model;
     // The session id is the thread id, so notifications, listings and other processes all agree on it.
-    const started = await this.rpc.request<{ thread: { id: string; name?: string | null } }>("thread/start", {
+    const started = await this.rpc.request<{ thread: { id: string; name?: string | null; modelProvider?: string | null } }>("thread/start", {
       cwd,
       ...(typeof wantedModel === "string" ? { model: wantedModel } : {}),
     });
     const id = String(started.thread.id);
     const st = this.newState(id, cwd, true, true);
+    const createdProvider = started.thread.modelProvider ?? this.providerCatalog?.defaultProviderId;
+    if (typeof createdProvider === "string" && createdProvider.trim()) {
+      st.threadModelProvider = createdProvider.trim();
+    }
     if (this.options.shouldAutoTitle && !params.title && !started.thread.name) st.autoTitle = "pending";
     const selections = buildCodexPreSessionSelections(catalog, params.selections ?? {});
     const pick = (sid: string): string | undefined => {
@@ -1596,6 +1871,8 @@ export class CodexAdapter implements AapHandler {
       let thread: any = null;
       let wasResumed = false;
       let lockedByOtherWriter = false;
+      let providerUnavailable = false;
+      let threadModelProvider: string | undefined;
       let needResumeFallback = false;
       let readUnsupported = false;
 
@@ -1606,9 +1883,13 @@ export class CodexAdapter implements AapHandler {
         });
         thread = read?.thread ?? null;
         if (thread) {
+          if (typeof thread.modelProvider === "string" && thread.modelProvider.trim()) {
+            threadModelProvider = thread.modelProvider.trim();
+            providerUnavailable = !this.isProviderConfigured(threadModelProvider);
+          }
           const readTurns = Array.isArray(thread.turns) ? thread.turns : undefined;
           const hasExpectedHistory = typeof thread.preview === "string" && thread.preview.trim().length > 0;
-          if (!readTurns || (readTurns.length === 0 && hasExpectedHistory)) {
+          if (!providerUnavailable && (!readTurns || (readTurns.length === 0 && hasExpectedHistory))) {
             needResumeFallback = true;
           }
         }
@@ -1633,6 +1914,9 @@ export class CodexAdapter implements AapHandler {
         } catch (err) {
           if (isThreadLockedError(err)) {
             lockedByOtherWriter = true;
+          } else if (isModelProviderNotConfiguredError(err)) {
+            providerUnavailable = true;
+            threadModelProvider = extractUnconfiguredModelProvider(err) ?? threadModelProvider;
           } else if (isRolloutMissingError(err) || isThreadUnloadedError(err)) {
             if (!thread) throw new AapError("not_found", `Session not found: ${sessionId}`);
           } else if (readUnsupported && !isMethodUnsupportedError(err)) {
@@ -1647,6 +1931,8 @@ export class CodexAdapter implements AapHandler {
       if (existing) {
         existing.exists = true;
         existing.lockedByOtherWriter = lockedByOtherWriter;
+        if (threadModelProvider) existing.threadModelProvider = threadModelProvider;
+        existing.providerUnavailable = providerUnavailable;
         let metaPatch: Partial<Session> = {};
         if (wasResumed) {
           existing.resumed = true;
@@ -1664,7 +1950,8 @@ export class CodexAdapter implements AapHandler {
         typeof (resumedRes?.cwd ?? thread.cwd) === "string" && (resumedRes?.cwd ?? thread.cwd)
           ? canonicalCwd(String(resumedRes?.cwd ?? thread.cwd))
           : this.defaultCwd;
-      const st = this.newState(sessionId, cwd, true, wasResumed, lockedByOtherWriter);
+      const st = this.newState(sessionId, cwd, true, wasResumed, lockedByOtherWriter, providerUnavailable);
+      if (threadModelProvider) st.threadModelProvider = threadModelProvider;
       if (resumedRes) {
         this.applyResumeMeta(st, resumedRes);
       } else {
@@ -1687,6 +1974,7 @@ export class CodexAdapter implements AapHandler {
   async renameSession(params: { session_id: ID; title: string }, _ctx: CallOptions): Promise<{ session: Session }> {
     const st = await this.resolveState(params.session_id);
     if (st.lockedByOtherWriter) throw lockedByOtherWriterError();
+    if (st.providerUnavailable) throw providerUnavailableError(st.threadModelProvider);
     const title = params.title.trim();
     if (!title) throw new AapError("invalid_argument", "Title must not be empty");
     st.autoTitle = undefined;
@@ -1729,22 +2017,38 @@ export class CodexAdapter implements AapHandler {
     if (st.lockedByOtherWriter) throw lockedByOtherWriterError();
     if (st.turn || st.compacting) throw new AapError("busy", "A turn is running; wait for it to finish before forking");
     if (!st.exists) throw new AapError("invalid_argument", "Nothing to fork: the conversation has no messages yet");
-    const res = await this.withResumedThread(
-      st,
-      () =>
-        this.rpc.request<{ thread: any }>("thread/fork", {
-          threadId: st.threadId,
-          ...(params.upto_turn_id ? { lastTurnId: params.upto_turn_id } : {}),
-          excludeTurns: true,
-        }),
-      { eager: false },
-    );
+    const targetProvider = st.providerUnavailable ? this.providerCatalog?.defaultProviderId : undefined;
+    const forkCall = () =>
+      this.rpc.request<{
+        thread: any;
+        model?: string | null;
+        reasoningEffort?: string | null;
+        modelProvider?: string | null;
+      }>("thread/fork", {
+        threadId: st.threadId,
+        ...(targetProvider ? { modelProvider: targetProvider } : {}),
+        ...(params.upto_turn_id ? { lastTurnId: params.upto_turn_id } : {}),
+        excludeTurns: true,
+      });
+    const res = st.providerUnavailable
+      ? await forkCall()
+      : await this.withResumedThread(st, forkCall, { eager: false });
     const forkedId = String(res.thread.id);
     const source = this.engine.getSession(st.id);
     const title = params.title ?? `${source.title} (fork)`;
     const next = this.newState(forkedId, st.cwd, true, true);
-    next.model = st.model;
-    next.effort = st.effort;
+    next.model =
+      st.providerUnavailable
+        ? (typeof res.model === "string" && res.model ? res.model : undefined)
+        : (typeof res.model === "string" && res.model ? res.model : st.model);
+    next.effort =
+      st.providerUnavailable
+        ? (typeof res.reasoningEffort === "string" && res.reasoningEffort ? res.reasoningEffort : undefined)
+        : (typeof res.reasoningEffort === "string" && res.reasoningEffort ? res.reasoningEffort : st.effort);
+    const forkedProvider = res.modelProvider ?? res.thread?.modelProvider ?? targetProvider;
+    if (typeof forkedProvider === "string" && forkedProvider.trim()) {
+      next.threadModelProvider = forkedProvider.trim();
+    }
     next.mode = st.mode;
     next.modeOverridden = st.modeOverridden;
     await this.withResumedThread(
@@ -1764,6 +2068,8 @@ export class CodexAdapter implements AapHandler {
       capabilities: buildCodexCapabilities({ running: false }),
       selections: this.selectionsFor(next),
       commands: buildCodexCommands({ running: false, exists: true }),
+      actions: this.sessionActions(next),
+      ext: this.mergeProviderExt(source.ext, next),
       usage: undefined,
       forked_from: { session_id: st.id, ...(params.upto_turn_id ? { turn_id: params.upto_turn_id } : {}) },
     });
@@ -1787,6 +2093,69 @@ export class CodexAdapter implements AapHandler {
       return { session: this.engine.getSession(params.session_id) };
     }
     const st = await this.resolveState(params.session_id);
+    if (params.action_id === "continue_with_provider") {
+      if (st.lockedByOtherWriter) throw lockedByOtherWriterError();
+      if (st.turn || st.compacting) {
+        throw new AapError("busy", "A turn is running; wait for it to finish before continuing");
+      }
+      if (!st.exists) {
+        throw new AapError("invalid_argument", "Nothing to continue: the conversation has no messages yet");
+      }
+      const providers = await this.refreshProviderCatalog();
+      const requested = params.input?.trim();
+      const targetProvider = requested || providers?.defaultProviderId;
+      if (!targetProvider) {
+        throw new AapError("invalid_argument", "No active Codex model provider is configured");
+      }
+      if (providers && !providers.providers.some((p) => p.id === targetProvider)) {
+        throw new AapError("invalid_argument", `Codex provider "${targetProvider}" is not configured`);
+      }
+      const res = await this.rpc.request<{
+        thread: any;
+        model?: string | null;
+        reasoningEffort?: string | null;
+        modelProvider?: string | null;
+      }>("thread/fork", {
+        threadId: st.threadId,
+        modelProvider: targetProvider,
+        excludeTurns: true,
+      });
+      const forkedId = String(res.thread.id);
+      const source = this.engine.getSession(st.id);
+      const title = source.title;
+      const next = this.newState(forkedId, st.cwd, true, true);
+      next.model = typeof res.model === "string" && res.model ? res.model : undefined;
+      next.effort = typeof res.reasoningEffort === "string" && res.reasoningEffort ? res.reasoningEffort : undefined;
+      const resolvedProvider = res.modelProvider ?? res.thread?.modelProvider ?? targetProvider;
+      if (typeof resolvedProvider === "string" && resolvedProvider.trim()) {
+        next.threadModelProvider = resolvedProvider.trim();
+      }
+      next.mode = st.mode;
+      next.modeOverridden = st.modeOverridden;
+      await this.withResumedThread(
+        next,
+        () => this.rpc.request("thread/name/set", { threadId: forkedId, name: title }),
+        { eager: false },
+      ).catch(() => undefined);
+      const now = new Date().toISOString();
+      this.engine.registerSession({
+        ...source,
+        id: forkedId,
+        native_session_id: forkedId,
+        title,
+        status: "idle",
+        created_at: now,
+        updated_at: now,
+        capabilities: buildCodexCapabilities({ running: false }),
+        selections: this.selectionsFor(next),
+        commands: buildCodexCommands({ running: false, exists: true }),
+        actions: this.sessionActions(next),
+        ext: this.mergeProviderExt(source.ext, next),
+        usage: undefined,
+        forked_from: { session_id: st.id },
+      });
+      return { created_session: this.engine.getSession(forkedId) };
+    }
     if (params.action_id === "archive") {
       if (st.lockedByOtherWriter) throw lockedByOtherWriterError();
       const cur = this.engine.getSession(st.id);
@@ -2110,6 +2479,11 @@ export class CodexAdapter implements AapHandler {
         return { unlocked: false, changed: false };
       }
       const wasLocked = st.lockedByOtherWriter;
+      const wasProviderUnavailable = st.providerUnavailable;
+      if (wasProviderUnavailable) {
+        await this.refreshProviderCatalog();
+        this.syncProviderAvailability(st);
+      }
       const prevModel = st.model;
       const prevEffort = st.effort;
       const prevTurns = this.engine.getTurns(st.id);
@@ -2117,7 +2491,7 @@ export class CodexAdapter implements AapHandler {
       let readFallbackTurns: any[] | undefined;
       let metaPatch: Partial<Session> = {};
 
-      if (wasLocked) {
+      if (wasLocked && !st.providerUnavailable) {
         try {
           const resumed = await this.ensureResumed(st, { force: true, excludeTurns: false });
           if (resumed && Array.isArray(resumed.thread?.turns)) {
@@ -2128,6 +2502,11 @@ export class CodexAdapter implements AapHandler {
           if (isThreadLockedError(err)) {
             st.lockedByOtherWriter = true;
             st.resumed = false;
+          } else if (isModelProviderNotConfiguredError(err)) {
+            st.providerUnavailable = true;
+            st.resumed = false;
+            const missing = extractUnconfiguredModelProvider(err);
+            if (missing) st.threadModelProvider = missing;
           } else if (isRolloutMissingError(err) && prevTurns.length === 0) {
             rawTurns = [];
           } else {
@@ -2148,7 +2527,7 @@ export class CodexAdapter implements AapHandler {
             const readTurns = Array.isArray(res.thread.turns) ? res.thread.turns : undefined;
             const hasExpectedHistory =
               typeof res.thread.preview === "string" && res.thread.preview.trim().length > 0;
-            if (readTurns && (readTurns.length > 0 || !hasExpectedHistory || wasLocked)) {
+            if (readTurns && (readTurns.length > 0 || !hasExpectedHistory || wasLocked || st.providerUnavailable)) {
               rawTurns = readTurns;
             } else {
               readFallbackTurns = readTurns;
@@ -2166,7 +2545,7 @@ export class CodexAdapter implements AapHandler {
           }
         }
 
-        if (rawTurns === undefined && !wasLocked) {
+        if (rawTurns === undefined && !wasLocked && !st.providerUnavailable) {
           try {
             const resumed = await this.ensureResumed(st, { force: true, excludeTurns: false });
             if (resumed && Array.isArray(resumed.thread?.turns)) {
@@ -2179,6 +2558,12 @@ export class CodexAdapter implements AapHandler {
             if (isThreadLockedError(err)) {
               st.lockedByOtherWriter = true;
               st.resumed = false;
+              rawTurns = prevTurns.length > 0 ? undefined : (readFallbackTurns ?? []);
+            } else if (isModelProviderNotConfiguredError(err)) {
+              st.providerUnavailable = true;
+              st.resumed = false;
+              const missing = extractUnconfiguredModelProvider(err);
+              if (missing) st.threadModelProvider = missing;
               rawTurns = prevTurns.length > 0 ? undefined : (readFallbackTurns ?? []);
             } else if (isRolloutMissingError(err) && prevTurns.length === 0) {
               rawTurns = [];
@@ -2206,7 +2591,7 @@ export class CodexAdapter implements AapHandler {
             )
           : prevTurns;
       const turnsChanged = rawTurns !== undefined && !turnsContentEqual(prevTurns, nextTurns);
-      const lockChanged = wasLocked !== st.lockedByOtherWriter;
+      const lockChanged = wasLocked !== st.lockedByOtherWriter || wasProviderUnavailable !== st.providerUnavailable;
       const metaChanged =
         st.model !== prevModel ||
         st.effort !== prevEffort ||
@@ -2278,13 +2663,19 @@ export class CodexAdapter implements AapHandler {
       }
     }
 
-    if (turns === undefined) {
+    if (turns === undefined && !st.providerUnavailable) {
       try {
         resumed = await this.ensureResumed(st, { excludeTurns: false });
       } catch (err) {
         if (isThreadLockedError(err)) {
           st.lockedByOtherWriter = true;
           st.resumed = false;
+          turns = [];
+        } else if (isModelProviderNotConfiguredError(err)) {
+          st.providerUnavailable = true;
+          st.resumed = false;
+          const missing = extractUnconfiguredModelProvider(err);
+          if (missing) st.threadModelProvider = missing;
           turns = [];
         } else if (isRolloutMissingError(err) && this.engine.getTurns(st.id).length === 0) {
           return;
@@ -2306,6 +2697,7 @@ export class CodexAdapter implements AapHandler {
     const headerChanged =
       Boolean(resumed) ||
       st.lockedByOtherWriter ||
+      st.providerUnavailable ||
       st.model !== prevModel ||
       st.effort !== prevEffort ||
       (metaPatch.cwd !== undefined && metaPatch.cwd !== cur.cwd) ||
@@ -2365,6 +2757,7 @@ export class CodexAdapter implements AapHandler {
     if (params.slot_id) throw new AapError("unsupported_capability", "Subagent input is not supported yet");
     await this.ensureHydrated(st);
     if (st.lockedByOtherWriter) throw lockedByOtherWriterError();
+    if (st.providerUnavailable) throw providerUnavailableError(st.threadModelProvider);
     return this.engine.deduplicateSend(st.id, params.client_msg_id, async () => {
       const delivery = params.delivery ?? "auto";
       if (delivery === "queue") return this.enqueue(st, params);
@@ -2623,15 +3016,28 @@ export class CodexAdapter implements AapHandler {
   /** Re-derives capabilities and selections from the adapter's state and publishes the session header. */
   protected syncHeader(st: SessionState, patch: Partial<Session> = {}): Session {
     const busy = Boolean(st.turn || st.compacting);
-    return this.engine.updateSession(st.id, (cur) => ({
-      ...cur,
-      ...patch,
-      status: busy ? "running" : cur.status === "error" ? "error" : "idle",
-      capabilities: buildCodexCapabilities({ running: busy, locked: st.lockedByOtherWriter }),
-      selections: this.selectionsFor(st),
-      commands: buildCodexCommands({ running: busy, exists: st.exists, locked: st.lockedByOtherWriter }),
-      actions: this.sessionActions(st),
-    }));
+    return this.engine.updateSession(st.id, (cur) => {
+      const ext = this.mergeProviderExt(patch.ext ?? cur.ext, st);
+      return {
+        ...cur,
+        ...patch,
+        status: busy ? "running" : cur.status === "error" ? "error" : "idle",
+        capabilities: buildCodexCapabilities({
+          running: busy,
+          locked: st.lockedByOtherWriter,
+          providerUnavailable: st.providerUnavailable,
+        }),
+        selections: this.selectionsFor(st),
+        commands: buildCodexCommands({
+          running: busy,
+          exists: st.exists,
+          locked: st.lockedByOtherWriter,
+          providerUnavailable: st.providerUnavailable,
+        }),
+        actions: this.sessionActions(st),
+        ext,
+      };
+    });
   }
 
   async setSelections(
@@ -2640,6 +3046,7 @@ export class CodexAdapter implements AapHandler {
   ): Promise<{ selections: Selection[] }> {
     const st = await this.resolveState(params.session_id);
     if (st.lockedByOtherWriter) throw lockedByOtherWriterError();
+    if (st.providerUnavailable) throw providerUnavailableError(st.threadModelProvider);
     const catalog = await this.loadCatalog();
     for (const [id, value] of Object.entries(params.values)) {
       if (typeof value !== "string") throw new AapError("invalid_argument", `Selection ${id} takes a single value`);

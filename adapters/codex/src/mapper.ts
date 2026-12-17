@@ -94,16 +94,34 @@ export function buildCodexPreSessionSelections(
 }
 
 export const CODEX_LOCKED_REASON = "locked_by_other_writer";
+export const CODEX_PROVIDER_UNAVAILABLE_REASON = "model_provider_not_configured";
 
-export function buildCodexCommands(flags: { running: boolean; exists?: boolean; locked?: boolean }): Command[] {
-  const disabled = Boolean(flags.locked || flags.running || flags.exists === false);
+export interface CodexModelProviderSummary {
+  id: string;
+  name: string;
+}
+
+export interface CodexProviderCatalog {
+  defaultProviderId: string;
+  providers: CodexModelProviderSummary[];
+}
+
+export function buildCodexCommands(flags: {
+  running: boolean;
+  exists?: boolean;
+  locked?: boolean;
+  providerUnavailable?: boolean;
+}): Command[] {
+  const disabled = Boolean(flags.locked || flags.providerUnavailable || flags.running || flags.exists === false);
   const disabledReason = flags.locked
     ? CODEX_LOCKED_REASON
-    : flags.running
-      ? "turn_running"
-      : flags.exists === false
-        ? "no_session"
-        : undefined;
+    : flags.providerUnavailable
+      ? CODEX_PROVIDER_UNAVAILABLE_REASON
+      : flags.running
+        ? "turn_running"
+        : flags.exists === false
+          ? "no_session"
+          : undefined;
   return [
     {
       id: "compact",
@@ -117,7 +135,11 @@ export function buildCodexCommands(flags: { running: boolean; exists?: boolean; 
   ];
 }
 
-export function buildCodexCapabilities(flags: { running: boolean; locked?: boolean }): SessionCapabilities {
+export function buildCodexCapabilities(flags: {
+  running: boolean;
+  locked?: boolean;
+  providerUnavailable?: boolean;
+}): SessionCapabilities {
   if (flags.locked) {
     const locked = cap(true, false, CODEX_LOCKED_REASON);
     return {
@@ -134,6 +156,24 @@ export function buildCodexCapabilities(flags: { running: boolean; locked?: boole
       input_image: locked,
       input_audio: cap(false),
       input_file: locked,
+    };
+  }
+  if (flags.providerUnavailable) {
+    const unavailable = cap(true, false, CODEX_PROVIDER_UNAVAILABLE_REASON);
+    return {
+      send: unavailable,
+      steer: unavailable,
+      queue: unavailable,
+      interrupt: cap(true, false, "no_active_turn"),
+      rename: unavailable,
+      delete: cap(true, true),
+      fork: cap(true, true),
+      rewind: cap(false, false, "files_not_supported"),
+      set_selections: unavailable,
+      run_command: unavailable,
+      input_image: unavailable,
+      input_audio: cap(false),
+      input_file: unavailable,
     };
   }
   const busy = flags.running;

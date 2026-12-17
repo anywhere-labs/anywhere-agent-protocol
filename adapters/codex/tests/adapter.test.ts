@@ -1232,3 +1232,185 @@ test("CodexAdapter reports real auth status from getAuthStatus instead of hardco
     await adapter.close();
   }
 });
+
+test("thread/list requests all modelProviders via empty array and falls back on older servers", async () => {
+  const fake = new FakeRpc();
+  fake.willRespond("initialize", {});
+  fake.willRespond("model/list", { data: [{ id: "m" }] });
+  fake.willRespond("permissionProfile/list", { data: [] });
+  fake.willReject("thread/list", "invalid params: unknown field `modelProviders`");
+  fake.willRespond("thread/list", {
+    data: [{ id: "t-old-srv", cwd: "/repo", name: "Old server", createdAt: 1700000000, updatedAt: 1700000050 }],
+    nextCursor: null,
+  });
+  const adapter = await CodexAdapter.connect({ rpc: fake, defaultCwd: "/repo" });
+  try {
+    const listed = await adapter.getSessions({}, { signal: new AbortController().signal });
+    assert.equal(listed.sessions.length, 1);
+    assert.equal(listed.sessions[0]?.id, "t-old-srv");
+    const listCalls = fake.calls.filter((c) => c.method === "thread/list");
+    assert.equal(listCalls.length, 2);
+    assert.deepEqual((listCalls[0]?.params as Record<string, unknown>)?.modelProviders, []);
+    assert.equal((listCalls[0]?.params as Record<string, unknown>)?.sortKey, "recency_at");
+    assert.equal((listCalls[1]?.params as Record<string, unknown>)?.modelProviders, undefined);
+    assert.equal((listCalls[1]?.params as Record<string, unknown>)?.sortKey, "recency_at");
+  } finally {
+    await adapter.close();
+  }
+});
+
+test("unconfigured Codex modelProvider locks composer and continue_with_provider forks onto chosen active provider", async () => {
+  const fake = new FakeRpc();
+  fake.willRespond("initialize", {});
+  fake.willRespond("model/list", { data: [{ id: "gpt-6.3-astra", displayName: "GPT-6.3", supportedReasoningEfforts: [] }] });
+  fake.willRespond("permissionProfile/list", { data: [] });
+  fake.willRespond("modelProvider/list", {
+    defaultProviderId: "custom",
+    canChangeDefault: true,
+    data: [
+      { id: "custom", name: "custom", canEdit: true, baseUrl: "https://example.invalid" },
+      { id: "openai", name: "OpenAI", canEdit: false, baseUrl: null },
+    ],
+  });
+  fake.willRespond("thread/list", {
+    data: [
+      { id: "t-aa", cwd: "/repo", name: "Old AA chat", modelProvider: "aa", createdAt: 1700000000, updatedAt: 1700000100 },
+      { id: "t-oai", cwd: "/repo", name: "OpenAI chat", modelProvider: "openai", createdAt: 1700000000, updatedAt: 1700000090 },
+      { id: "t-custom", cwd: "/repo", name: "Custom chat", modelProvider: "custom", createdAt: 1700000000, updatedAt: 1700000080 },
+    ],
+    nextCursor: null,
+  });
+  const adapter = await CodexAdapter.connect({ rpc: fake, defaultCwd: "/repo" });
+  try {
+    const ctx = { signal: new AbortController().signal };
+    const listed = await adapter.getSessions({}, ctx);
+    const listCall = fake.calls.find((c) => c.method === "thread/list");
+    assert.deepEqual((listCall?.params as Record<string, unknown>)?.modelProviders, []);
+
+    const aa = listed.sessions.find((s) => s.id === "t-aa")!;
+    const oai = listed.sessions.find((s) => s.id === "t-oai")!;
+    const custom = listed.sessions.find((s) => s.id === "t-custom")!;
+
+    // Unconfigured provider "aa" is locked with provider metadata + continue action.
+    assert.equal(aa.capabilities.send.supported, true);
+    assert.equal(aa.capabilities.send.available, false);
+    assert.equal(aa.capabilities.send.reason, "model_provider_not_configured");
+    assert.equal(aa.capabilities.fork.available, true);
+    assert.equal(aa.ext?.["codex/thread_model_provider"], "aa");
+    assert.equal(aa.ext?.["codex/active_model_provider"], "custom");
+    assert.deepEqual(aa.ext?.["codex/available_model_providers"], [
+      { id: "custom", name: "custom" },
+      { id: "openai", name: "OpenAI" },
+    ]);
+    assert.equal(aa.actions?.some((a) => a.id === "continue_with_provider"), true);
+
+    // Configured providers ("openai" and active "custom") stay unlocked.
+    assert.equal(oai.capabilities.send.available, true);
+    assert.equal(oai.ext?.["codex/thread_model_provider"], undefined);
+    assert.equal(custom.capabilities.send.available, true);
+
+    // Viewing history uses read-only thread/read and never calls thread/resume; send is blocked.
+    fake.willRespond("thread/read", {
+      thread: {
+        id: "t-aa",
+        cwd: "/repo",
+        name: "Old AA chat",
+        modelProvider: "aa",
+        turns: [{ id: "turn-1", status: "completed", items: [{ id: "u1", type: "userMessage", content: [{ type: "text", text: "hi" }] }] }],
+      },
+    });
+    const snap = await adapter.getSnapshot({ session_id: "t-aa" }, ctx);
+    assert.equal(snap.turns.length, 1);
+    assert.equal(fake.calls.some((c) => c.method === "thread/resume"), false);
+    await assert.rejects(
+      () => adapter.send({ session_id: "t-aa", client_msg_id: "m1", parts: [{ type: "text", text: "hello" }] }, ctx),
+      (err: any) => err?.details?.reason === "model_provider_not_configured",
+    );
+
+    // Reject unconfigured provider input on continue_with_provider.
+    fake.willRespond("modelProvider/list", {
+      defaultProviderId: "custom",
+      data: [
+        { id: "custom", name: "custom" },
+        { id: "openai", name: "OpenAI" },
+      ],
+    });
+    await assert.rejects(
+      () => adapter.runSessionAction({ session_id: "t-aa", action_id: "continue_with_provider", input: "nonexistent" }, ctx),
+      /not configured/i,
+    );
+
+    // Continuing with an active Codex provider forks onto that provider and returns an unlocked created_session.
+    fake.willRespond("modelProvider/list", {
+      defaultProviderId: "custom",
+      data: [
+        { id: "custom", name: "custom" },
+        { id: "openai", name: "OpenAI" },
+      ],
+    });
+    fake.willRespond("thread/fork", {
+      thread: { id: "t-aa-continued", cwd: "/repo", name: "Old AA chat", modelProvider: "custom" },
+      modelProvider: "custom",
+      model: "gpt-6.3-astra",
+      reasoningEffort: "high",
+    });
+    fake.willRespond("thread/name/set", {});
+    const actionRes = await adapter.runSessionAction(
+      { session_id: "t-aa", action_id: "continue_with_provider", input: "custom" },
+      ctx,
+    );
+    const forkCall = fake.calls.find((c) => c.method === "thread/fork");
+    assert.deepEqual(forkCall?.params, {
+      threadId: "t-aa",
+      modelProvider: "custom",
+      excludeTurns: true,
+    });
+    assert.equal(actionRes.created_session?.id, "t-aa-continued");
+    assert.equal(actionRes.created_session?.capabilities.send.available, true);
+    assert.equal(actionRes.created_session?.ext?.["codex/thread_model_provider"], undefined);
+    assert.equal(actionRes.created_session?.forked_from?.session_id, "t-aa");
+  } finally {
+    await adapter.close();
+  }
+});
+
+test("runtime modelProviderNotConfigured error locks session cleanly even without prior modelProvider/list", async () => {
+  const fake = new FakeRpc();
+  fake.willRespond("initialize", {});
+  fake.willRespond("model/list", { data: [{ id: "m" }] });
+  fake.willRespond("permissionProfile/list", { data: [] });
+  fake.willRespond("config/read", {
+    config: {
+      model_provider: "custom",
+      model_providers: { custom: { name: "Custom" } },
+    },
+  });
+  fake.willRespond("thread/list", {
+    data: [{ id: "t-runtime", cwd: "/repo", name: "Legacy thread" }],
+    nextCursor: null,
+  });
+  const adapter = await CodexAdapter.connect({ rpc: fake, defaultCwd: "/repo" });
+  try {
+    const ctx = { signal: new AbortController().signal };
+    const listed = await adapter.getSessions({}, ctx);
+    assert.equal(listed.sessions[0]?.capabilities.send.available, true);
+
+    fake.willRespond("thread/read", { thread: { id: "t-runtime", cwd: "/repo", turns: [] } });
+    const rpcErr = Object.assign(new Error('This chat uses model provider "aa", which is no longer configured.'), {
+      data: { type: "modelProviderNotConfigured", modelProvider: "aa" },
+    });
+    fake.willReject("thread/resume", rpcErr);
+    await assert.rejects(
+      () => adapter.send({ session_id: "t-runtime", client_msg_id: "m1", parts: [{ type: "text", text: "go" }] }, ctx),
+      (err: any) => err?.details?.reason === "model_provider_not_configured",
+    );
+
+    const updated = await adapter.getSession({ session_id: "t-runtime" }, ctx);
+    assert.equal(updated.session.capabilities.send.available, false);
+    assert.equal(updated.session.capabilities.send.reason, "model_provider_not_configured");
+    assert.equal(updated.session.ext?.["codex/thread_model_provider"], "aa");
+    assert.equal(updated.session.ext?.["codex/active_model_provider"], "custom");
+  } finally {
+    await adapter.close();
+  }
+});
