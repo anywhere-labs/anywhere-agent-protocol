@@ -828,7 +828,7 @@ export function mapAgyAuthMethods(methods: readonly AgyAuthMethod[] | undefined)
         ],
       });
     } else if (m.type === "terminal" || id === "terminal-login") {
-      const hint = m.args?.length ? `agy acp ${m.args.join(" ")}` : "agy acp --login";
+      const hint = "agy login";
       mapped.push({
         id,
         kind: "external_cli",

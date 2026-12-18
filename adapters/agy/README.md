@@ -1,48 +1,33 @@
 # `@anywhere-labs/aap-adapter-agy`
 
-把 Antigravity（`agy`）接入 **Anywhere Agent Protocol（AAP v0.1）** 的第一方适配器。底层通过 `agy acp`（ACP v1 over JSON-RPC 2.0 stdio）驱动，历史、标题和子代理则直接读取 Antigravity 的本地数据目录。
+通过原生 Connect RPC 把 Antigravity 接入 Anywhere Agent Protocol。需要 Node.js 22.5 或更新版本以及已登录的 Antigravity。适配器保留本地历史索引、标题、队列、审批和文档槽位，不再启动 `agy acp`。
 
-## 工作方式
+## 启动
 
-- **双 App Data Dir**：主 worker 使用 `antigravity-cli`（Terminal/CLI 会话），Desktop/IDE 的 `antigravity` 目录按需另起 worker。`session/load` 返回 `-32002`（会话属于另一个 app data dir）或本地能推断出归属时，会自动换到持有该会话的 worker 重试一次。
-- **完整的账号模型目录**：`initialize` 使用 `JetBrains IDEA` 作为 `clientInfo`，否则 `agy` 只暴露第三方模型；模型/模式/思考等级来自会话的 `configOptions`（旧版回退到 `models` 和 `modes`）。
-- **历史加载**：`session/load` 的回放被合并成一个 epoch，时间戳沿用本地记录。会话被 Desktop/IDE 占用、离线或未登录时，退回到读取 `brain/<id>/.system_generated/logs/transcript.jsonl`，并在 `session.ext["agy/hydrated_from"]` 标明来源，而不是让客户端停在 “Internal error”。
-- **本地索引与标题**：会话列表合并 `conversation_summaries.db`、`annotations/` 与分页的 `session/list`，过滤归档和子会话；重命名只原子地改写 `.pbtxt` annotation，不会通过 prompt 让模型执行 `/rename`。
-- **Slot**：`plan` 更新映射为 `checklist` slot；子会话（`subagent_update` 或本地 child conversation）映射为 `timeline` slot，子代理内的权限请求带 `slot_id` 出现在父会话中；`brain/<id>/*.md` 文档和任务日志也以 slot 暴露。
-- **诚实的 Capability**：`agy` 不能按轮次 rewind，`rewind` 报告为不可用并抛 `unsupported_capability`；子代理 slot 不能单独中断；`fork` 只支持在最新轮次分叉。
-- **排队与 steer**：运行中发送默认走 `_session/steering`；`delivery: "queue"` 进入 FIFO，当前 prompt settle 后自动发出；中断使用 `session/cancel`，晚到的 prompt 结果不会覆盖已中断的轮次。
-
-## 使用示例
-
-```typescript
+```ts
 import { serveStdio } from "@anywhere-labs/aap";
 import { AgyAgentAdapter } from "@anywhere-labs/aap-adapter-agy";
 
 const adapter = await AgyAgentAdapter.connect({
-  geminiDir: "/Users/me/.gemini",
   defaultCwd: process.cwd(),
-  // 可选：--dangerously-skip-permissions 等透传给每个 `agy acp` worker
-  acpArgs: [],
+  native: { installPlugin: true, idleMs: 60_000 },
 });
-
 serveStdio(adapter);
 ```
 
-## CLI
+也可以用 `aap-adapter-agy --cwd <项目目录> --install-plugin`。用 `--server`、`AGY_LANGUAGE_SERVER` 或 `native.serverPath` 指定桌面包内的 `language_server`。用 `--agy-bin` 指定 CLI。查看完整参数请运行 `aap-adapter-agy --help`。
 
-```bash
-aap-adapter-agy [--cwd <dir>] [--agy-bin <path>] [--gemini-dir <dir>] \
-  [--app-data-dir <dir>] [--agent-id <id>] [--agent-title <title>] \
-  [--init-timeout-ms <n>] [-- <extra agy acp flags>]
-```
+- 安装了桌面版时，新会话默认写入 `antigravity`。适配器按本地文件夹匹配真实项目，找不到时创建项目，存在多个匹配时暂停创建。桌面未运行时，适配器按需启动包内后台，无需打开图形窗口。
+- 桌面已运行时，通过已启用的插件连接桌面后台。首次使用须明确选择 `--install-plugin` 或 `native.installPlugin`。它调用官方 `agy plugin install` 安装或更新本地插件，保留手动禁用的状态。Electron 宿主需用 `native.node` 指定可独立运行的 Node 可执行文件。可用 `agy plugin disable agents-anywhere` 或 `agy plugin uninstall agents-anywhere` 停用或卸载。
+- 插件通过用户私有的 Unix 套接字或 Windows 命名管道提供有限的操作，后台授权保留在插件进程中。本机发现文件默认位于 `~/.gemini/.aap/desktop.json`。仅在受信任的本机用户配置目录中使用，不要共享该文件。检测到桌面运行但无法连接插件时，等待恢复，避免启动另一份桌面数据写入进程。
+- 仅有 CLI 时，使用 `agy --hub`，其数据保存在 `antigravity-cli`。该模式需要默认的 `.gemini` 目录，无法与桌面目录自动交接。已有 CLI 和桌面历史仍按原数据目录读取。宿主显式指定的 `createAppDataDir`、`primaryAppDataDir` 或 `--app-data-dir` 优先。旧的 `acpArgs` 不再传递给后台。
 
-`initialize` 会联网刷新账号模型目录，冷启动或网络不佳时可能长时间不返回；`--init-timeout-ms` 给它设上限（默认 180 秒），超时返回可重试的错误。
+## 交接规则
 
-## 构建与测试
+新对话优先选择已连接的桌面后台。生成、工具调用和待审批请求留在原进程，连接中断后仅重读状态，发送结果不明时不自动重发。只有所有自管任务均结束后，才可退出自管进程。默认空闲 60 秒释放，设为 0 可关闭定时释放。切换后台前比较项目、轨迹、消息内容和工具结果。实质性分歧会阻止写入。桌面正常退出后，已确认空闲的对话可以沿用原 ID 继续。
 
-```bash
-yarn --cwd adapters/agy build
-yarn --cwd adapters/agy test
-```
+假设同一时间只有一个后台写入同一对话。不要在交接完成前同时从两个端发送。首版不移动运行中的终端、子任务，也不合并冲突历史。模型选项来自当前后台，保持后台的原生权限策略。权限预设、独立自定义角色和斜杠命令暂未映射。内部 Connect 接口可能随版本变化。
 
-测试通过 `spawner` 注入一个脚本化的 ACP peer，使用临时 `--gemini-dir`，不触碰真实的 `~/.gemini` 或正在运行的 Antigravity。
+## 构建与验证
+
+在仓库根目录运行 `yarn verify`、`yarn test` 和 `yarn --cwd examples/meshcall start`。自动测试使用隔离目录和内存后台，覆盖消息去重、流中断、审批归属、取消、双向交接、历史冲突及旧版映射器回归。真实桌面窗口与模型验证需要单独的测试配置。

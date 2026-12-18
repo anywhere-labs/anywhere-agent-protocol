@@ -1,0 +1,367 @@
+import { launchHub } from "./hub.js";
+import { randomUUID } from "node:crypto";
+import { join, resolve } from "node:path";
+import { homedir } from "node:os";
+import { fileURLToPath } from "node:url";
+import { setTimeout as wait } from "node:timers/promises";
+
+import { AapError } from "@anywhere-labs/aap";
+import type { AgyNotificationHandler, AgyRequestHandler } from "../jsonrpc.js";
+import type { AgyContentBlock, AgySessionSetupResult } from "../types.js";
+import type { Backend, Payload } from "./connect.js";
+import { Handoff, readView, type RecordView } from "./handoff.js";
+import { findSidecar } from "./plugin.js";
+import { desktopRunning, launch, serverPath, type NativeOptions } from "./server.js";
+import { message, models, projectFor, projectSteps, setup, type Projection } from "./trajectory.js";
+
+type Lease = Awaited<ReturnType<Handoff["acquire"]>>;
+type Catalog = NonNullable<AgySessionSetupResult["models"]>;
+interface Session extends Projection {
+  catalog: Catalog;
+  active?: Promise<unknown>;
+  watching?: AbortController;
+  problem?: unknown;
+  reserved?: Lease;
+  observers: number;
+}
+export interface RuntimeOptions {
+  appDataDir: string;
+  agyCommand: string;
+  geminiDir: string;
+  defaultCwd: string;
+  env?: NodeJS.ProcessEnv;
+  native: NativeOptions;
+}
+
+/** In-process port for the existing AAP timeline mapper. Only Connect requests cross the process boundary. */
+export class NativeRuntime {
+  isClosed = false;
+  private readonly stop = new AbortController();
+  private readonly handoff: Handoff;
+  private readonly sessions = new Map<string, Session>();
+  private readonly listeners = new Set<AgyNotificationHandler>();
+  private readonly closing = new Set<(reason?: string) => void>();
+  private ask: AgyRequestHandler = async () => ({});
+  constructor(options: RuntimeOptions) {
+    const { appDataDir, geminiDir, native, defaultCwd, env } = options;
+    const shared = appDataDir === "antigravity";
+    this.handoff = new Handoff({
+      desktop: shared ? native.desktop ?? (() => findSidecar(native.pluginDirectory ?? join(geminiDir, ".aap"))) :
+        async () => undefined,
+      running: shared ? native.desktopRunning ?? desktopRunning : async () => false,
+      managed: () => {
+        if (native.managed) return native.managed(appDataDir);
+        if (appDataDir === "antigravity-cli" && !(native.serverPath || env?.AGY_LANGUAGE_SERVER || process.env.AGY_LANGUAGE_SERVER || serverPath())) {
+          if (resolve(geminiDir) !== resolve(env?.HOME ?? env?.USERPROFILE ?? homedir(), ".gemini")) {
+            throw new AapError("unsupported_capability", "CLI Hub requires the configured home directory's .gemini profile");
+          }
+          return launchHub(options.agyCommand, defaultCwd, env);
+        }
+        return launch(native, appDataDir, geminiDir, defaultCwd, env);
+      },
+      idleMs: native.idleMs,
+    });
+  }
+
+  onClose(fn: (reason?: string) => void) { this.closing.add(fn); return () => { this.closing.delete(fn); }; }
+  onNotification(fn: AgyNotificationHandler) { this.listeners.add(fn); return () => { this.listeners.delete(fn); }; }
+  onRequest(fn: AgyRequestHandler) { this.ask = fn; }
+  private emit(method: string, body: Payload) { for (const fn of this.listeners) void fn(method, body); }
+
+  async close() {
+    if (this.isClosed) return;
+    this.isClosed = true;
+    this.stop.abort();
+    for (const id of this.sessions.keys()) this.forget(id);
+    await this.handoff.close();
+    for (const fn of this.closing) fn();
+  }
+
+  private forget(id: string) {
+    const state = this.sessions.get(id);
+    state?.watching?.abort();
+    state?.reserved?.release();
+    state?.approvals.forEach(ctrl => ctrl.abort());
+    this.sessions.delete(id);
+  }
+  private session(id: string): Session {
+    let session = this.sessions.get(id);
+    if (!session) {
+      session = { steps: [], catalog: {}, approvals: new Map(), observers: 0 };
+      this.sessions.set(id, session);
+    }
+    return session;
+  }
+
+  async catalog(signal?: AbortSignal) {
+    return this.handoff.inspect(server => models(server, signal, true));
+  }
+
+  private async list(signal?: AbortSignal) {
+    const backend = await this.handoff.current();
+    if (!backend) return { sessions: [] };
+    const { trajectorySummaries = {} } = await backend.call("GetAllCascadeTrajectories", {}, signal);
+    if (backend.kind === "desktop") {
+      const timeout = AbortSignal.timeout(2000);
+      const stop = signal ? AbortSignal.any([signal, timeout]) : timeout;
+      try {
+        for await (const reply of backend.stream("JetboxSubscribeToSummaries", {}, stop)) {
+          Object.assign(trajectorySummaries, reply.updates);
+          break;
+        }
+      } catch { signal?.throwIfAborted(); }
+    }
+    return { sessions: Object.entries(trajectorySummaries as Record<string, Payload>).map(([sessionId, row]) => {
+      const uri = row.workspaces?.[0]?.workspaceFolderAbsoluteUri;
+      return { sessionId, title: row.annotations?.title ?? row.summary,
+        cwd: uri?.startsWith("file:") ? fileURLToPath(uri) : undefined,
+        updatedAt: row.lastModifiedTime, createdAt: row.createdTime };
+    }) };
+  }
+
+  private async create(cwd: string, signal?: AbortSignal) {
+    let catalog: Catalog = {};
+    const id = await this.handoff.create(async server => {
+      catalog = await models(server, signal, true);
+      const projectId = await projectFor(server, cwd, signal);
+      if (!projectId) throw new AapError("invalid_argument", "Antigravity project unavailable");
+      const { cascadeId } = await server.call("StartCascade", {
+        source: "CORTEX_TRAJECTORY_SOURCE_JETBOX",
+        projectEnvConfig: { projectId, defaultProjectEnvironment: {} }, requestedModel: catalog.currentModelId,
+      }, signal);
+      if (!cascadeId) throw new Error("Antigravity did not return a conversation ID");
+      const meta = await server.call("GetConversationMetadata", { conversationId: cascadeId }, signal);
+      if (meta.metadata?.projectId !== projectId) throw new AapError("busy", "Antigravity selected a different project");
+      return cascadeId as string;
+    });
+    this.session(id).catalog = catalog;
+    return setup(id, catalog);
+  }
+
+  private update(id: string, state: Session, server: Backend, view: RecordView) {
+    projectSteps(id, view, state, server, update => this.emit("session/update", { sessionId: id, update }),
+      this.ask, err => { state.problem = err; });
+  }
+
+  private async load(id: string, replay: boolean, signal?: AbortSignal) {
+    const lease = await this.handoff.acquire(id, signal);
+    const state = this.session(id);
+    try {
+      state.catalog = await models(lease.backend, signal);
+      const selected = lease.view.steps.slice().reverse().find(step => step.userInput)?.userInput?.userConfig?.plannerConfig?.planModel;
+      if (selected) state.catalog.currentModelId = selected;
+      if (replay) {
+        state.steps = [];
+        this.update(id, state, lease.backend, lease.view);
+      } else state.steps = lease.view.steps;
+      if (!lease.view.idle && !state.active) {
+        setImmediate(() => this.watchExternal(id));
+      }
+      return { ...setup(id, state.catalog), active: !lease.view.idle };
+    } finally { lease.release(lease.view); }
+  }
+
+  async remove(id: string, signal?: AbortSignal) {
+    const lease = await this.handoff.acquire(id, signal);
+    try {
+      if (!lease.view.idle) throw new AapError("busy", "Cannot remove a running conversation");
+      await lease.backend.call("DeleteCascadeTrajectory", { cascadeId: id }, signal);
+      this.handoff.forget(id);
+      this.forget(id);
+    } finally { lease.release(lease.view); }
+  }
+
+  private async fork(id: string, signal?: AbortSignal) {
+    const lease = await this.handoff.acquire(id, signal);
+    try {
+      if (!lease.view.idle || !lease.view.steps.length) throw new AapError("busy", "A completed turn is required to fork");
+      const { newCascadeId } = await lease.backend.call("ForkConversation", {
+        sourceCascadeId: id, forkAtStepIndex: lease.view.steps.length - 1,
+      }, signal);
+      return { sessionId: newCascadeId };
+    } finally { lease.release(lease.view); }
+  }
+
+  async annotate(id: string, annotations: Payload) {
+    const lease = await this.handoff.acquire(id);
+    try {
+      await lease.backend.call("UpdateConversationAnnotations", { cascadeId: id, annotations, mergeAnnotations: true });
+    } finally { lease.release(lease.view); }
+  }
+
+  async prepare(id: string, signal?: AbortSignal) {
+    const state = this.session(id);
+    if (state.active || state.reserved) throw new AapError("busy", "Antigravity is processing this conversation");
+    state.watching?.abort();
+    const lease = await this.handoff.acquire(id, signal);
+    if (!lease.view.idle || state.active || state.reserved) {
+      lease.release(lease.view);
+      throw new AapError("busy", "Wait for the current Antigravity turn");
+    }
+    if (state.steps.length !== lease.view.steps.length) {
+      this.update(id, state, lease.backend, lease.view);
+      this.emit("native/end", { sessionId: id });
+    }
+    state.reserved = lease;
+  }
+
+  private async send(id: string, blocks: AgyContentBlock[]) {
+    const state = this.session(id);
+    const body = message(id, blocks, state.catalog.currentModelId);
+    if (state.active) {
+      const backend = this.handoff.owner(id);
+      if (!backend) throw new AapError("busy", "Reconnect to the original conversation");
+      await backend.call("SendUserCascadeMessage", body);
+      return state.active;
+    }
+    const lease = state.reserved ?? await this.handoff.acquire(id);
+    state.reserved = undefined;
+    state.problem = undefined;
+    const run = (async () => {
+      try {
+        await lease.backend.call("SendUserCascadeMessage", body);
+        const final = await this.monitor(id, state, lease, lease.view.steps.length);
+        lease.release(final);
+        return { stopReason: final.steps.at(-1)?.status?.endsWith("_CANCELED") ? "cancelled" : "end_turn" };
+      } catch (err) {
+        lease.release();
+        throw err;
+      } finally {
+        state.active = undefined;
+        if (state.observers && !this.isClosed) this.watchExternal(id);
+      }
+    })();
+    state.active = run;
+    return run;
+  }
+
+  /** Stream changes wake a coalesced snapshot reader. A dropped feed switches to polling, never another send. */
+  private async monitor(id: string, state: Session, lease: Lease, previous: number) {
+    const ctrl = new AbortController();
+    const signal = AbortSignal.any([this.stop.signal, ctrl.signal]);
+    let wake: (() => void) | undefined;
+    const backend = lease.backend;
+    void (async () => {
+      for await (const _ of backend.stream("StreamAgentStateUpdates",
+        { conversationId: id, subscriberId: randomUUID() }, signal)) wake?.();
+    })().catch(() => wake?.());
+    const start = Date.now();
+    let seen = previous < 0;
+    try {
+      let failures = 0;
+      while (true) {
+        signal.throwIfAborted();
+        if (state.problem) throw state.problem;
+        let view: RecordView;
+        try {
+          view = await readView(backend, id, signal);
+          failures = 0;
+        } catch (err) {
+          if (++failures >= 3) throw err;
+          await wait(300, undefined, { signal });
+          continue;
+        }
+        this.update(id, state, backend, view);
+        if (!view.idle || view.steps.length > previous) seen = true;
+        if (seen && view.idle) return view;
+        if (!seen && Date.now() - start > 15_000) throw new Error("Antigravity delivery could not be confirmed");
+        await new Promise<void>(resolve => {
+          const timer = setTimeout(resolve, 600);
+          wake = () => { clearTimeout(timer); resolve(); };
+        });
+        wake = undefined;
+        await wait(35, undefined, { signal });
+      }
+    } finally { ctrl.abort(); }
+  }
+
+  observe(id: string) {
+    const state = this.session(id);
+    state.observers++;
+    this.watchExternal(id);
+    return () => { if (--state.observers === 0) state.watching?.abort(); };
+  }
+
+  private watchExternal(id: string) {
+    const state = this.sessions.get(id);
+    if (!state || state.active || state.reserved || state.watching || this.isClosed) return;
+    const ctrl = new AbortController();
+    state.watching = ctrl;
+    void (async () => {
+      do {
+        const owner = this.handoff.owner(id);
+        const backend = await this.handoff.current();
+        if (backend?.kind === "desktop" && owner?.id !== backend.id && !state.active && !state.reserved) {
+          const next = await this.handoff.acquire(id, ctrl.signal);
+          next.release(next.view);
+        }
+        if (owner && !state.active && (!backend || owner.id !== backend.id)) {
+          if (!state.observers) break;
+          await wait(1000, undefined, { signal: ctrl.signal });
+          continue;
+        }
+        if (backend && owner?.id === backend.id) {
+          const current = await readView(backend, id, ctrl.signal);
+          if (current.steps.length !== state.steps.length || !current.idle) {
+            const lease = await this.handoff.acquire(id, ctrl.signal);
+            if (ctrl.signal.aborted || state.reserved || state.active) { lease.release(lease.view); return; }
+            this.emit("native/start", { sessionId: id });
+            this.update(id, state, lease.backend, lease.view);
+            const work = this.monitor(id, state, lease, -1);
+            state.active = work;
+            try {
+              const final = await work;
+              lease.release(final);
+              this.emit("native/end", { sessionId: id });
+            } catch (err) { lease.release(); throw err; }
+            finally { state.active = undefined; }
+          }
+        }
+        if (state.observers) await wait(1000, undefined, { signal: ctrl.signal });
+      } while (state.observers && !ctrl.signal.aborted);
+    })().catch(() => {
+      if (!ctrl.signal.aborted && !this.isClosed) this.emit("native/disconnected", { sessionId: id });
+    }).finally(() => {
+      if (state.watching === ctrl) state.watching = undefined;
+      if (state.observers && !this.isClosed && !state.active && !state.reserved) {
+        setTimeout(() => { if (state.observers) this.watchExternal(id); }, 1500).unref();
+      }
+    });
+  }
+
+  async cancel(id: string) {
+    const owner = this.handoff.owner(id);
+    if (!owner) throw new AapError("busy", "Cannot locate the Antigravity task");
+    await owner.call("CancelCascadeInvocation", { cascadeId: id });
+  }
+  notify(method: string, params?: any) {
+    if (method === "session/cancel") void this.cancel(params.sessionId).catch(() => undefined);
+  }
+  async request<T>(method: string, params: any = {}, signal?: AbortSignal): Promise<T> {
+    if (this.isClosed) throw new Error("Antigravity connection closed");
+    signal?.throwIfAborted();
+    const id: string = params.sessionId;
+    switch (method) {
+      case "initialize": return { protocolVersion: 1, agentCapabilities: {
+        loadSession: true, promptCapabilities: { image: true },
+        sessionCapabilities: { load: {}, list: {}, resume: {}, close: {}, fork: {} },
+      } } as T;
+      case "session/fork": return await this.fork(id, signal) as T;
+      case "session/new": return await this.create(params.cwd, signal) as T;
+      case "session/load":
+      case "session/resume": return await this.load(id, method === "session/load", signal) as T;
+      case "session/list": return await this.list(signal) as T;
+      case "session/prompt": return await this.send(id, params.prompt) as T;
+      case "session/close": this.forget(id); return {} as T;
+      case "session/set_config_option": {
+        const state = this.session(id);
+        if (params.configId !== "model" || !state.catalog.availableModels?.some(m => m.modelId === params.value)) {
+          throw new AapError("invalid_argument", "Unknown native Antigravity selection");
+        }
+        state.catalog.currentModelId = params.value;
+        return setup(id, state.catalog) as T;
+      }
+      default: throw new AapError("unsupported_capability", "Unsupported native Antigravity operation: " + method);
+    }
+  }
+}
