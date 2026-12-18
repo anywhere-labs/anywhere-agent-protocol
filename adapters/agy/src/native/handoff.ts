@@ -8,6 +8,7 @@ export type RecordView = {
   track: string;
   idle: boolean;
   steps: Payload[];
+  context?: Payload;
 };
 
 export async function readView(backend: Backend, id: string, signal?: AbortSignal): Promise<RecordView> {
@@ -22,6 +23,7 @@ export async function readView(backend: Backend, id: string, signal?: AbortSigna
   const steps: Payload[] = trajectory.steps ?? [];
   return {
     project: meta.metadata?.projectId, track, steps,
+    context: trajectory.generatorMetadata?.at(-1)?.chatModel?.chatStartMetadata?.contextWindowMetadata,
     idle: snapshot.status === "CASCADE_RUN_STATUS_IDLE" &&
       steps.every(step => /_(DONE|ERROR|CANCELED|SKIPPED)$/.test(step.status)),
   };

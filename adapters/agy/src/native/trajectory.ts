@@ -1,3 +1,4 @@
+import { usage } from "./history.js";
 import { respond } from "./interaction.js";
 import { randomUUID } from "node:crypto";
 import { basename, resolve } from "node:path";
@@ -89,6 +90,7 @@ export function message(id: string, blocks: AgyContentBlock[], model?: string) {
 export interface Projection {
   steps: Payload[];
   approvals: Map<number, AbortController>;
+  diffs?: Map<number, Payload[]>;
 }
 export function projectSteps(id: string, view: RecordView, state: Projection, server: Backend,
   emit: (update: Payload) => void, ask: AgyRequestHandler) {
@@ -110,7 +112,26 @@ export function projectSteps(id: string, view: RecordView, state: Projection, se
           const name = item.item?.slashCommand?.info?.name;
           return name ? "/" + name + " " : item.text ?? "";
         }).join("").trimEnd());
+    } else if (step.checkpoint || step.type === "CORTEX_STEP_TYPE_CHECKPOINT") {
+      if (!isDeepStrictEqual(prev?.checkpoint, step.checkpoint) || prev?.status !== step.status) {
+        emit({ sessionUpdate: "checkpoint", messageId,
+          status: step.status.endsWith("_DONE") ? "completed" : step.status.endsWith("_CANCELED") ? "cancelled" :
+            step.status.endsWith("_ERROR") ? "failed" : "running",
+          summary: step.checkpoint?.sessionSummary || step.checkpoint?.userIntent,
+          tokensBefore: usage(view.steps.slice(0, index))?.used,
+          tokensAfter: usage(view.steps.slice(index, index + 2))?.used,
+        });
+      }
     } else if (step.plannerResponse) {
+      for (const call of step.plannerResponse.toolCalls ?? []) {
+        if (call.name !== "update_steps" || prev?.plannerResponse?.toolCalls?.some((c: Payload) =>
+          c.id === call.id && c.argumentsJson === call.argumentsJson)) continue;
+        try {
+          const args = JSON.parse(call.argumentsJson);
+          if (Array.isArray(args.steps)) emit({ sessionUpdate: "tool_call", toolCallId: call.id ?? messageId,
+            title: "update_steps", name: "update_steps", rawInput: args, status: "completed" });
+        } catch { /* Partial JSON is retried on the next update. */ }
+      }
       for (const [field, kind] of [["response", "agent_message_chunk"], ["thinking", "agent_thought_chunk"]] as const) {
         const old = prev?.plannerResponse?.[field] ?? "";
         const next = step.plannerResponse[field] ?? "";
@@ -128,13 +149,21 @@ export function projectSteps(id: string, view: RecordView, state: Projection, se
         toolCallId: messageId, name, title: detail.commandLine ?? detail.absolutePathUri ?? name,
         status: waiting ? "pending" : /_(DONE|SKIPPED)$/.test(step.status) ? "completed" :
           /_(ERROR|CANCELED)$/.test(step.status) ? "failed" : "in_progress",
+        ...(step.codeAction ? { kind: "edit", content: state.diffs?.get(index),
+          locations: state.diffs?.get(index)?.map((d: Payload) => ({ path: d.path })) } : {}),
         rawInput: detail, rawOutput: detail.output ?? detail.result ?? step.error,
       };
       if (!isDeepStrictEqual(prev, step)) {
         emit({ sessionUpdate: prev ? "tool_call_update" : "tool_call", ...tool });
       }
+      for (const result of step.invokeSubagent?.results ?? []) {
+        if (result.conversationId && !isDeepStrictEqual(prev, step)) emit({
+          sessionUpdate: "subagent_started", subagentId: result.conversationId, toolCallId: messageId,
+          title: step.invokeSubagent.subagents?.[0]?.role || "Subagent",
+        });
+      }
       const request = step.requestedInteraction;
-      if (waiting && (request?.permission || request?.askQuestion || request?.elicitation) && !state.approvals.has(index)) {
+      if (waiting && request && !state.approvals.has(index)) {
         const ctrl = new AbortController();
         state.approvals.set(index, ctrl);
         void respond(ask, id, tool, request, ctrl.signal).then(async interaction => {
@@ -155,6 +184,11 @@ export function projectSteps(id: string, view: RecordView, state: Projection, se
         });
       }
     }
+  }
+  const next = usage(view.steps);
+  if (next && !isDeepStrictEqual(next, usage(state.steps))) {
+    emit({ ...next, size: Number(view.context?.maxContextTokens) || undefined,
+      used: Number(view.context?.estimatedTokensUsed) || next.used });
   }
   state.steps = view.steps;
 }

@@ -7,7 +7,7 @@ import { promisify } from "node:util";
 import { connect, type Backend } from "./connect.js";
 
 export const pluginName = "agents-anywhere";
-const version = "0.1.2";
+const version = "0.1.3";
 export interface PluginOptions {
   directory: string;
   agyCommand?: string;
@@ -31,7 +31,7 @@ export async function installAgySidecar(options: PluginOptions) {
   if (!options.node && process.versions.electron) throw new Error("Specify a Node runtime for the Antigravity plugin");
   const config = { command: node, args: ["sidecar.js", options.directory], restart_policy: "never" };
   if (found) {
-    if (typeof found.path !== "string" || (found.version !== version && !/^0\.(?:0\.\d+|1\.[01])$/.test(found.version))) {
+    if (typeof found.path !== "string" || (found.version !== version && !/^0\.(?:0\.\d+|1\.[012])$/.test(found.version))) {
       throw new Error("A different agents-anywhere plugin is installed. Check compatibility before updating.");
     }
     const manifest = JSON.parse(await readFile(join(found.path, "plugin.json"), "utf8"));
@@ -58,20 +58,43 @@ export async function installAgySidecar(options: PluginOptions) {
   } finally { await rm(root, { recursive: true, force: true }); }
 }
 
+const healthy = new Map<string, { signature: string; expires: number; backend: Backend }>();
+
 export async function findSidecar(directory: string): Promise<Backend | undefined> {
   const file = join(directory, "desktop.json");
   try {
     const info = await stat(file);
     if (process.getuid && (info.uid !== process.getuid() || (info.mode & 0o077))) throw new Error("Unsafe sidecar descriptor");
-    const { id, socketPath, key, pid } = JSON.parse(await readFile(file, "utf8"));
+    const { id, socketPath, key, pid, unary } = JSON.parse(await readFile(file, "utf8"));
     if (!Number.isSafeInteger(pid) || pid < 1 || !id || !socketPath || !/^[0-9a-f]{64}$/.test(key)) throw new Error("Invalid sidecar descriptor");
     process.kill(pid, 0);
+    const signature = JSON.stringify([id, pid, socketPath, key, unary]);
+    const cached = healthy.get(file);
+    if (cached?.signature === signature && cached.expires > Date.now()) return cached.backend;
+    healthy.delete(file);
     const backend = connect(id, { socketPath, key });
     try {
       await backend.call("ListProjects", {}, AbortSignal.timeout(1500));
-      return backend;
+      const invalidate = () => {
+        if (healthy.get(file)?.signature === signature) healthy.delete(file);
+      };
+      const wrapper: Backend = {
+        ...backend,
+        supportsRevert: Array.isArray(unary) && unary.includes("GetRevertPreview") && unary.includes("RevertToCascadeStep"),
+        async call(...args) {
+          try { return await backend.call(...args); }
+          catch (err) { invalidate(); throw err; }
+        },
+        async *stream(...args) {
+          try { yield* backend.stream(...args); }
+          catch (err) { if (!args[2].aborted) invalidate(); throw err; }
+        },
+      };
+      healthy.set(file, { signature, backend: wrapper, expires: Date.now() + 15000 });
+      return wrapper;
     } catch { return undefined; }
   } catch (err) {
+    healthy.delete(file);
     if (["ENOENT", "ESRCH"].includes((err as NodeJS.ErrnoException).code ?? "")) return;
     throw err;
   }

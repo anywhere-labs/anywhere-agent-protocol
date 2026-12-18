@@ -197,6 +197,7 @@ export interface AgySessionListEntry {
 }
 
 export interface AgySessionSetupResult {
+  supportsRevert?: boolean;
   sessionId?: string;
   cwd?: string;
   title?: string | null;

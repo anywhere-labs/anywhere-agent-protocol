@@ -58,7 +58,7 @@ async function main() {
   await once(server, "listening");
   const file = join(directory, "desktop.json");
   const staging = join(directory, id);
-  await writeFile(staging, JSON.stringify({ id, key, socketPath, pid: process.pid }), { mode: 0o600, flag: "wx" });
+  await writeFile(staging, JSON.stringify({ id, key, socketPath, pid: process.pid, unary }), { mode: 0o600, flag: "wx" });
   await rename(staging, file);
   const close = async () => {
     server.close();

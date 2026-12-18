@@ -21,6 +21,12 @@ class FakeBackend implements Backend {
   constructor(public kind: Backend["kind"], public id = String(kind)) {}
   calls: Method[] = [];
   commands: Payload[] = [];
+  auth = false;
+  forkIndex?: number;
+  reverted?: Payload;
+  appended?: Payload[];
+  edits = false;
+  child?: FakeBackend;
   sent?: Payload;
   closed = false;
   get exited() { return this.closed; }
@@ -32,15 +38,28 @@ class FakeBackend implements Backend {
   mode: "normal" | "approval" | "unknown" = "normal";
   async close() { this.closed = true; }
   async *stream(): AsyncIterable<Payload> { yield {}; throw new Error("dropped feed"); }
-  async call(method: Method, body: Payload = {}) {
+  async call(method: Method, body: Payload = {}): Promise<Payload> {
     assert.ok(!this.closed, "a retired process cannot be used");
     this.calls.push(method);
+    if ((body.cascadeId ?? body.conversationId) === "child" && this.child) return this.child.call(method, body);
     switch (method) {
+      case "GetAuthStatus": return { authResult: this.auth ? { hasValidAuth: true } : {} };
+      case "GetUserStatus": return { userStatus: { email: "user@example.org" } };
+      case "ForkConversation":
+        this.forkIndex = body.forkAtStepIndex;
+        return { newCascadeId: "branch" };
+      case "GetTurnDiff": return { fileDiffs: { "file:///tmp/file": { originalContents: "old", modifiedContents: "new" } } };
+      case "GetRevertPreview": return { codeEditPreviews: this.edits ? [{}] : [] };
+      case "RevertToCascadeStep":
+        this.reverted = body;
+        this.steps.splice(body.stepIndex + 1);
+        return {};
       case "GetSlashCommands":
+        if (body.cascadeConfig.plannerConfig.planModel === "MODEL_B") return { commands: [] };
         assert.equal(body.cascadeConfig.plannerConfig.planModel, "MODEL_A");
         return { commands: this.commands };
       case "GetCascadeModelConfigData":
-        return { clientModelConfigs: [{ modelOrAlias: { model: "MODEL_A" }, label: "Model A" }] };
+        return { clientModelConfigs: [{ modelOrAlias: { model: "MODEL_A" }, label: "Model A" }, { modelOrAlias: { model: "MODEL_B" }, label: "Model B" }] };
       case "ListProjects": return { projectIds: [this.project] };
       case "ReadProjects": return { projects: [
         { id: this.project, projectResources: { resources: [{ folderUri: pathToFileURL(this.workspace).href }] } },
@@ -58,7 +77,7 @@ class FakeBackend implements Backend {
         assert.equal(body.cascadeConfig.plannerConfig.planModel, "MODEL_A");
         this.steps.push(prompt);
         if (this.mode === "unknown") throw new Error("connection lost after delivery");
-        if (this.mode === "normal") this.steps.push(response);
+        if (this.mode === "normal") this.steps.push(...(this.appended ?? [response]));
         else {
           this.idle = false;
           this.steps.push({ type: "CORTEX_STEP_TYPE_GENERIC", status: "CORTEX_STEP_STATUS_WAITING",
@@ -449,6 +468,170 @@ test("commands are discovered per project, validated again, and sent as a native
     await until(adapter, "idle");
   } finally {
     await adapter.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("native auth, changing the model and a disappearing command invalidate the old catalog", async () => {
+  await exercise(async ({ first, adapter }) => {
+    const sid = { session_id: "first" };
+    const auth = async () => (await adapter.getAgents({}, {})).agents[0]!.auth;
+    assert.equal((await auth()).status, "unauthenticated");
+    first.auth = true;
+    assert.equal((await auth()).account_label, "user@example.org");
+    first.commands = [{ info: { name: "compact", type: "SLASH_COMMAND_TYPE_SYSTEM" } }];
+    await adapter.setSelections({ ...sid, values: { model: "MODEL_B" } }, {});
+    await adapter.setSelections({ ...sid, values: { model: "MODEL_A" } }, {});
+    assert.equal((await adapter.getCommands(sid, {})).commands[0]?.id, "compact");
+    await adapter.setSelections({ ...sid, values: { model: "MODEL_B" } }, {});
+    assert.deepEqual((await adapter.getCommands(sid, {})).commands, []);
+    assert.equal((await adapter.getSnapshot(sid, {})).session.capabilities.run_command.available, false);
+  });
+});
+
+test("a native checkpoint enriches the manual notice exactly once, including on replay", async () => {
+  await exercise(async ({ first, adapter }) => {
+    const sid = { session_id: "first" };
+    first.commands = [{ info: { name: "compact", type: "SLASH_COMMAND_TYPE_SYSTEM" } }];
+    await adapter.setSelections({ ...sid, values: { model: "MODEL_B" } }, {});
+    await adapter.setSelections({ ...sid, values: { model: "MODEL_A" } }, {});
+    first.appended = [{ ...response, metadata: { modelUsage: { inputTokens: "101", outputTokens: 5, cacheReadTokens: 50 } } }];
+    await adapter.send(request, {});
+    await until(adapter, "idle");
+    first.appended = [{ type: "CORTEX_STEP_TYPE_CHECKPOINT", status: done, checkpoint: { sessionSummary: "summary" },
+      metadata: { modelUsage: { inputTokens: 10, outputTokens: 4 } } }];
+    await adapter.runCommand({ ...sid, command_id: "compact" }, {});
+    const snap = await until(adapter, "idle");
+    assert.equal(snap.session.usage?.input_tokens, 161);
+    assert.equal(snap.session.usage?.output_tokens, 9);
+    for (let i = 0; i < 2; i++) {
+      if (i) await adapter.runSessionAction({ ...sid, action_id: "reload" }, {});
+      const items = (await until(adapter, "idle")).turns.at(-1)!.items;
+      assert.deepEqual(items.map(i => i.type), ["user", "notice"]);
+      assert.match(JSON.stringify(items[1]), /summary/);
+      assert.equal(items[1]?.ext?.["aap/tokens_before"], 156);
+      assert.equal(items[1]?.ext?.["aap/tokens_after"], 14);
+    }
+  });
+});
+
+test("inclusive native fork and rewind, file preview, live and replayed plan and edit", async () => {
+  await exercise(async ({ first, adapter }) => {
+    await adapter.send(request, {});
+    const original = await until(adapter, "idle");
+    const sid = { session_id: "first" };
+    const target = original.turns[0]!.id;
+    first.edits = true;
+    first.appended = [
+      { ...response, plannerResponse: { toolCalls: [{ name: "update_steps", id: "todo",
+        argumentsJson: JSON.stringify({ steps: [{ title: "Write", status: "completed" }] }) }] } },
+      { type: "CORTEX_STEP_TYPE_CODE_ACTION", status: done, codeAction: {} }, response,
+    ];
+    await adapter.send({ ...request, client_msg_id: "next" }, {});
+    for (let i = 0; i < 2; i++) {
+      if (i) await adapter.runSessionAction({ ...sid, action_id: "reload" }, {});
+      const snap = await until(adapter, "idle");
+      assert.equal(snap.turns.length, 2);
+      assert.equal(snap.turns[0]?.checkpoint?.files_restorable, true);
+      assert.ok(snap.slots.some(slot => slot.kind === "checklist"));
+      const edit = snap.turns[1]?.items.find(item => item.type === "tool" && item.kind === "edit");
+      assert.ok(edit?.type === "tool" && edit.diffs?.length && edit.locations?.length);
+    }
+    await adapter.forkSession({ ...sid, upto_turn_id: target }, {});
+    assert.equal(first.forkIndex, 1);
+    await assert.rejects(adapter.rewindSession({ ...sid, after_turn_id: null }, {}), /retained turn/);
+    await assert.rejects(adapter.rewindSession({ ...sid, after_turn_id: target, mode: "files" }, {}), /only files/);
+    first.steps.push(prompt, response);
+    await assert.rejects(adapter.rewindSession({ ...sid, after_turn_id: target }, {}), /history has changed/);
+    first.steps.splice(-2);
+    await adapter.rewindSession({ ...sid, after_turn_id: target, mode: "both" }, {});
+    assert.deepEqual(first.reverted, { cascadeId: "first", stepIndex: 1, conversationOnly: false });
+    const after = await until(adapter, "idle");
+    assert.equal(after.turns.length, 1);
+    assert.equal(after.slots.length, 0);
+    assert.notEqual(after.epoch, original.epoch);
+  });
+});
+
+test("native child prompts target only the linked child and approvals bubble to its parent", async () => {
+  await exercise(async ({ first, adapter }) => {
+    first.child = new FakeBackend("managed");
+    first.child.steps = [response];
+    first.appended = [{ type: "CORTEX_STEP_TYPE_INVOKE_SUBAGENT", status: done,
+      invokeSubagent: { results: [{ conversationId: "child" }] } }, response];
+    await adapter.send(request, {});
+    const snap = await until(adapter, "idle");
+    assert.ok(snap.turns[0]?.items.some(i => i.type === "slot_ref"));
+    const q = { session_id: "first", slot_id: "subagent:child" };
+    first.child.mode = "approval";
+    const result = await adapter.send({ ...request, ...q, client_msg_id: "child-message" }, {});
+    assert.equal(result.outcome, "started");
+    assert.equal((await until(adapter, "approval")).interactions[0]?.slot_id, q.slot_id);
+    await adapter.interrupt(q, {});
+    await wait(500);
+    const end = await adapter.getSlot(q, {});
+    assert.equal(end.slot.status, "cancelled");
+    assert.ok(end.kind === "timeline" && end.turns.at(-1)?.status === "interrupted");
+    assert.equal(first.calls.filter(method => method === "SendUserCascadeMessage").length, 2);
+    assert.equal((await until(adapter, "idle")).turns.length, 1);
+  });
+});
+
+test("native interaction variants use once-only decisions and decline invalid or missing targets", async () => {
+  const { respond } = await import("../src/native/interaction.js");
+  const answer = (req: Payload, reply: Payload = {}) => respond(async () => reply, "first",
+    { toolCallId: "id", title: "tool" }, req, new AbortController().signal);
+  const deny = { outcome: { outcome: "selected", optionId: "deny" } };
+  for (const kind of ["runCommand", "openBrowserUrl", "runExtensionCode", "executeBrowserJavascript",
+    "captureBrowserScreenshot", "clickBrowserPixel", "browserAction", "openBrowserSetup", "confirmBrowserSetup",
+    "sendCommandInput", "readUrlContent", "mcp", "approvalInteraction"]) {
+    assert.deepEqual(await answer({ [kind]: {} }, deny), { [kind]: { confirm: false } });
+  }
+  assert.deepEqual(await answer({ filePermission: { absolutePathUri: "file:///tmp/test" } }, deny),
+    { filePermission: { absolutePathUri: "file:///tmp/test", allow: false, scope: "PERMISSION_SCOPE_ONCE" } });
+  const deployTarget = { domain: "example.org" };
+  assert.deepEqual(await answer({ deploy: { deployTargetOptions: [deployTarget] } },
+    { action: "accept", content: { target: "0", subdomain: "test" } }), { deploy: { deployTarget, subdomain: "test" } });
+  assert.deepEqual(await answer({ deploy: {} }), { deploy: { cancel: true } });
+  for (const elicitation of [{ requestedSchemaJson: "{" }, { mode: "url", url: "javascript:void(0)" }, { mode: "url", url: "%" }]) {
+    assert.deepEqual(await answer({ elicitation }), { elicitation: { action: "decline" } });
+  }
+  const askQuestion = { questions: [{ question: "Choose", options: [{ id: "a", text: "A" }] }] };
+  for (const content of [{ q0: "custom" }, { q0: "a", q0_other: "custom" }]) {
+    const result = await answer({ askQuestion }, { action: "accept", content });
+    assert.equal(result?.askQuestion.responses[0].writeInResponse, "custom");
+  }
+});
+
+test("Sidecar health is cached only for the same reachable descriptor", async () => {
+  const { findSidecar } = await import("../src/native/plugin.js");
+  const { createServer } = await import("node:http");
+  const dir = await mkdtemp(join(tmpdir(), "aap-"));
+  const socketPath = process.platform === "win32" ? "\\\\.\\pipe\\aap-" + crypto.randomUUID() : join(dir, "s");
+  let probes = 0;
+  const server = createServer((req, res) => {
+    req.resume();
+    if (req.url?.endsWith("ListProjects")) probes++;
+    else res.statusCode = 502;
+    res.end("{}");
+  });
+  try {
+    await new Promise<void>(resolve => server.listen(socketPath, resolve));
+    const publish = (id: string) => writeFile(join(dir, "desktop.json"),
+      JSON.stringify({ id, pid: process.pid, socketPath, key: "1".repeat(64) }), { mode: 0o600 });
+    await publish("one");
+    const first = await findSidecar(dir);
+    assert.ok(first);
+    assert.equal(await findSidecar(dir), first);
+    assert.equal(probes, 1);
+    await assert.rejects(first.call("GetUserStatus"));
+    assert.ok(await findSidecar(dir));
+    assert.equal(probes, 2);
+    await publish("two");
+    assert.equal((await findSidecar(dir))?.id, "two");
+    assert.equal(probes, 3);
+  } finally {
+    server.close();
     await rm(dir, { recursive: true, force: true });
   }
 });

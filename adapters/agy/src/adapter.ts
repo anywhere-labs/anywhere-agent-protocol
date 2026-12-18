@@ -208,6 +208,7 @@ interface ManagedTurnAccumulator {
   /** True when this turn was triggered by `/compact` (or `compact_context`), so we emit & enrich a compaction notice. */
   isCompactTurn?: boolean;
   compactionNoticeId?: ID;
+  checkpointIds?: Map<ID, ID>;
   compactionTrigger?: "manual" | "auto";
   tokensBeforeCompact?: number;
   lastCompletedCompactionNotice?: { id: ID; seq: number; tokensBefore?: number; trigger?: "manual" | "auto" };
@@ -381,6 +382,7 @@ type LazyBrainSlotSource =
   | { kind: "timeline"; childSessionId: string; ref?: DiscoveredSubagentRef };
 
 interface ManagedSessionState {
+  supportsRevert?: boolean;
   sessionId: ID;
   appDataDir: string;
   agentPersona?: string;
@@ -768,6 +770,18 @@ export class AgyAgentAdapter implements AapHandler {
     }
   }
 
+  private async checkAuth(signal?: AbortSignal) {
+    if (this.options.spawner || this.desktopBlocked) return;
+    const worker = await this.pool.ensureWorker(this.createAppDataDirValue);
+    if (!(worker.rpc instanceof NativeRuntime)) return;
+    const result = await worker.rpc.auth(signal).catch(() => undefined);
+    if (result) {
+      this.authenticated = result.authenticated;
+      this.accountLabel = result.label;
+      this.syncAgentDescriptor();
+    }
+  }
+
   private desktopBlocked = false;
   private async checkDesktop() {
     if (this.options.spawner || this.createAppDataDirValue !== "antigravity") return;
@@ -1003,7 +1017,7 @@ export class AgyAgentAdapter implements AapHandler {
       throw mapped;
     }
   }
-  protected buildSessionCapabilities(st: { running: boolean; commands?: Command[] }) {
+  protected buildSessionCapabilities(st: { running: boolean; commands?: Command[]; supportsRevert?: boolean; transcriptFallback?: boolean }) {
     const prompt = this.init.agentCapabilities?.promptCapabilities;
     const result = buildAgyCapabilities({
       running: st.running,
@@ -1011,6 +1025,9 @@ export class AgyAgentAdapter implements AapHandler {
       supportsAudio: Boolean(prompt?.audio),
       supportsFork: this.init.agentCapabilities?.sessionCapabilities?.fork != null,
     });
+    if (!this.options.spawner && st.supportsRevert && !st.transcriptFallback) {
+      result.rewind = st.running ? cap(true, false, "turn_running") : cap(true);
+    }
     if (!this.options.spawner && !st.commands?.length) {
       result.run_command = cap(false);
     }
@@ -1170,7 +1187,7 @@ export class AgyAgentAdapter implements AapHandler {
           st.agentPersona,
           this.permissionPreset,
         ).filter(item => this.options.spawner || item.id === "model"),
-        commands: st.commands.length > 0 ? st.commands : cur.commands,
+        commands: st.commands.length > 0 || !this.options.spawner ? st.commands : cur.commands,
         actions: this.buildSessionActions(st),
         ext: {
           ...(cur.ext ?? {}),
@@ -1717,7 +1734,7 @@ export class AgyAgentAdapter implements AapHandler {
         const commands = Array.isArray(raw.availableCommands)
           ? (raw.availableCommands as AgyAvailableCommand[])
           : [];
-        st.commands = mapAgyCommands(commands);
+        st.commands = !commands.length && !this.options.spawner ? [] : mapAgyCommands(commands);
         this.persistSessionHeader(st);
         break;
       }
@@ -1725,6 +1742,8 @@ export class AgyAgentAdapter implements AapHandler {
         const prevUsed = this.engine.getSession(st.sessionId).usage?.context_used_tokens;
         const nextUsed = typeof raw.used === "number" ? Math.max(0, Math.trunc(raw.used)) : undefined;
         this.applyUsageToSession(st.sessionId, {
+          ...(typeof raw.input === "number" ? { input_tokens: raw.input } : {}),
+          ...(typeof raw.output === "number" ? { output_tokens: raw.output } : {}),
           ...(nextUsed !== undefined ? { context_used_tokens: nextUsed } : {}),
           ...(typeof raw.size === "number" && raw.size > 0
             ? { context_limit_tokens: Math.trunc(raw.size) }
@@ -1774,11 +1793,16 @@ export class AgyAgentAdapter implements AapHandler {
         const summary = extractAgyCompactionSummary(raw.summary ?? raw.detail ?? raw.content);
 
         // Reuse an active in-progress notice when updating it, but allocate a fresh id if the previous one settled.
-        let noticeId = acc.compactionNoticeId;
+        const checkpoint = nativeMessageId(raw);
+        let noticeId = checkpoint ? acc.checkpointIds?.get(checkpoint) : acc.compactionNoticeId;
+        if (checkpoint && !noticeId && !acc.checkpointIds?.size) {
+          noticeId = acc.isCompactTurn ? `cmp_${acc.turnId}` : acc.compactionNoticeId;
+        }
         if (!noticeId) {
           const existingBase = this.engine.getItem(st.sessionId, acc.turnId, `cmp_${acc.turnId}`, slotId);
           noticeId = existingBase ? `cmp_${acc.turnId}_${this.engine.allocateItemSeq(st.sessionId, acc.turnId, slotId)}` : `cmp_${acc.turnId}`;
         }
+        if (checkpoint) (acc.checkpointIds ??= new Map()).set(checkpoint, noticeId);
         const existing = this.engine.getItem(st.sessionId, acc.turnId, noticeId, slotId);
         const seq = existing?.seq ?? this.engine.allocateItemSeq(st.sessionId, acc.turnId, slotId);
         const title = compactionTitleForStatus(status, raw.title);
@@ -1839,6 +1863,7 @@ export class AgyAgentAdapter implements AapHandler {
     const part = agyBlockToAapPart(block);
     if (!part) return;
     const nativeId = nativeMessageId(raw);
+    if (slotId && st.subagentTurns.get(slotId)?.pendingLiveUserEchoItemIds.shift()) return;
     if (!slotId) {
       if (this.swallowLiveEcho(st, nativeId)) return;
       const current = st.activeTurn;
@@ -2131,6 +2156,7 @@ export class AgyAgentAdapter implements AapHandler {
     if (!subId || subId === st.sessionId) return;
 
     this.subagentParentMap.set(subId, st.sessionId);
+    this.childIds.add(subId);
     const stateObj = isRecord(raw.state) ? raw.state : undefined;
     const stateStatus = stateObj && typeof stateObj.status === "string" ? stateObj.status : undefined;
     const explicitStatus = typeof raw.status === "string" ? raw.status : undefined;
@@ -2152,11 +2178,12 @@ export class AgyAgentAdapter implements AapHandler {
 
     const slotId = this.slotIdForChild(subId);
     const existing = this.engine.getSnapshot(st.sessionId, 0).slots.find((s) => s.id === slotId);
+    if (raw.controllable) st.hydratedBrainSlots.add(slotId);
     const title =
       typeof raw.title === "string" && raw.title.trim()
         ? raw.title.trim()
         : existing?.title ?? `Subagent ${subId.slice(0, 8)}`;
-    const parentTurnId = st.activeTurn?.turnId ?? existing?.parent_turn_id;
+    const parentTurnId = existing?.parent_turn_id ?? st.activeTurn?.turnId;
     const parentItemId = typeof raw.toolCallId === "string" ? raw.toolCallId : existing?.parent_item_id;
 
     this.engine.upsertTimelineSlot(st.sessionId, {
@@ -2168,9 +2195,11 @@ export class AgyAgentAdapter implements AapHandler {
       ...(summary ? { summary } : {}),
       ...(parentTurnId ? { parent_turn_id: parentTurnId } : {}),
       ...(parentItemId ? { parent_item_id: parentItemId } : {}),
+      ...(raw.controllable ? { capabilities: { send: cap(true, status !== "running"), interrupt: cap(true, status === "running") } } : {}),
       updated_at: new Date().toISOString(),
     });
-    this.ensureSlotRef(st, slotId, title, "subagent");
+    if (parentTurnId) this.ensureSlotRefOnTurn(st, parentTurnId, slotId, title, "subagent");
+    else this.ensureSlotRef(st, slotId, title, "subagent");
 
     if (status !== "running") {
       this.flushPendingDeltas(st.sessionId, slotId);
@@ -2376,7 +2405,7 @@ export class AgyAgentAdapter implements AapHandler {
       }
       this.applySetup(st, loaded);
       const transcriptMeta = await this.readTranscriptMetadataFallback(st).catch(() => null);
-      this.reconcileCompactionsFromTranscript(st, transcriptMeta, preservedUpdatedAt);
+      if (this.options.spawner) this.reconcileCompactionsFromTranscript(st, transcriptMeta, preservedUpdatedAt);
       await this.restoreModelFromTranscript(st, transcriptMeta?.lastModel);
       this.engine.updateSession(sessionId, (cur) => ({
         ...cur,
@@ -2500,6 +2529,7 @@ export class AgyAgentAdapter implements AapHandler {
   }
 
   protected applySetup(st: ManagedSessionState, res: AgySessionSetupResult): void {
+    st.supportsRevert = res.supportsRevert;
     if (typeof res.cwd === "string" && res.cwd.trim()) st.cwd = tryCanonicalizeCwd(res.cwd);
 
     const annotation = readAnnotationSync(this.geminiDir, st.appDataDir, st.sessionId);
@@ -2512,7 +2542,7 @@ export class AgyAgentAdapter implements AapHandler {
     if (res.modes) st.legacyModes = res.modes;
     if (res.availableCommands && res.availableCommands.length > 0) {
       st.commands = mapAgyCommands(res.availableCommands);
-    }
+    } else if (!this.options.spawner) st.commands = [];
 
     // Older builds expose `models` without `configOptions`; synthesize the model picker.
     const hasModelOption = st.configOptions.some((opt) => (opt.configId ?? opt.id) === "model");
@@ -2750,11 +2780,13 @@ export class AgyAgentAdapter implements AapHandler {
 
   async getAgents(_params: Record<string, never>, _ctx: CallOptions): Promise<{ agents: AgentDescriptor[] }> {
     await this.checkDesktop();
+    await this.checkAuth(_ctx.signal);
     return { agents: this.engine.getAgents() };
   }
 
   async *watchAgents(_params: Record<string, never>, ctx: CallOptions): AsyncIterable<AgentsWatchEvent> {
     await this.checkDesktop();
+    await this.checkAuth(ctx.signal);
     yield* this.engine.watchAgents(ctx.signal);
   }
 
@@ -2969,6 +3001,7 @@ export class AgyAgentAdapter implements AapHandler {
       ...(agentPersona ? { agentPersona } : {}),
       hydrated: true,
     });
+    st.supportsRevert = setup.supportsRevert;
     if (setup.configOptions && setup.configOptions.length > 0) st.configOptions = [...setup.configOptions];
     if (setup.modes) st.legacyModes = setup.modes;
     this.rememberModelCatalog(setup.models?.availableModels ?? []);
@@ -3075,7 +3108,7 @@ export class AgyAgentAdapter implements AapHandler {
     params: { session_id: ID; upto_turn_id?: ID; title?: string },
     ctx: CallOptions,
   ): Promise<{ session: Session }> {
-    if (params.upto_turn_id) {
+    if (params.upto_turn_id && this.options.spawner) {
       throw new AapError(
         "unsupported_capability",
         "Antigravity can only fork a conversation at the latest turn, not at an arbitrary turn",
@@ -3087,7 +3120,9 @@ export class AgyAgentAdapter implements AapHandler {
     const res = await this.rpcRequest<{ sessionId?: string }>(
       worker,
       "session/fork",
-      { sessionId: st.sessionId, cwd: st.cwd },
+      { sessionId: st.sessionId, cwd: st.cwd, ...(params.upto_turn_id ? {
+        target: { id: params.upto_turn_id, turns: this.engine.getTurns(st.sessionId) },
+      } : {}) },
       ctx.signal,
     );
     const newId = typeof res?.sessionId === "string" ? res.sessionId.trim() : "";
@@ -3113,7 +3148,22 @@ export class AgyAgentAdapter implements AapHandler {
     _params: { session_id: ID; after_turn_id: ID | null; mode?: "conversation" | "files" | "both" },
     _ctx: CallOptions,
   ): Promise<{ epoch: string }> {
-    throw new AapError("unsupported_capability", "Antigravity does not expose conversation rewind");
+    if (this.options.spawner || !_params.after_turn_id || _params.mode === "files") {
+      throw new AapError("unsupported_capability", "Antigravity requires a retained turn and cannot rewind only files");
+    }
+    const st = await this.ensureHydrated(_params.session_id, _ctx.signal);
+    if (st.running || this.engine.getQueued(st.sessionId).length) throw new AapError("busy", "Finish pending tasks first");
+    const worker = await this.pool.ensureWorker(st.appDataDir, st.agentPersona);
+    if (!(worker.rpc instanceof NativeRuntime)) throw new AapError("unsupported_capability", "Native rewind unavailable");
+    await worker.rpc.rewind(st.sessionId, this.engine.getTurns(st.sessionId), _params.after_turn_id, _params.mode === "both", _ctx.signal);
+    st.hydrated = false;
+    st.lastContextUsedTokens = undefined;
+    st.hydratedBrainSlots.clear();
+    st.lazyBrainSlots.clear();
+    this.engine.updateSession(st.sessionId, session => ({ ...session, usage: undefined }));
+    for (const slot of this.engine.getSlots(st.sessionId)) this.engine.deleteSlot(st.sessionId, slot.id);
+    await this.ensureHydrated(st.sessionId, _ctx.signal);
+    return { epoch: this.engine.getSnapshot(st.sessionId).epoch };
   }
 
   async runSessionAction(
@@ -3573,7 +3623,24 @@ export class AgyAgentAdapter implements AapHandler {
     signal: AbortSignal | undefined,
   ): Promise<SendResult> {
     if (params.slot_id) {
-      throw new AapError("unsupported_capability", "Antigravity subagent slots do not accept input");
+      const child = params.slot_id.slice("subagent:".length);
+      if (this.options.spawner || this.subagentParentMap.get(child) !== st.sessionId || this.slotIdForChild(child) !== params.slot_id ||
+          params.command || (params.delivery && params.delivery !== "auto")) {
+        throw new AapError("unsupported_capability", "This subagent does not accept this input");
+      }
+      const worker = await this.pool.ensureWorker(st.appDataDir, st.agentPersona);
+      if (!(worker.rpc instanceof NativeRuntime)) throw new AapError("unsupported_capability", "Native subagent unavailable");
+      const blocks = await aapPartsToAgyPrompt(params.parts, undefined, this.promptEncodingOptions());
+      await worker.rpc.child(st.sessionId, child, blocks, signal);
+      const acc = this.ensureTurnAccumulator(st, params.slot_id);
+      const itemId = "usr_" + randomUUID();
+      this.engine.upsertItem(st.sessionId, acc.turnId, {
+        id: itemId, seq: this.engine.allocateItemSeq(st.sessionId, acc.turnId, params.slot_id),
+        type: "user", parts: params.parts, client_msg_id: params.client_msg_id,
+      }, { slotId: params.slot_id });
+      acc.pendingLiveUserEchoItemIds.push(itemId);
+      this.handleSubagentUpdate(st, { subagentId: child, controllable: true }, "subagent_started");
+      return { outcome: "started", turn_id: acc.turnId, item_id: itemId };
     }
     const input: DispatchSendInput = {
       session_id: st.sessionId,
@@ -3688,57 +3755,62 @@ export class AgyAgentAdapter implements AapHandler {
     const native = worker.rpc instanceof NativeRuntime ? worker.rpc : undefined;
     const blocks = await aapPartsToAgyPrompt(input.parts, native ? undefined : input.command, this.promptEncodingOptions());
     if (native) await native.prepare(st.sessionId, _signal, input.command);
-    const seq = this.engine.allocateTurnSeq(st.sessionId);
-    const turnId = `turn_${seq}`;
-    const now = new Date().toISOString();
-    this.engine.upsertTurn(st.sessionId, { id: turnId, seq, status: "running", started_at: now, items: [] });
-    const itemSeq = this.engine.allocateItemSeq(st.sessionId, turnId);
-    const userItemId = `usr_${randomUUID()}`;
-    this.engine.upsertItem(st.sessionId, turnId, {
-      id: userItemId,
-      seq: itemSeq,
-      type: "user",
-      client_msg_id: input.client_msg_id,
-      ...(input.command ? { command: input.command } : {}),
-      parts: input.parts,
-    });
+    try {
+      const seq = this.engine.allocateTurnSeq(st.sessionId);
+      const turnId = `turn_${seq}`;
+      const now = new Date().toISOString();
+      this.engine.upsertTurn(st.sessionId, { id: turnId, seq, status: "running", started_at: now, items: [] });
+      const itemSeq = this.engine.allocateItemSeq(st.sessionId, turnId);
+      const userItemId = `usr_${randomUUID()}`;
+      this.engine.upsertItem(st.sessionId, turnId, {
+        id: userItemId,
+        seq: itemSeq,
+        type: "user",
+        client_msg_id: input.client_msg_id,
+        ...(input.command ? { command: input.command } : {}),
+        parts: input.parts,
+      });
 
-    const isCompact = isCompactCommandInput(input);
-    const startedAtMs = Date.now();
-    this.syncTranscriptTailBaseline(st);
+      const isCompact = isCompactCommandInput(input);
+      const startedAtMs = Date.now();
+      this.syncTranscriptTailBaseline(st);
 
-    const acc = this.newAccumulator(turnId);
-    acc.activeUserItemId = userItemId;
-    acc.pendingLiveUserEchoItemIds.push(userItemId);
-    acc.startedAtMs = startedAtMs;
-    if (isCompact) {
-      this.openManualCompactionNotice(st, acc);
+      const acc = this.newAccumulator(turnId);
+      acc.activeUserItemId = userItemId;
+      acc.pendingLiveUserEchoItemIds.push(userItemId);
+      acc.startedAtMs = startedAtMs;
+      if (isCompact) {
+        this.openManualCompactionNotice(st, acc);
+      }
+      st.activeTurn = acc;
+      const promptKey = `prompt_${randomUUID()}`;
+      st.activePrompts.add(promptKey);
+      st.running = true;
+      if (!native) this.startLiveCompactionWatcher(st);
+      this.persistSessionHeader(st, undefined, "running");
+
+      void worker.rpc.request<AgyPromptResult>("session/prompt", { sessionId: st.sessionId, prompt: blocks }).then(
+        (res) => {
+          try {
+            this.settlePrompt(st, turnId, promptKey, res);
+          } catch {
+            // Never let a settled prompt tear down the notification pipeline.
+          }
+        },
+        (err: unknown) => {
+          try {
+            this.failPrompt(st, turnId, promptKey, err);
+          } catch {
+            // Same: keep the session reachable even if bookkeeping fails.
+          }
+        },
+      );
+
+      return { outcome: "started", turn_id: turnId, item_id: userItemId };
+    } catch (err) {
+      native?.releasePrepared(st.sessionId);
+      throw err;
     }
-    st.activeTurn = acc;
-    const promptKey = `prompt_${randomUUID()}`;
-    st.activePrompts.add(promptKey);
-    st.running = true;
-    this.startLiveCompactionWatcher(st);
-    this.persistSessionHeader(st, undefined, "running");
-
-    void worker.rpc.request<AgyPromptResult>("session/prompt", { sessionId: st.sessionId, prompt: blocks }).then(
-      (res) => {
-        try {
-          this.settlePrompt(st, turnId, promptKey, res);
-        } catch {
-          // Never let a settled prompt tear down the notification pipeline.
-        }
-      },
-      (err: unknown) => {
-        try {
-          this.failPrompt(st, turnId, promptKey, err);
-        } catch {
-          // Same: keep the session reachable even if bookkeeping fails.
-        }
-      },
-    );
-
-    return { outcome: "started", turn_id: turnId, item_id: userItemId };
   }
 
   protected settlePrompt(
@@ -3970,7 +4042,9 @@ export class AgyAgentAdapter implements AapHandler {
     opts?: { turnId?: ID; retryOnce?: boolean },
   ): Promise<void> {
     if (this.closed || this.managedSessions.get(st.sessionId) !== st) return;
-    if (st.liveCompactionPollInFlight && !opts?.turnId) return;
+    // Native trajectories already carry CHECKPOINT. Reading the transcript as
+    // well can append the same notice a second time after the RPC completes.
+    if (!this.options.spawner || (st.liveCompactionPollInFlight && !opts?.turnId)) return;
     const targetTurnId = opts?.turnId ?? st.activeTurn?.turnId;
     if (!targetTurnId) return;
 
@@ -4213,6 +4287,14 @@ export class AgyAgentAdapter implements AapHandler {
   async interrupt(params: { session_id: ID; slot_id?: ID }, ctx: CallOptions): Promise<{ ok: true }> {
     const st = await this.ensureHydrated(params.session_id, ctx.signal);
     if (params.slot_id) {
+      const child = params.slot_id.slice("subagent:".length);
+      if (!this.options.spawner && params.slot_id === this.slotIdForChild(child) && this.subagentParentMap.get(child) === st.sessionId) {
+        const worker = await this.pool.ensureWorker(st.appDataDir, st.agentPersona);
+        if (worker.rpc instanceof NativeRuntime) {
+          await worker.rpc.child(st.sessionId, child, undefined, ctx.signal);
+          return { ok: true };
+        }
+      }
       throw new AapError(
         "unsupported_capability",
         "Antigravity can only interrupt the whole session, not an individual subagent slot",
@@ -4399,7 +4481,15 @@ export class AgyAgentAdapter implements AapHandler {
   protected handleWorkerNotification(_worker: AgyWorkerInstance, method: string, params: unknown): void {
     if (method.startsWith("native/") && isRecord(params) && typeof params.sessionId === "string") {
       const st = this.managedSessions.get(params.sessionId);
-      if (!st || st.activePrompts.size) return;
+      if (!st) return;
+      if (method === "native/checkpoint") {
+        const turns = this.engine.getTurns(st.sessionId);
+        const i = turns.findIndex(t => t.items.some(it => it.stable_id === params.next));
+        const turn = turns[i - 1];
+        if (turn) this.engine.upsertTurn(st.sessionId, { ...turn, checkpoint: { files_restorable: true } });
+        return;
+      }
+      if (st.activePrompts.size) return;
       if (method === "native/start") {
         st.running = true;
         this.persistSessionHeader(st, undefined, "running");

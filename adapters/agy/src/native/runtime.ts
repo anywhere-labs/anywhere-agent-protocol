@@ -1,3 +1,6 @@
+import { ChildTimelines } from "./children.js";
+import { boundary } from "./history.js";
+import type { Turn } from "@anywhere-labs/aap";
 import { commandItems, commandList, commands } from "./commands.js";
 import { launchHub } from "./hub.js";
 import { randomUUID } from "node:crypto";
@@ -24,6 +27,7 @@ interface Session extends Projection {
   watching?: AbortController;
 
   reserved?: Lease;
+  editing?: boolean;
   command?: Payload[];
   observers: number;
   refreshing?: Promise<void>;
@@ -52,6 +56,7 @@ export class NativeRuntime {
   private readonly stop = new AbortController();
   private readonly handoff: Handoff;
   private readonly sessions = new Map<string, Session>();
+  private readonly children: ChildTimelines;
   private readonly listeners = new Set<AgyNotificationHandler>();
   private readonly closing = new Set<(reason?: string) => void>();
   private ask: AgyRequestHandler = async () => ({});
@@ -74,6 +79,8 @@ export class NativeRuntime {
       },
       idleMs: native.idleMs,
     });
+    this.children = new ChildTimelines(this.handoff, this.stop.signal,
+      params => this.emit("session/update", params), (...args) => this.ask(...args));
   }
 
   onClose(fn: (reason?: string) => void) { this.closing.add(fn); return () => { this.closing.delete(fn); }; }
@@ -95,6 +102,7 @@ export class NativeRuntime {
     state?.watching?.abort();
     state?.reserved?.release();
     state?.approvals.forEach(ctrl => ctrl.abort());
+    this.children.forget(id);
     this.sessions.delete(id);
   }
   private session(id: string): Session {
@@ -107,6 +115,16 @@ export class NativeRuntime {
   }
 
   canCreate() { return this.handoff.canCreate(); }
+
+  async auth(signal?: AbortSignal) {
+    return this.handoff.inspect(async server => {
+      const { authResult } = await server.call("GetAuthStatus", {}, signal);
+      if (!authResult?.hasValidAuth) return { authenticated: false };
+      const { userStatus } = await server.call("GetUserStatus", {}, signal).catch(() => ({ userStatus: undefined }));
+      const label = userStatus?.email || userStatus?.name;
+      return { authenticated: true, label: typeof label === "string" ? label : undefined };
+    });
+  }
 
   async catalog(signal?: AbortSignal) {
     return this.handoff.inspect(server => models(server, signal, true));
@@ -152,13 +170,48 @@ export class NativeRuntime {
       return cascadeId as string;
     });
     this.session(id).catalog = catalog;
-    return { ...setup(id, catalog), availableCommands };
+    return { ...setup(id, catalog), availableCommands, supportsRevert: this.handoff.owner(id)?.supportsRevert !== false };
   }
 
-  private update(id: string, state: Session, server: Backend, view: RecordView) {
+  private async update(id: string, state: Session, server: Backend, view: RecordView) {
+    // GetTurnDiff aggregates a whole turn. Attach it once even when a model
+    // uses several edit tools for the same file.
+    let previousEdit: number | undefined;
+    for (const [index, step] of view.steps.entries()) {
+      if (step.userInput) previousEdit = undefined;
+      if (step.codeAction && step.status?.endsWith("_DONE") && !isDeepStrictEqual(state.steps[index], step)) {
+        const diff = await server.call("GetTurnDiff", { conversationId: id, stepIndex: index }, AbortSignal.timeout(3000))
+          .catch(() => undefined);
+        const edits = Object.entries<Payload>(diff?.fileDiffs ?? {}).flatMap(([uri, file]) => {
+          const path = localFolder(uri);
+          return path ? [{ type: "diff", path, oldText: file.originalContents ?? "", newText: file.modifiedContents ?? "" }] : [];
+        });
+        const changes = edits.filter(edit => previousEdit === undefined ||
+          !state.diffs?.get(previousEdit)?.some(old => isDeepStrictEqual(old, edit)));
+        if (changes.length) (state.diffs ??= new Map()).set(index, changes);
+      }
+      if (state.diffs?.has(index)) previousEdit = index;
+    }
     projectSteps(id, view, state, server, update => this.emit("session/update", { sessionId: id, update }),
       this.ask);
     state.wasRunning = !view.idle;
+    if (server.supportsRevert !== false && view.idle && view.steps.some(s => s.codeAction)) {
+      const starts = view.steps.flatMap((s, i) => s.userInput ? [i] : []);
+      for (const index of starts.slice(1).reverse()) {
+        if (!view.steps.slice(index).some(s => s.codeAction)) continue;
+        const result = await server.call("GetRevertPreview", { cascadeId: id, stepIndex: index - 1 },
+          AbortSignal.timeout(2000)).catch(() => undefined);
+        if (result?.codeEditPreviews?.length) this.emit("native/checkpoint", {
+          sessionId: id, next: view.track + ":" + index,
+        });
+        break;
+      }
+    }
+    await this.children.update(id, server, view);
+  }
+
+  child(id: string, child: string, blocks?: AgyContentBlock[], signal?: AbortSignal) {
+    return this.children.control(id, child, this.session(id).catalog.currentModelId, blocks, signal);
   }
 
   private async load(id: string, replay: boolean, signal?: AbortSignal) {
@@ -171,12 +224,14 @@ export class NativeRuntime {
       const availableCommands = commandList(await commands(lease.backend, id, lease.view.project, state.catalog.currentModelId, signal));
       if (replay) {
         state.steps = [];
-        this.update(id, state, lease.backend, lease.view);
+        state.diffs?.clear();
+        this.children.forget(id);
+        await this.update(id, state, lease.backend, lease.view);
       } else { state.steps = lease.view.steps; state.wasRunning = !lease.view.idle; }
       if (!lease.view.idle && !state.active) {
         setImmediate(() => this.watchExternal(id));
       }
-      return { ...setup(id, state.catalog), availableCommands, active: !lease.view.idle, ...outcome(lease.view) };
+      return { ...setup(id, state.catalog), availableCommands, supportsRevert: lease.backend.supportsRevert !== false, active: !lease.view.idle, ...outcome(lease.view) };
     } finally { lease.release(lease.view); }
   }
 
@@ -190,12 +245,45 @@ export class NativeRuntime {
     } finally { lease.release(lease.view); }
   }
 
-  private async fork(id: string, signal?: AbortSignal) {
+  async rewind(id: string, turns: Turn[], target: string, files: boolean, signal?: AbortSignal) {
+    const state = this.session(id);
+    if (state.editing || state.refreshing || state.active || state.reserved || this.children.busy(id)) {
+      throw new AapError("busy", "Finish the current task first");
+    }
+    state.editing = true;
+    try { await this.revert(id, state, turns, target, files, signal); }
+    finally {
+      state.editing = false;
+      if (state.observers) this.watchExternal(id);
+    }
+  }
+
+  private async revert(id: string, state: Session, turns: Turn[], target: string, files: boolean, signal?: AbortSignal) {
+    state.watching?.abort();
+    const lease = await this.handoff.acquire(id, signal);
+    try {
+      if (lease.backend.supportsRevert === false) throw new AapError("unsupported_capability", "Update the Antigravity Sidecar before rewinding");
+      const index = boundary(turns, target, lease.view);
+      if (index === lease.view.steps.length - 1) return;
+      const request = { cascadeId: id, stepIndex: index };
+      if (files) {
+        const preview = await lease.backend.call("GetRevertPreview", request, signal);
+        if (!preview.codeEditPreviews?.length) throw new AapError("unsupported_capability", "No restorable file changes at this turn");
+      }
+      await lease.backend.call("RevertToCascadeStep", { ...request, conversationOnly: !files }, signal);
+      const result = await readView(lease.backend, id);
+      lease.release(result);
+      if (!result.idle || result.steps.length !== index + 1) throw new AapError("busy", "Check the updated Antigravity history");
+      state.steps = result.steps;
+    } finally { lease.release(); }
+  }
+
+  private async fork(id: string, signal?: AbortSignal, target?: { turns: Turn[]; id: string }) {
     const lease = await this.handoff.acquire(id, signal);
     try {
       if (!lease.view.idle || !lease.view.steps.length) throw new AapError("busy", "A completed turn is required to fork");
       const { newCascadeId } = await lease.backend.call("ForkConversation", {
-        sourceCascadeId: id, forkAtStepIndex: lease.view.steps.length - 1,
+        sourceCascadeId: id, forkAtStepIndex: target ? boundary(target.turns, target.id, lease.view) : lease.view.steps.length - 1,
       }, signal);
       return { sessionId: newCascadeId };
     } finally { lease.release(lease.view); }
@@ -212,7 +300,7 @@ export class NativeRuntime {
    * start a server just to refresh an already hydrated, idle conversation. */
   async refresh(id: string, signal?: AbortSignal) {
     const state = this.sessions.get(id);
-    if (!state || state.active || state.reserved || state.watching || !this.handoff.canObserveDesktop(id)) return;
+    if (!state || state.editing || state.active || state.reserved || state.watching || !this.handoff.canObserveDesktop(id)) return;
     return state.refreshing ??= (async () => {
       const current = await this.handoff.current();
       if (current?.kind !== "desktop" || state.active || state.reserved) return;
@@ -221,10 +309,10 @@ export class NativeRuntime {
         if (state.active || state.reserved || !changed(state, lease.view)) return;
         if (!lease.view.idle) {
           this.emit("native/start", { sessionId: id });
-          this.update(id, state, lease.backend, lease.view);
+          await this.update(id, state, lease.backend, lease.view);
           this.watchExternal(id);
         } else {
-          this.update(id, state, lease.backend, lease.view);
+          await this.update(id, state, lease.backend, lease.view);
           this.emit("native/end", { sessionId: id, ...outcome(lease.view) });
         }
       } finally { lease.release(lease.view); }
@@ -234,32 +322,43 @@ export class NativeRuntime {
   async prepare(id: string, signal?: AbortSignal, command?: CommandInvocation) {
     const state = this.session(id);
     if (state.refreshing) await state.refreshing;
-    if (state.active || state.reserved || state.wasRunning) throw new AapError("busy", "Antigravity is processing this conversation");
+    if (state.editing || state.active || state.reserved || state.wasRunning) throw new AapError("busy", "Antigravity is processing this conversation");
     state.watching?.abort();
     const lease = await this.handoff.acquire(id, signal);
-    if (!lease.view.idle || state.active || state.reserved) {
+    if (!lease.view.idle || state.editing || state.active || state.reserved) {
       lease.release(lease.view);
       throw new AapError("busy", "Wait for the current Antigravity turn");
     }
-    if (changed(state, lease.view)) {
-      this.update(id, state, lease.backend, lease.view);
-      this.emit("native/end", { sessionId: id, ...outcome(lease.view) });
-    }
     state.reserved = lease;
     try {
+      if (changed(state, lease.view)) {
+        await this.update(id, state, lease.backend, lease.view);
+        this.emit("native/end", { sessionId: id, ...outcome(lease.view) });
+      }
       // A previous command catalog may belong to a retired backend or another model.
       if (command) state.command = commandItems(
         await commands(lease.backend, id, lease.view.project, state.catalog.currentModelId, signal), command);
     } catch (err) {
-      state.reserved = undefined;
-      lease.release(lease.view);
+      this.releasePrepared(id);
       throw err;
     }
   }
 
+  releasePrepared(id: string) {
+    const state = this.sessions.get(id);
+    if (!state) return;
+    state.reserved?.release(state.reserved.view);
+    state.reserved = undefined;
+    state.command = undefined;
+    if (state.observers) this.watchExternal(id);
+  }
+
   private async send(id: string, blocks: AgyContentBlock[]) {
     const state = this.session(id);
-    const body = message(id, blocks, state.catalog.currentModelId);
+    const body = (() => {
+      try { return message(id, blocks, state.catalog.currentModelId); }
+      catch (err) { this.releasePrepared(id); throw err; }
+    })();
     if (state.command) {
       body.items.unshift(...state.command);
       state.command = undefined;
@@ -298,8 +397,15 @@ export class NativeRuntime {
     let wake: (() => void) | undefined;
     const backend = lease.backend;
     void (async () => {
-      for await (const _ of backend.stream("StreamAgentStateUpdates",
-        { conversationId: id, subscriberId: randomUUID() }, signal)) wake?.();
+      for await (const event of backend.stream("StreamAgentStateUpdates",
+        { conversationId: id, subscriberId: randomUUID() }, signal)) {
+        const window = event.update?.contextWindowUsage;
+        if (window && !signal.aborted) this.emit("session/update", { sessionId: id, update: {
+          sessionUpdate: "usage_update", used: Number(window.estimatedTokensUsed) || undefined,
+          size: Number(window.maxContextTokens) || undefined,
+        } });
+        wake?.();
+      }
     })().catch(() => wake?.());
     const start = Date.now();
     let seen = previous < 0;
@@ -317,7 +423,7 @@ export class NativeRuntime {
           continue;
         }
         lease.observe(view);
-        this.update(id, state, backend, view);
+        await this.update(id, state, backend, view);
         if (!view.idle || view.steps.length > previous) seen = true;
         if (seen && view.idle) return view;
         if (!seen && Date.now() - start > 15_000) throw new Error("Antigravity delivery could not be confirmed");
@@ -340,7 +446,7 @@ export class NativeRuntime {
 
   private watchExternal(id: string) {
     const state = this.sessions.get(id);
-    if (!state || state.active || state.reserved || state.watching || this.isClosed) return;
+    if (!state || state.editing || state.active || state.reserved || state.watching || this.isClosed) return;
     const ctrl = new AbortController();
     state.watching = ctrl;
     void (async () => {
@@ -363,7 +469,7 @@ export class NativeRuntime {
             const lease = await this.handoff.acquire(id, ctrl.signal);
             if (ctrl.signal.aborted || state.reserved || state.active) { lease.release(lease.view); return; }
             this.emit("native/start", { sessionId: id });
-            this.update(id, state, lease.backend, lease.view);
+            await this.update(id, state, lease.backend, lease.view);
             const work = this.monitor(id, state, lease, -1).then(final => {
               lease.release(final);
               return outcome(final);
@@ -405,7 +511,7 @@ export class NativeRuntime {
         loadSession: true, promptCapabilities: { image: true },
         sessionCapabilities: { load: {}, list: {}, resume: {}, close: {}, fork: {} },
       } } as T;
-      case "session/fork": return await this.fork(id, signal) as T;
+      case "session/fork": return await this.fork(id, signal, params.target) as T;
       case "session/new": return await this.create(params.cwd, signal) as T;
       case "session/load":
       case "session/resume": return await this.load(id, method === "session/load", signal) as T;
@@ -417,8 +523,13 @@ export class NativeRuntime {
         if (params.configId !== "model" || !state.catalog.availableModels?.some(m => m.modelId === params.value)) {
           throw new AapError("invalid_argument", "Unknown native Antigravity selection");
         }
-        state.catalog.currentModelId = params.value;
-        return setup(id, state.catalog) as T;
+        const lease = await this.handoff.acquire(id, signal);
+        try {
+          const availableCommands = commandList(await commands(lease.backend, id, lease.view.project, params.value, signal));
+          state.catalog.currentModelId = params.value;
+          this.emit("session/update", { sessionId: id, update: { sessionUpdate: "available_commands_update", availableCommands } });
+          return { ...setup(id, state.catalog), availableCommands } as T;
+        } finally { lease.release(lease.view); }
       }
       default: throw new AapError("unsupported_capability", "Unsupported native Antigravity operation: " + method);
     }

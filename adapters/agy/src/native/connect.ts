@@ -2,6 +2,7 @@ import { request, type IncomingMessage } from "node:http";
 
 export const service = "/exa.language_server_pb.LanguageServerService/";
 export const unary = [
+  "GetAuthStatus", "GetUserStatus", "GetRevertPreview", "RevertToCascadeStep", "GetTurnDiff",
   "GetSlashCommands", "ListProjects", "ReadProjects", "CreateProject", "GetCascadeModelConfigData",
   "GetAllCascadeTrajectories", "GetConversationMetadata", "GetCascadeTrajectory",
   "WaitForConversationFullyIdle", "StartCascade", "SendUserCascadeMessage",
@@ -12,6 +13,7 @@ export type Feed = "StreamAgentStateUpdates" | "JetboxSubscribeToSummaries";
 export type Payload = Record<string, any>;
 export interface Backend {
   readonly id: string;
+  readonly supportsRevert?: boolean;
   readonly exited?: boolean;
   readonly kind: "managed" | "desktop";
   call(method: Method, body?: Payload, signal?: AbortSignal): Promise<Payload>;
