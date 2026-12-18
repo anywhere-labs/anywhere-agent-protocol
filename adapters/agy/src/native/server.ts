@@ -1,3 +1,4 @@
+import { childCloser } from "./process.js";
 import { installedVersion } from "./version.js";
 import { spawn, execFile } from "node:child_process";
 import { randomBytes, randomUUID } from "node:crypto";
@@ -26,7 +27,10 @@ export interface NativeOptions {
 export async function desktopRunning() {
   const win = process.platform === "win32";
   const { stdout } = await promisify(execFile)(win ? "tasklist" : "ps",
-    win ? ["/FO", "CSV", "/NH"] : ["-A", "-o", "comm="], { windowsHide: true, timeout: 5000, maxBuffer: 4 << 20 });
+    win ? ["/FO", "CSV", "/NH"] : ["-A", "-o", "comm="], { windowsHide: true, timeout: 5000, maxBuffer: 4 << 20 })
+    .catch(() => ({ stdout: "" }));
+  // If process inspection fails, never infer that shared data is safe to write.
+  if (!stdout.trim()) return true;
   return stdout.split(/\r?\n/).some(line => win
     ? /^"Antigravity\.exe"/i.test(line)
     : /(?:^|\/)antigravity$/i.test(line.trim()));
@@ -56,17 +60,12 @@ export async function launch(options: NativeOptions, appDataDir: string, root: s
     await installedVersion(executable);
   if (!version) throw new Error("Cannot read the installed Antigravity version. Specify native.serverVersion or AGY_SERVER_VERSION.");
   args.push("--override_ide_version", version);
-  if (resolve(root) !== join(homedir(), ".gemini")) args.push("--gemini_dir", root);
+  if (resolve(root) !== resolve(env?.HOME ?? env?.USERPROFILE ?? homedir(), ".gemini")) args.push("--gemini_dir", root);
   const child = spawn(executable, args, {
     env: { ...sanitizeChildEnv(process.env, env), ANTIGRAVITY_SERVER_CSRF_TOKEN: csrf, AGY_REQUIRE_AUTHENTICATED_UI_BOOTSTRAP: "1" },
     cwd, windowsHide: true, stdio: ["ignore", "pipe", "pipe"],
   });
-  const exited = new Promise<void>(done => child.once("close", () => done()));
-  const close = async () => {
-    if (child.exitCode === null && !child.signalCode) child.kill();
-    const timer = setTimeout(() => child.kill("SIGKILL"), 3500);
-    try { await exited; } finally { clearTimeout(timer); }
-  };
+  const close = childCloser(child);
   try {
     const port = await new Promise<number>((accept, reject) => {
       const timer = setTimeout(() => reject(new Error("Antigravity server startup timed out")), 20_000);

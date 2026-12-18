@@ -30,7 +30,9 @@ async function main() {
     res.on("close", () => abort.abort());
     try {
       if (method === "StreamAgentStateUpdates" || method === "JetboxSubscribeToSummaries") {
-        const body = await decode(req).next();
+        const frames = decode(req.iterator({ destroyOnReturn: false }));
+        const body = await frames.next().finally(() => frames.return(undefined));
+        req.resume();
         if (body.done) throw new Error("Missing stream request");
         res.writeHead(200, { "content-type": "application/connect+json" });
         for await (const item of backend.stream(method, body.value, abort.signal)) {

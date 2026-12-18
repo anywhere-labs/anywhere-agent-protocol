@@ -768,6 +768,18 @@ export class AgyAgentAdapter implements AapHandler {
     }
   }
 
+  private desktopBlocked = false;
+  private async checkDesktop() {
+    if (this.options.spawner || this.createAppDataDirValue !== "antigravity") return;
+    const worker = await this.pool.ensureWorker(this.createAppDataDirValue);
+    if (!(worker.rpc instanceof NativeRuntime)) return;
+    const blocked = !await worker.rpc.canCreate().catch(() => false);
+    if (this.desktopBlocked !== blocked) {
+      this.desktopBlocked = blocked;
+      this.syncAgentDescriptor();
+    }
+  }
+
   protected syncAgentDescriptor(): void {
     const failed = this.fatalError !== undefined;
     const desc: AgentDescriptor = {
@@ -783,7 +795,7 @@ export class AgyAgentAdapter implements AapHandler {
         methods: mapAgyAuthMethods(this.init.authMethods),
       },
       capabilities: {
-        create_session: cap(true, this.authenticated && !failed, failed ? "agent_error" : this.authenticated ? undefined : "unauthenticated"),
+        create_session: this.desktopBlocked ? cap(true, false, "desktop_unavailable") : cap(true, this.authenticated && !failed, failed ? "agent_error" : this.authenticated ? undefined : "unauthenticated"),
         get_sessions: cap(true, true),
         watch_sessions: cap(true, true),
         inspect_context: cap(true, true),
@@ -1649,7 +1661,7 @@ export class AgyAgentAdapter implements AapHandler {
         if (!part) break;
         const nativeId = nativeMessageId(raw);
         const acc = this.ensureTurnAccumulator(st, slotId);
-        this.upsertMessageChunk(st, acc, slotId, nativeId, part);
+        this.upsertMessageChunk(st, acc, slotId, nativeId, part, raw.replace === true);
         break;
       }
       case "agent_thought_chunk": {
@@ -1657,7 +1669,7 @@ export class AgyAgentAdapter implements AapHandler {
         if (!content || content.type !== "text") break;
         const nativeId = nativeMessageId(raw);
         const acc = this.ensureTurnAccumulator(st, slotId);
-        this.upsertThinkingChunk(st, acc, slotId, nativeId, content.text);
+        this.upsertThinkingChunk(st, acc, slotId, nativeId, content.text, raw.replace === true);
         break;
       }
       case "tool_call":
@@ -1935,6 +1947,7 @@ export class AgyAgentAdapter implements AapHandler {
     slotId: ID | undefined,
     nativeId: string | undefined,
     part: ContentPart,
+    replace = false,
   ): void {
     let itemId = nativeId ? acc.activeMessageByNativeId.get(nativeId) : acc.activeMessageItemId;
     const existing = itemId ? this.getTurnItem(st.sessionId, acc.turnId, itemId, slotId) : undefined;
@@ -1945,7 +1958,7 @@ export class AgyAgentAdapter implements AapHandler {
         {
           ...existing,
           ...(nativeId ? { stable_id: nativeId } : {}),
-          parts: this.mergeParts(existing.parts, part),
+          parts: replace ? [part] : this.mergeParts(existing.parts, part),
         },
         { slotId, ...(st.replaying ? { silent: true } : {}) },
       );
@@ -1982,6 +1995,7 @@ export class AgyAgentAdapter implements AapHandler {
     slotId: ID | undefined,
     nativeId: string | undefined,
     text: string,
+    replace = false,
   ): void {
     let itemId = nativeId ? acc.activeThoughtByNativeId.get(nativeId) : acc.activeThoughtItemId;
     const existing = itemId ? this.getTurnItem(st.sessionId, acc.turnId, itemId, slotId) : undefined;
@@ -1992,7 +2006,7 @@ export class AgyAgentAdapter implements AapHandler {
         {
           ...existing,
           ...(nativeId ? { stable_id: nativeId } : {}),
-          text: existing.text + text,
+          text: replace ? text : existing.text + text,
         },
         { slotId, ...(st.replaying ? { silent: true } : {}) },
       );
@@ -2353,7 +2367,13 @@ export class AgyAgentAdapter implements AapHandler {
         const turn = current && this.engine.getTurn(st.sessionId, current.turnId);
         if (turn) this.engine.upsertTurn(st.sessionId, { ...turn, status: "running" });
       }
-      else this.finalizeReplayTurn(st, preservedUpdatedAt);
+      else {
+        this.finalizeReplayTurn(st, preservedUpdatedAt);
+        if ((loaded as { stopReason?: string }).stopReason === "cancelled") {
+          const last = this.engine.getTurns(st.sessionId).at(-1);
+          if (last) this.engine.upsertTurn(st.sessionId, { ...last, status: "interrupted" }, { silent: true, preserveUpdatedAt: true });
+        }
+      }
       this.applySetup(st, loaded);
       const transcriptMeta = await this.readTranscriptMetadataFallback(st).catch(() => null);
       this.reconcileCompactionsFromTranscript(st, transcriptMeta, preservedUpdatedAt);
@@ -2729,11 +2749,13 @@ export class AgyAgentAdapter implements AapHandler {
   // ── AapHandler: agents ───────────────────────────────────────────────────────────────────────
 
   async getAgents(_params: Record<string, never>, _ctx: CallOptions): Promise<{ agents: AgentDescriptor[] }> {
+    await this.checkDesktop();
     return { agents: this.engine.getAgents() };
   }
 
-  watchAgents(_params: Record<string, never>, ctx: CallOptions): AsyncIterable<AgentsWatchEvent> {
-    return this.engine.watchAgents(ctx.signal);
+  async *watchAgents(_params: Record<string, never>, ctx: CallOptions): AsyncIterable<AgentsWatchEvent> {
+    await this.checkDesktop();
+    yield* this.engine.watchAgents(ctx.signal);
   }
 
   async authenticate(
@@ -2816,13 +2838,16 @@ export class AgyAgentAdapter implements AapHandler {
   }
 
   async inspectContext(params: InspectContextRequest, ctx: CallOptions): Promise<InspectContextResponse> {
+    await this.checkDesktop();
+    const capabilities = this.buildSessionCapabilities({ running: false });
+    if (this.desktopBlocked) capabilities.send = cap(true, false, "desktop_unavailable");
     const catalog = await this.loadCatalog(ctx.signal);
     const cwd = tryCanonicalizeCwd(params.cwd ?? this.defaultCwd);
     const defaultPreset = this.currentPermissionPreset(true);
     return {
       agent: this.agentRef(),
       cwd,
-      capabilities: this.buildSessionCapabilities({ running: false }),
+      capabilities,
       selections: buildPreSessionSelections(catalog.families, catalog.agents, params.draft_selections ?? {}, defaultPreset)
         .filter(item => this.options.spawner || item.id === "model"),
       commands: (this.options.spawner ? [...DEFAULT_AGY_COMMANDS] : []),
@@ -3467,6 +3492,13 @@ export class AgyAgentAdapter implements AapHandler {
     ctx: CallOptions,
   ): Promise<Snapshot> {
     const st = await this.ensureHydrated(params.session_id, ctx.signal);
+    if (!this.options.spawner && !st.running && !st.transcriptFallback) {
+      const worker = await this.pool.ensureWorker(st.appDataDir, st.agentPersona);
+      if (worker.rpc instanceof NativeRuntime) {
+        // Preserve access to the last confirmed read if the desktop is temporarily unavailable.
+        await worker.rpc.refresh(st.sessionId, ctx.signal).catch(() => ctx.signal?.throwIfAborted());
+      }
+    }
     this.flushPendingDeltas(st.sessionId);
     return this.engine.getSnapshot(st.sessionId, params.max_turns ?? 50, {
       ...(params.include_commands !== undefined ? { includeCommands: params.include_commands } : {}),
@@ -4370,7 +4402,7 @@ export class AgyAgentAdapter implements AapHandler {
         st.running = true;
         this.persistSessionHeader(st, undefined, "running");
       } else if (method === "native/end") {
-        this.finishTurn(st, "end_turn");
+        this.finishTurn(st, typeof params.stopReason === "string" ? params.stopReason : "end_turn");
       } else if (method === "native/disconnected" && st.running) {
         this.cancelPendingInteractions(st.sessionId);
         st.running = false;

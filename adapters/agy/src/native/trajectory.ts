@@ -1,10 +1,12 @@
+import { respond } from "./interaction.js";
 import { randomUUID } from "node:crypto";
 import { basename, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { setTimeout as wait } from "node:timers/promises";
 import { AapError } from "@anywhere-labs/aap";
 import type { Backend, Payload } from "./connect.js";
-import type { RecordView } from "./handoff.js";
+import { isDeepStrictEqual } from "node:util";
+import { readView, type RecordView } from "./handoff.js";
 import type { AgyContentBlock, AgySessionSetupResult } from "../types.js";
 import type { AgyRequestHandler } from "../jsonrpc.js";
 
@@ -13,14 +15,24 @@ export function canonicalFolder(path: string, windows = process.platform === "wi
   return windows ? normalized.toLowerCase() : normalized;
 }
 
+export function localFolder(uri: unknown) {
+  if (typeof uri !== "string" || !uri.startsWith("file:")) return;
+  try {
+    const url = new URL(uri);
+    if (!url.hostname) return fileURLToPath(url);
+  } catch { /* Ignore a malformed workspace without losing unrelated projects. */ }
+}
+
 export async function projectFor(server: Backend, cwd: string, signal?: AbortSignal) {
   const { projectIds } = await server.call("ListProjects", {}, signal);
   const ids = (projectIds ?? []).filter((id: string) => id !== "outside-of-project");
   const { projects = [], failedIds = [] } = ids.length ? await server.call("ReadProjects", { ids }, signal) : {};
   const target = canonicalFolder(cwd);
   const matches = (projects as Payload[]).filter(project => !project.archived &&
-    project.projectResources?.resources?.some((resource: Payload) =>
-      resource.folderUri?.startsWith("file:") && canonicalFolder(fileURLToPath(resource.folderUri)) === target));
+    project.projectResources?.resources?.some((resource: Payload) => {
+      const folder = localFolder(resource.folderUri);
+      return folder && canonicalFolder(folder) === target;
+    }));
   if (matches.length === 1) return matches[0]!.id;
   if (matches.length || failedIds.length) throw new AapError("busy", "Cannot uniquely match the Antigravity project");
   const id = randomUUID();
@@ -79,7 +91,7 @@ export interface Projection {
   approvals: Map<number, AbortController>;
 }
 export function projectSteps(id: string, view: RecordView, state: Projection, server: Backend,
-  emit: (update: Payload) => void, ask: AgyRequestHandler, error: (err: unknown) => void) {
+  emit: (update: Payload) => void, ask: AgyRequestHandler) {
   for (const [index, abort] of state.approvals) {
     if (!view.steps[index]?.status?.endsWith("_WAITING")) {
       abort.abort();
@@ -99,7 +111,9 @@ export function projectSteps(id: string, view: RecordView, state: Projection, se
       for (const [field, kind] of [["response", "agent_message_chunk"], ["thinking", "agent_thought_chunk"]] as const) {
         const old = prev?.plannerResponse?.[field] ?? "";
         const next = step.plannerResponse[field] ?? "";
-        if (typeof next === "string" && next.startsWith(old)) chunk(kind, next.slice(old.length));
+        if (typeof next !== "string" || next === old) continue;
+        if (next.startsWith(old)) chunk(kind, next.slice(old.length));
+        else emit({ sessionUpdate: kind, messageId, replace: true, content: { type: "text", text: next } });
       }
     } else if (step.systemMessage) {
       // A restart notice is server metadata, never an assistant response.
@@ -109,30 +123,33 @@ export function projectSteps(id: string, view: RecordView, state: Projection, se
       const waiting = step.status?.endsWith("_WAITING");
       const tool = {
         toolCallId: messageId, name, title: detail.commandLine ?? detail.absolutePathUri ?? name,
-        status: waiting ? "pending" : step.status?.endsWith("_DONE") ? "completed" :
+        status: waiting ? "pending" : /_(DONE|SKIPPED)$/.test(step.status) ? "completed" :
           /_(ERROR|CANCELED)$/.test(step.status) ? "failed" : "in_progress",
         rawInput: detail, rawOutput: detail.output ?? detail.result ?? step.error,
       };
-      if (!prev || prev.status !== step.status || prev.type !== step.type) {
+      if (!isDeepStrictEqual(prev, step)) {
         emit({ sessionUpdate: prev ? "tool_call_update" : "tool_call", ...tool });
       }
-      const permission = step.requestedInteraction?.permission;
-      if (waiting && permission && !state.approvals.has(index)) {
+      const request = step.requestedInteraction;
+      if (waiting && (request?.permission || request?.askQuestion || request?.elicitation) && !state.approvals.has(index)) {
         const ctrl = new AbortController();
         state.approvals.set(index, ctrl);
-        void ask("session/request_permission", {
-          sessionId: id, title: permission.title ?? tool.title, toolCall: tool,
-          description: permission.description ?? permission.message,
-          options: [{ optionId: "allow", kind: "allow_once", name: "Allow once" },
-            { optionId: "deny", kind: "reject_once", name: "Deny" }],
-        }, { id: messageId, signal: ctrl.signal }).then(async result => {
-          const selected = (result as Payload)?.outcome;
-          if (ctrl.signal.aborted || selected?.outcome !== "selected") return;
+        void respond(ask, id, tool, request, ctrl.signal).then(async interaction => {
+          if (ctrl.signal.aborted || !interaction) return;
           await server.call("HandleCascadeUserInteraction", { cascadeId: id, interaction: {
-            trajectoryId: view.track, stepIndex: index,
-            permission: { allow: selected.optionId === "allow", scope: "PERMISSION_SCOPE_ONCE" },
+            trajectoryId: view.track, stepIndex: index, ...interaction,
           } }, ctrl.signal);
-        }).catch(err => { if (!ctrl.signal.aborted) error(err); });
+        }).catch(async () => {
+          if (ctrl.signal.aborted) return;
+          // A desktop click may have won. Never replay a decision. Reopen
+          // the prompt on the next observation only if the step still waits.
+          const current = await readView(server, id, ctrl.signal).catch(() => undefined);
+          if (state.approvals.get(index) !== ctrl) return;
+          if (!current || current.track !== view.track || current.steps[index]?.status?.endsWith("_WAITING")) {
+            state.approvals.delete(index);
+          }
+          ctrl.abort();
+        });
       }
     }
   }

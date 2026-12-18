@@ -1,3 +1,4 @@
+import { childCloser } from "./process.js";
 import { spawn } from "node:child_process";
 import { createServer } from "node:net";
 import { randomUUID } from "node:crypto";
@@ -19,12 +20,7 @@ export async function launchHub(command: string, cwd: string, env?: NodeJS.Proce
     cwd, env: { ...sanitizeChildEnv(process.env, env), BROWSER: "none" },
     stdio: ["ignore", "pipe", "pipe"], windowsHide: true,
   });
-  const stopped = new Promise<void>(resolve => child.once("close", () => resolve()));
-  async function close() {
-    child.kill();
-    const timer = setTimeout(() => child.kill("SIGKILL"), 3000);
-    try { await stopped; } finally { clearTimeout(timer); }
-  }
+  const close = childCloser(child);
   try {
     const token = await new Promise<string>((accept, reject) => {
       const timer = setTimeout(() => reject(new Error("Antigravity Hub timed out")), 20_000);

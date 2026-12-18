@@ -2,7 +2,7 @@ import { launchHub } from "./hub.js";
 import { randomUUID } from "node:crypto";
 import { join, resolve } from "node:path";
 import { homedir } from "node:os";
-import { fileURLToPath } from "node:url";
+import { isDeepStrictEqual } from "node:util";
 import { setTimeout as wait } from "node:timers/promises";
 
 import { AapError } from "@anywhere-labs/aap";
@@ -12,17 +12,19 @@ import type { Backend, Payload } from "./connect.js";
 import { Handoff, readView, type RecordView } from "./handoff.js";
 import { findSidecar } from "./plugin.js";
 import { desktopRunning, launch, serverPath, type NativeOptions } from "./server.js";
-import { message, models, projectFor, projectSteps, setup, type Projection } from "./trajectory.js";
+import { localFolder, message, models, projectFor, projectSteps, setup, type Projection } from "./trajectory.js";
 
 type Lease = Awaited<ReturnType<Handoff["acquire"]>>;
 type Catalog = NonNullable<AgySessionSetupResult["models"]>;
 interface Session extends Projection {
   catalog: Catalog;
-  active?: Promise<unknown>;
+  active?: Promise<{ stopReason: string }>;
+  wasRunning?: boolean;
   watching?: AbortController;
-  problem?: unknown;
+
   reserved?: Lease;
   observers: number;
+  refreshing?: Promise<void>;
 }
 export interface RuntimeOptions {
   appDataDir: string;
@@ -31,6 +33,15 @@ export interface RuntimeOptions {
   defaultCwd: string;
   env?: NodeJS.ProcessEnv;
   native: NativeOptions;
+}
+
+function outcome(view: RecordView) {
+  const last = view.steps.slice().reverse().find(step => !step.systemMessage);
+  return { stopReason: last?.status?.endsWith("_CANCELED") ? "cancelled" : "end_turn" };
+}
+
+function changed(state: Session, view: RecordView) {
+  return state.wasRunning || !view.idle || !isDeepStrictEqual(state.steps, view.steps);
 }
 
 /** In-process port for the existing AAP timeline mapper. Only Connect requests cross the process boundary. */
@@ -93,6 +104,8 @@ export class NativeRuntime {
     return session;
   }
 
+  canCreate() { return this.handoff.canCreate(); }
+
   async catalog(signal?: AbortSignal) {
     return this.handoff.inspect(server => models(server, signal, true));
   }
@@ -114,7 +127,7 @@ export class NativeRuntime {
     return { sessions: Object.entries(trajectorySummaries as Record<string, Payload>).map(([sessionId, row]) => {
       const uri = row.workspaces?.[0]?.workspaceFolderAbsoluteUri;
       return { sessionId, title: row.annotations?.title ?? row.summary,
-        cwd: uri?.startsWith("file:") ? fileURLToPath(uri) : undefined,
+        cwd: localFolder(uri),
         updatedAt: row.lastModifiedTime, createdAt: row.createdTime };
     }) };
   }
@@ -140,7 +153,8 @@ export class NativeRuntime {
 
   private update(id: string, state: Session, server: Backend, view: RecordView) {
     projectSteps(id, view, state, server, update => this.emit("session/update", { sessionId: id, update }),
-      this.ask, err => { state.problem = err; });
+      this.ask);
+    state.wasRunning = !view.idle;
   }
 
   private async load(id: string, replay: boolean, signal?: AbortSignal) {
@@ -153,11 +167,11 @@ export class NativeRuntime {
       if (replay) {
         state.steps = [];
         this.update(id, state, lease.backend, lease.view);
-      } else state.steps = lease.view.steps;
+      } else { state.steps = lease.view.steps; state.wasRunning = !lease.view.idle; }
       if (!lease.view.idle && !state.active) {
         setImmediate(() => this.watchExternal(id));
       }
-      return { ...setup(id, state.catalog), active: !lease.view.idle };
+      return { ...setup(id, state.catalog), active: !lease.view.idle, ...outcome(lease.view) };
     } finally { lease.release(lease.view); }
   }
 
@@ -189,18 +203,42 @@ export class NativeRuntime {
     } finally { lease.release(lease.view); }
   }
 
+  /** A snapshot can be the first read after the desktop appended turns. Never
+   * start a server just to refresh an already hydrated, idle conversation. */
+  async refresh(id: string, signal?: AbortSignal) {
+    const state = this.sessions.get(id);
+    if (!state || state.active || state.reserved || state.watching || !this.handoff.canObserveDesktop(id)) return;
+    return state.refreshing ??= (async () => {
+      const current = await this.handoff.current();
+      if (current?.kind !== "desktop" || state.active || state.reserved) return;
+      const lease = await this.handoff.acquire(id, signal);
+      try {
+        if (state.active || state.reserved || !changed(state, lease.view)) return;
+        if (!lease.view.idle) {
+          this.emit("native/start", { sessionId: id });
+          this.update(id, state, lease.backend, lease.view);
+          this.watchExternal(id);
+        } else {
+          this.update(id, state, lease.backend, lease.view);
+          this.emit("native/end", { sessionId: id, ...outcome(lease.view) });
+        }
+      } finally { lease.release(lease.view); }
+    })().finally(() => { state.refreshing = undefined; });
+  }
+
   async prepare(id: string, signal?: AbortSignal) {
     const state = this.session(id);
-    if (state.active || state.reserved) throw new AapError("busy", "Antigravity is processing this conversation");
+    if (state.refreshing) await state.refreshing;
+    if (state.active || state.reserved || state.wasRunning) throw new AapError("busy", "Antigravity is processing this conversation");
     state.watching?.abort();
     const lease = await this.handoff.acquire(id, signal);
     if (!lease.view.idle || state.active || state.reserved) {
       lease.release(lease.view);
       throw new AapError("busy", "Wait for the current Antigravity turn");
     }
-    if (state.steps.length !== lease.view.steps.length) {
+    if (changed(state, lease.view)) {
       this.update(id, state, lease.backend, lease.view);
-      this.emit("native/end", { sessionId: id });
+      this.emit("native/end", { sessionId: id, ...outcome(lease.view) });
     }
     state.reserved = lease;
   }
@@ -209,20 +247,20 @@ export class NativeRuntime {
     const state = this.session(id);
     const body = message(id, blocks, state.catalog.currentModelId);
     if (state.active) {
+      const active = state.active;
       const backend = this.handoff.owner(id);
       if (!backend) throw new AapError("busy", "Reconnect to the original conversation");
       await backend.call("SendUserCascadeMessage", body);
-      return state.active;
+      return active;
     }
     const lease = state.reserved ?? await this.handoff.acquire(id);
     state.reserved = undefined;
-    state.problem = undefined;
     const run = (async () => {
       try {
         await lease.backend.call("SendUserCascadeMessage", body);
         const final = await this.monitor(id, state, lease, lease.view.steps.length);
         lease.release(final);
-        return { stopReason: final.steps.at(-1)?.status?.endsWith("_CANCELED") ? "cancelled" : "end_turn" };
+        return outcome(final);
       } catch (err) {
         lease.release();
         throw err;
@@ -251,7 +289,6 @@ export class NativeRuntime {
       let failures = 0;
       while (true) {
         signal.throwIfAborted();
-        if (state.problem) throw state.problem;
         let view: RecordView;
         try {
           view = await readView(backend, id, signal);
@@ -261,6 +298,7 @@ export class NativeRuntime {
           await wait(300, undefined, { signal });
           continue;
         }
+        lease.observe(view);
         this.update(id, state, backend, view);
         if (!view.idle || view.steps.length > previous) seen = true;
         if (seen && view.idle) return view;
@@ -289,10 +327,11 @@ export class NativeRuntime {
     state.watching = ctrl;
     void (async () => {
       do {
-        const owner = this.handoff.owner(id);
+        let owner = this.handoff.owner(id);
         const backend = await this.handoff.current();
         if (backend?.kind === "desktop" && owner?.id !== backend.id && !state.active && !state.reserved) {
           const next = await this.handoff.acquire(id, ctrl.signal);
+          owner = next.backend;
           next.release(next.view);
         }
         if (owner && !state.active && (!backend || owner.id !== backend.id)) {
@@ -302,17 +341,19 @@ export class NativeRuntime {
         }
         if (backend && owner?.id === backend.id) {
           const current = await readView(backend, id, ctrl.signal);
-          if (current.steps.length !== state.steps.length || !current.idle) {
+          if (changed(state, current)) {
             const lease = await this.handoff.acquire(id, ctrl.signal);
             if (ctrl.signal.aborted || state.reserved || state.active) { lease.release(lease.view); return; }
             this.emit("native/start", { sessionId: id });
             this.update(id, state, lease.backend, lease.view);
-            const work = this.monitor(id, state, lease, -1);
+            const work = this.monitor(id, state, lease, -1).then(final => {
+              lease.release(final);
+              return outcome(final);
+            });
             state.active = work;
             try {
-              const final = await work;
-              lease.release(final);
-              this.emit("native/end", { sessionId: id });
+              const result = await work;
+              this.emit("native/end", { sessionId: id, ...result });
             } catch (err) { lease.release(); throw err; }
             finally { state.active = undefined; }
           }

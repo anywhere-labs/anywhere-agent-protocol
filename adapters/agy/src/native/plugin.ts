@@ -1,3 +1,4 @@
+import { sanitizeChildEnv } from "@anywhere-labs/aap/adapters";
 import { execFile } from "node:child_process";
 import { copyFile, mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
@@ -6,7 +7,7 @@ import { promisify } from "node:util";
 import { connect, type Backend } from "./connect.js";
 
 export const pluginName = "agents-anywhere";
-const version = "0.1.0";
+const version = "0.1.1";
 export interface PluginOptions {
   directory: string;
   agyCommand?: string;
@@ -17,7 +18,7 @@ export interface PluginOptions {
 
 export async function installAgySidecar(options: PluginOptions) {
   const run = async (...args: string[]) => (await promisify(execFile)(options.agyCommand ?? "agy", ["plugin", ...args], {
-    env: { ...process.env, ...options.env }, windowsHide: true, timeout: 30_000,
+    env: sanitizeChildEnv(process.env, options.env), windowsHide: true, timeout: 30_000,
   })).stdout;
   const list = async () => {
     const plugins = JSON.parse(await run("list", "--json"));
@@ -26,21 +27,28 @@ export async function installAgySidecar(options: PluginOptions) {
   };
   const found = await list();
   if (found && !found.enabled) return "disabled";
-  if (found?.version === version) return "current";
-  if (found && !/^0\.0\.\d+$/.test(found.version)) {
-    throw new Error("A different agents-anywhere plugin version is installed. Keep it until compatibility is confirmed.");
-  }
   const node = options.node ?? process.execPath;
   if (!options.node && process.versions.electron) throw new Error("Specify a Node runtime for the Antigravity plugin");
+  const config = { command: node, args: ["sidecar.js", options.directory], restart_policy: "never" };
+  if (found) {
+    if (typeof found.path !== "string" || (found.version !== version && !/^0\.(?:0\.\d+|1\.0)$/.test(found.version))) {
+      throw new Error("A different agents-anywhere plugin is installed. Check compatibility before updating.");
+    }
+    const manifest = JSON.parse(await readFile(join(found.path, "plugin.json"), "utf8"));
+    const path = join(found.path, "sidecars", "aap", "sidecar.json");
+    const installed = JSON.parse(await readFile(path, "utf8"));
+    if (manifest.description !== "Local AAP desktop conversations" || installed.args?.[0] !== "sidecar.js") {
+      throw new Error("Keep the existing plugin. Its installation is not recognized.");
+    }
+    if (found.version === version && installed.command === config.command && installed.args[1] === options.directory) return "current";
+  }
   const root = await mkdtemp(join(tmpdir(), "aap-plugin-"));
   try {
     const plugin = join(root, pluginName);
     const side = join(plugin, "sidecars", "aap");
     await mkdir(side, { recursive: true });
     await writeFile(join(plugin, "plugin.json"), JSON.stringify({ name: pluginName, version, description: "Local AAP desktop conversations" }));
-    await writeFile(join(side, "sidecar.json"), JSON.stringify({
-      command: node, args: ["sidecar.js", options.directory], restart_policy: "never",
-    }));
+    await writeFile(join(side, "sidecar.json"), JSON.stringify(config));
     await writeFile(join(side, "package.json"), JSON.stringify({ type: "module" }));
     for (const name of ["sidecar.js", "connect.js"]) await copyFile(new URL(name, import.meta.url), join(side, name));
     await run("install", plugin);
@@ -58,7 +66,11 @@ export async function findSidecar(directory: string): Promise<Backend | undefine
     const { id, socketPath, key, pid } = JSON.parse(await readFile(file, "utf8"));
     if (!Number.isSafeInteger(pid) || pid < 1 || !id || !socketPath || !/^[0-9a-f]{64}$/.test(key)) throw new Error("Invalid sidecar descriptor");
     process.kill(pid, 0);
-    return connect(id, { socketPath, key });
+    const backend = connect(id, { socketPath, key });
+    try {
+      await backend.call("ListProjects", {}, AbortSignal.timeout(1500));
+      return backend;
+    } catch { return undefined; }
   } catch (err) {
     if (["ENOENT", "ESRCH"].includes((err as NodeJS.ErrnoException).code ?? "")) return;
     throw err;

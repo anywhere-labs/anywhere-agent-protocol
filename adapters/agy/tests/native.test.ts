@@ -21,6 +21,7 @@ class FakeBackend implements Backend {
   constructor(public kind: Backend["kind"], public id = String(kind)) {}
   calls: Method[] = [];
   closed = false;
+  get exited() { return this.closed; }
   idle = true;
   track = "trajectory";
   project = "project";
@@ -241,4 +242,178 @@ test("standalone startup reads the installed IDE version and rejects invalid ASA
     await writeFile(path, header);
     assert.equal(await installedVersion(bin), undefined);
   } finally { await rm(root, { recursive: true, force: true }); }
+});
+
+test("managed turn, independent desktop turn, and AA follow-up share one history", async () => {
+  await exercise(async ({ adapter, first, desktop, show }) => {
+    await adapter.send(request, {});
+    await until(adapter, "idle");
+    await first.close();
+    desktop.steps = [...first.steps, prompt, { ...response, plannerResponse: { response: "second reply" } }];
+    show();
+    assert.equal((await adapter.getSnapshot({ session_id: "first" }, {})).turns.length, 2);
+    await adapter.send({ ...request, client_msg_id: "third" }, {});
+    const snap = await until(adapter, "idle");
+    assert.equal(first.closed, true);
+    assert.equal(snap.turns.length, 3);
+    assert.match(JSON.stringify(snap.turns[1]), /second reply/);
+    assert.equal(desktop.calls.filter(m => m === "SendUserCascadeMessage").length, 1);
+  });
+});
+
+test("a restarted Sidecar recovers observation but refuses a changed or truncated terminal prefix", async () => {
+  const first = new FakeBackend("desktop", "old");
+  const next = new FakeBackend("desktop", "new");
+  const failed = { type: "CORTEX_STEP_TYPE_GENERIC", status: "CORTEX_STEP_STATUS_ERROR" };
+  first.steps = [prompt, failed, { ...response, status: "CORTEX_STEP_STATUS_RUNNING" }];
+  first.idle = false;
+  let desktop = first;
+  const router = new Handoff({ managed: async () => { throw Error("unexpected"); }, desktop: async () => desktop,
+    running: async () => true });
+  const lease = await router.acquire("id");
+  lease.release();
+  desktop = next;
+  next.steps = [prompt];
+  await assert.rejects(router.acquire("id"), /histories disagree/);
+  next.steps = [prompt, { ...failed, status: "CORTEX_STEP_STATUS_CANCELED" }, response];
+  await assert.rejects(router.acquire("id"), /histories disagree/);
+  next.steps = [prompt, failed, response];
+  const recovered = await router.acquire("id");
+  assert.equal(recovered.backend, next);
+  recovered.release(recovered.view);
+  assert.ok(!next.calls.includes("SendUserCascadeMessage"));
+  await router.close();
+});
+
+test("a confirmed idle blank draft can retire without a first message", async () => {
+  const first = new FakeBackend("managed");
+  const router = new Handoff({ managed: async () => first, desktop: async () => undefined, running: async () => false, idleMs: 10 });
+  await router.create(async () => "draft");
+  for (let i = 0; i < 50 && !first.closed; ++i) await wait(10);
+  assert.equal(first.closed, true);
+  assert.ok(first.calls.includes("WaitForConversationFullyIdle"));
+  await router.close();
+});
+
+test("approval raced by the desktop does not abort a healthy turn", async () => {
+  await exercise(async ({ adapter, first }) => {
+    const call = first.call.bind(first);
+    first.call = async (method, body) => {
+      const result = await call(method, body);
+      if (method === "HandleCascadeUserInteraction") throw Error("already handled");
+      return result;
+    };
+    first.mode = "approval";
+    await adapter.send(request, {});
+    const it = (await until(adapter, "approval")).interactions[0]!;
+    await adapter.interact({ session_id: "first", interaction_id: it.id, action_id: "deny" }, {});
+    const final = await until(adapter, "idle");
+    assert.equal(final.turns.at(-1)?.status, "completed");
+    assert.equal(final.interactions.length, 0);
+    assert.equal(first.calls.filter(m => m === "HandleCascadeUserInteraction").length, 1);
+  });
+});
+
+test("same-length desktop completion, rewritten text and thinking settle the original items", async () => {
+  await exercise(async ({ adapter, first }) => {
+    first.steps = [prompt, { ...response, status: "CORTEX_STEP_STATUS_RUNNING", plannerResponse: { response: "Hel", thinking: "draft" } }];
+    first.idle = false;
+    const state = adapter["managedSessions"].get("first")!;
+    state.hydrated = false;
+    state.everHydratedOnce = false;
+    const get = first.call.bind(first);
+    first.call = async (method, body) => {
+      const result = await get(method, body);
+      if (method === "GetCascadeTrajectory") {
+        first.steps = [prompt, { ...response, plannerResponse: { response: "Final text", thinking: "edited" } }];
+        first.idle = true;
+      }
+      return result;
+    };
+    await adapter.getSnapshot({ session_id: "first" }, {});
+    const snap = await until(adapter, "idle");
+    const items = snap.turns.at(-1)?.items;
+    assert.equal(snap.turns.at(-1)?.status, "completed");
+    assert.match(JSON.stringify(items), /Final text/);
+    assert.match(JSON.stringify(items), /edited/);
+    assert.doesNotMatch(JSON.stringify(items), /Hel|draft/);
+    assert.equal(items?.length, 3);
+  });
+});
+
+test("unreachable Sidecar descriptors and malformed workspace URIs are ignored", async () => {
+  const { findSidecar } = await import("../src/native/plugin.js");
+  const { localFolder } = await import("../src/native/trajectory.js");
+  const dir = await mkdtemp(join(tmpdir(), "aap-stale-"));
+  try {
+    await writeFile(join(dir, "desktop.json"), JSON.stringify({ pid: process.pid, id: "stale",
+      key: "0".repeat(64), socketPath: join(dir, "missing") }), { mode: 0o600 });
+    assert.equal(await findSidecar(dir), undefined);
+    for (const uri of ["file:///bad%2Fpath", "file://remote/bad", "https://example.com", "file://%", null]) {
+      assert.equal(localFolder(uri), undefined);
+    }
+    const adapter = await AgyAgentAdapter.connect({ geminiDir: dir, native: {
+      desktop: async () => undefined, desktopRunning: async () => true, managed: async () => { throw Error("unexpected"); },
+    } });
+    try {
+      assert.equal((await adapter.getAgents({}, {})).agents[0]?.capabilities.create_session.available, false);
+      assert.equal((await adapter.inspectContext({ cwd: dir }, {})).capabilities.send.available, false);
+    } finally { await adapter.close(); }
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});
+
+test("tool output updates while running and skipped tools settle", async () => {
+  const { projectSteps } = await import("../src/native/trajectory.js");
+  const state = { steps: [], approvals: new Map() };
+  const changes: Payload[] = [];
+  for (const [status, output] of [["RUNNING", "a"], ["RUNNING", "ab"], ["SKIPPED", "ab"]]) {
+    projectSteps("first", { idle: false, project: "project", track: "track", steps: [
+      { type: "CORTEX_STEP_TYPE_GENERIC", status: "CORTEX_STEP_STATUS_" + status, generic: { output } },
+    ] }, state, new FakeBackend("desktop"), e => changes.push(e), async () => ({}));
+  }
+  assert.deepEqual(changes.map(e => e.rawOutput), ["a", "ab", "ab"]);
+  assert.equal(changes.at(-1)?.status, "completed");
+});
+
+test("native multi-select questions and MCP forms return structured answers", async () => {
+  const { respond } = await import("../src/native/interaction.js");
+  const question = { question: "Choose", isMultiSelect: true, options: [{ id: "one", text: "One" }, { id: "two", text: "Two" }] };
+  const ctrl = new AbortController();
+  const tool = { toolCallId: "tool", title: "Ask" };
+  const choice = await respond(async (method, params: any) => {
+    assert.equal(method, "elicitation/create");
+    assert.equal(params.requestedSchema.properties.q0.type, "array");
+    return { action: "accept", content: { q0: ["two"] } };
+  }, "first", tool, { askQuestion: { questions: [question] } }, ctrl.signal);
+  assert.deepEqual(choice?.askQuestion.responses[0].selectedOptionIds, ["two"]);
+  const form = await respond(async () => ({ action: "accept", content: { value: "ok" } }), "first", tool,
+    { elicitation: { message: "Input", requestedSchemaJson: "{}" } }, ctrl.signal);
+  assert.deepEqual(JSON.parse(form?.elicitation.contentJson), { value: "ok" });
+});
+
+test("desktop cancellation reaches both the external observer and AA steering the same task", async () => {
+  const { NativeRuntime } = await import("../src/native/runtime.js");
+  const desk = new FakeBackend("desktop");
+  desk.idle = false;
+  desk.steps = [prompt, { ...response, status: "CORTEX_STEP_STATUS_RUNNING" }];
+  const call = desk.call.bind(desk);
+  desk.call = async (method, body) => {
+    if (method === "SendUserCascadeMessage") {
+      desk.steps[1]!.status = "CORTEX_STEP_STATUS_CANCELED";
+      desk.idle = true;
+      return {};
+    }
+    return call(method, body);
+  };
+  const runtime = new NativeRuntime({ appDataDir: "antigravity", agyCommand: "unused",
+    geminiDir: tmpdir(), defaultCwd: process.cwd(), native: { desktop: async () => desk } });
+  let end: string | undefined;
+  runtime.onNotification((method, p: any) => { if (method === "native/end") end = p.stopReason; });
+  try {
+    await runtime.request("session/load", { sessionId: "first" });
+    for (let i = 0; i < 100 && desk.calls.filter(c => c === "GetCascadeTrajectory").length < 4; ++i) await wait(5);
+    const result = await runtime.request<Payload>("session/prompt", { sessionId: "first", prompt: [{ type: "text", text: "next" }] });
+    assert.equal(result.stopReason, "cancelled");
+    assert.equal(end, "cancelled");
+  } finally { await runtime.close(); }
 });

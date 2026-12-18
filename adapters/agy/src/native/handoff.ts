@@ -28,22 +28,35 @@ export async function readView(backend: Backend, id: string, signal?: AbortSigna
 }
 
 function fingerprint(view: RecordView) {
-  const { project, track, idle, steps } = view;
-  const digest = createHash("sha256");
-  for (const step of steps) {
-    // Server timestamps and signatures change on replay. Compare the actual messages and tool outcomes.
+  const { project, track, idle } = view;
+  const steps: Array<{ type: string; digest?: string }> = [];
+  let onlyText = true;
+  for (const step of view.steps) {
+    // Ignore volatile server timestamps and signatures, never terminal state or tool results.
     const { type, status, userInput, plannerResponse, metadata, customExtensions, ...tool } = step;
-    if (type === "CORTEX_STEP_TYPE_SYSTEM_MESSAGE" && status === "CORTEX_STEP_STATUS_DONE" &&
-        tool.systemMessage?.message?.includes("All your background tasks have been stopped due to server restart.") &&
-        steps.every(s => /_(USER_INPUT|PLANNER_RESPONSE|SYSTEM_MESSAGE)$/.test(s.type))) continue;
-    digest.update(JSON.stringify([type, status, userInput?.items, plannerResponse?.response, tool]));
+    onlyText &&= /_(USER_INPUT|PLANNER_RESPONSE|SYSTEM_MESSAGE)$/.test(type);
+    if (onlyText && type === "CORTEX_STEP_TYPE_SYSTEM_MESSAGE" && status === "CORTEX_STEP_STATUS_DONE" &&
+        tool.systemMessage?.message?.includes("All your background tasks have been stopped due to server restart.")) continue;
+    const terminal = /_(DONE|ERROR|CANCELED|SKIPPED)$/.test(status);
+    const digest = terminal ? createHash("sha256").update(JSON.stringify([
+      type, status, userInput?.items, userInput?.userResponse, userInput?.images,
+      plannerResponse?.response, plannerResponse?.modifiedResponse, plannerResponse?.toolCalls, tool,
+    ])).digest("hex") : undefined;
+    steps.push({ type, digest });
   }
-  return { project, track, idle, digest: digest.digest("hex") };
+  return { project, track, idle, steps };
+}
+
+type Saved = ReturnType<typeof fingerprint>;
+function extendsHistory(saved: Saved, next: Saved) {
+  return !!saved.project && saved.project === next.project && saved.track === next.track &&
+    saved.steps.every((step, i) => step.type === next.steps[i]?.type &&
+      (!step.digest || step.digest === next.steps[i]?.digest));
 }
 
 interface Owner {
   backend: Backend;
-  saved?: ReturnType<typeof fingerprint>;
+  saved: Saved;
   busy: number;
 }
 export interface Sources {
@@ -89,11 +102,20 @@ export class Handoff {
       });
       if (wait.timedOut) return false;
       const view = await readView(server, id);
-      if (!view.idle || !view.steps.length || !isDeepStrictEqual(state.saved, fingerprint(view))) return false;
+      if (!view.idle || !isDeepStrictEqual(state.saved, fingerprint(view))) return false;
     }
     await server.close();
     this.managed = undefined;
     return true;
+  }
+
+  canObserveDesktop(id: string) {
+    const owner = this.sessions.get(id);
+    return !owner || owner.backend !== this.managed || !!this.managed?.exited;
+  }
+
+  async canCreate() {
+    return Boolean(await this.sources.desktop()) || !(await this.sources.running());
   }
 
   async current() {
@@ -132,7 +154,8 @@ export class Handoff {
       const backend = await this.select();
       this.schedule();
       const id = await start(backend);
-      this.sessions.set(id, { backend, busy: 0 });
+      const saved = fingerprint(await readView(backend, id));
+      this.sessions.set(id, { backend, busy: 0, saved });
       this.schedule();
       return id;
     });
@@ -145,22 +168,30 @@ export class Handoff {
       const backend = await this.select(id);
       this.schedule();
       const view = await readView(backend, id, signal);
+      const saved = fingerprint(view);
       if (previous && previous.backend.id !== backend.id) {
-        if (!previous.saved?.idle || !view.idle || !view.project || !isDeepStrictEqual(previous.saved, fingerprint(view))) {
+        // A new Sidecar can observe the same live desktop. A different writer
+        // may take over only after the previous backend confirmed idle.
+        const reconnect = previous.backend.kind === "desktop" && backend.kind === "desktop";
+        if ((!reconnect && !previous.saved.idle) || !extendsHistory(previous.saved, saved)) {
           throw new AapError("busy", "Antigravity histories disagree. Check the original conversation before sending.");
         }
       }
-      const state = previous?.backend.id === backend.id ? previous : { backend, busy: 0, saved: fingerprint(view) };
+      const state = previous?.backend.id === backend.id ? previous : { backend, busy: 0, saved };
+      if (!state.busy) state.saved = saved;
       this.sessions.set(id, state);
       state.busy++;
       let held = true;
+      const observe = (last: RecordView) => {
+        if (held) state.saved = fingerprint(last);
+      };
       return {
-        backend, view,
+        backend, view, observe,
         release: (last?: RecordView) => {
           if (!held) return;
+          if (last && state.busy === 1) observe(last);
           held = false;
           state.busy--;
-          state.saved = last && fingerprint(last);
           this.schedule();
         },
       };
