@@ -45,7 +45,7 @@ yarn test
 
 ---
 
-可选的 [Codex 桌面接入](adapters/codex/README.md#experimental-desktop-transport) 通过本机 Go 代理跟随运行中的对话，按写锁归属选择后台。
+可选的 [Codex 桌面接入](adapters/codex/README.md#experimental-desktop-transport) 通过本机 Go 代理跟随运行中的对话，按写锁归属选择后台，还可同步排队消息、使用技能和控制子代理。
 
 ## 快速开始
 

@@ -1,0 +1,211 @@
+import assert from "node:assert/strict";
+import { test, type TestContext } from "node:test";
+import { setImmediate as tick } from "node:timers/promises";
+import { CodexAdapter } from "../src/adapter.js";
+import { buildCodexCapabilities } from "../src/mapper.js";
+import { FakeRpc } from "./fake-rpc.js";
+
+const sid = { session_id: "parent" };
+const turn = { threadId: "parent", turnId: "turn" };
+const parts = [{ type: "text" as const, text: "hello" }];
+async function setup(t: TestContext) {
+  const rpc = new FakeRpc();
+  rpc.willRespond("initialize", {});
+  rpc.willRespond("model/list", { data: [] });
+  rpc.willRespond("permissionProfile/list", { data: [] });
+  rpc.willRespond("thread/start", { thread: { id: "parent" }, model: "test" });
+  rpc.willRespond("skills/list", { data: [{ skills: [
+    { name: "sample", path: "/sample", enabled: true },
+    { name: "off", path: "/off", enabled: false },
+  ] }] });
+  rpc.willRespond("collaborationMode/list", { data: [{ mode: "default", name: "Default" }, { mode: "plan", name: "Plan" }] });
+  rpc.willRespond("turn/start", { turn: { id: turn.turnId } });
+  const a = await CodexAdapter.connect({ rpc });
+  t.after(() => a.close());
+  await a.createSession({}, {});
+  const snapshot = () => a.engine.getSnapshot(sid.session_id, 50, { includeCommands: true });
+  const start = () => a.send({ ...sid, parts, client_msg_id: "first" }, {});
+  return { a, rpc, snapshot, start };
+}
+
+test("skills refresh per workspace, Plan settings and skills reach native input", async t => {
+  const { a, rpc } = await setup(t);
+  assert.deepEqual((await a.getCommands(sid, {})).commands.map(c => c.id), ["compact", "review", "skill:sample"]);
+  await a.setSelections({ ...sid, values: { collaboration: "plan" } }, {});
+  await a.runCommand({ ...sid, command_id: "skill:sample", args: "docs" }, {});
+  const params = rpc.calls.find(c => c.method === "turn/start")!.params as any;
+  assert.equal(params.collaborationMode.mode, "plan");
+  assert.equal(params.collaborationMode.settings.model, "test");
+  assert.deepEqual(params.input[0], { type: "skill", name: "sample", path: "/sample" });
+  rpc.willRespond("skills/list", { data: [] });
+  rpc.push("skills/changed", {});
+  await tick();
+  assert.equal((await a.getCommands(sid, {})).commands.some(c => c.source === "skill"), false);
+});
+
+test("native queue reflects remote edits, cancels and never replays on completion", async t => {
+  const { a, rpc, snapshot, start } = await setup(t);
+  await start();
+  const entry = { id: "remote", input: parts, clientUserMessageId: "q" };
+  rpc.willRespond("thread/queue/list", { data: [] });
+  rpc.willRespond("thread/queue/add", { queuedSubmission: entry });
+  rpc.willRespond("thread/queue/list", { data: [entry] });
+  assert.deepEqual(await a.send({ ...sid, parts, client_msg_id: "q", delivery: "queue" }, {}), { outcome: "queued", queue_id: "remote" });
+  rpc.willRespond("thread/queue/list", { data: [entry, { ...entry, id: "external", clientUserMessageId: "ext" }] });
+  rpc.push("thread/queue/changed", turn);
+  await tick();
+  assert.equal(snapshot().queued.length, 2);
+  rpc.willRespond("thread/queue/delete", { deleted: true });
+  await a.cancelQueued({ ...sid, queue_id: "external" }, {});
+  rpc.push("turn/completed", { ...turn, turn: { id: "turn", status: "completed" } });
+  await tick();
+  assert.equal(rpc.calls.filter(c => c.method === "turn/start").length, 1);
+  rpc.willRespond("thread/queue/start", { turn: { id: "next" } });
+  rpc.willRespond("thread/queue/list", { data: [] });
+  assert.equal((await a.promoteQueued({ ...sid, queue_id: "remote", mode: "interrupt_and_send" }, {})).outcome, "started");
+  assert.equal(snapshot().queued.length, 0);
+});
+
+test("rewind clears removed async questions, keeps lock and unsupported states distinct", async t => {
+  const { a, rpc, start, snapshot } = await setup(t);
+  await start();
+  rpc.push("item/completed", { ...turn, item: { type: "agentMessage", id: "ask", questions: [{ title: "Question" }] } });
+  rpc.push("turn/completed", { ...turn, turn: { id: "turn", status: "completed" } });
+  assert.equal(snapshot().interactions.length, 1);
+  rpc.willRespond("thread/read", { thread: { turns: [{ id: "turn" }] } });
+  rpc.willRespond("thread/revert", {});
+  await a.rewindSession({ ...sid, after_turn_id: null }, {});
+  assert.equal(snapshot().interactions.length, 0);
+  for (const flags of [{ locked: true }, { providerUnavailable: true }]) {
+    const caps = buildCodexCapabilities({ ...flags, running: false });
+    assert.deepEqual(caps.rewind, caps.send);
+    assert.equal(buildCodexCapabilities({ ...flags, running: false, noRevert: true }).rewind.supported, false);
+  }
+});
+
+test("child timeline is lazy, targeted and isolates child control and approvals", async t => {
+  const { a, rpc, start, snapshot } = await setup(t);
+  await start();
+  rpc.push("item/started", { ...turn, item: { id: "spawn", type: "collabAgentToolCall", receiverThreadIds: ["child"] } });
+  const target = { ...sid, slot_id: "subagent:child" };
+  assert.ok(snapshot().turns[0]?.items.some(i => i.type === "slot_ref"));
+  assert.equal(rpc.calls.filter(c => c.method === "thread/resume").length, 0);
+  const record = { thread: { turns: [{ id: "ct", status: "inProgress", items: [{ id: "m", type: "agentMessage", text: "child output" }] }] } };
+  rpc.willRespond("thread/read", record);
+  rpc.willRespond("thread/resume", record);
+  assert.match(JSON.stringify(await a.getSlot(target, {})), /child output/);
+  const approval = rpc.serverRequest("item/commandExecution/requestApproval", { threadId: "child", turnId: "ct" });
+  rpc.push("turn/completed", { ...turn, turn: { id: "turn", status: "completed" } });
+  const it = snapshot().interactions[0]!;
+  assert.equal(it.slot_id, target.slot_id);
+  await a.interact({ ...sid, interaction_id: it.id, action_id: "deny" }, {});
+  await approval;
+  rpc.willRespond("thread/read", record);
+  rpc.willRespond("turn/interrupt", {});
+  await a.interrupt(target, {});
+  assert.deepEqual(rpc.calls.at(-1)?.params, { threadId: "child", turnId: "ct" });
+  await assert.rejects(a.getSlot({ ...sid, slot_id: "subagent:another" }, {}), /Unknown child/);
+});
+
+test("review, live file and MCP progress, generated files, terminal actions and plan text", async t => {
+  const { a, rpc, snapshot } = await setup(t);
+  rpc.willRespond("review/start", { turn: { id: "turn" } });
+  await a.runCommand({ ...sid, command_id: "review" }, {});
+  rpc.push("item/plan/delta", { ...turn, itemId: "plan", delta: "start here" });
+  rpc.push("turn/diff/updated", { ...turn, diff: "+edit" });
+  rpc.push("item/fileChange/patchUpdated", { ...turn, itemId: "file", changes: [{ path: "/file", diff: "+line" }] });
+  rpc.push("item/fileChange/outputDelta", { ...turn, itemId: "file", delta: "writing" });
+  rpc.push("item/started", { ...turn, item: { type: "mcpToolCall", id: "mcp" } });
+  rpc.push("item/mcpToolCall/progress", { ...turn, itemId: "mcp", message: "searching" });
+  for (const type of ["enteredReviewMode", "exitedReviewMode", "imageGeneration", "sleep"]) {
+    rpc.push("item/completed", { ...turn, item: { type, id: type, savedPath: "/image.png" } });
+  }
+  await a.getSnapshot(sid, {});
+  const timeline = JSON.stringify(snapshot().turns);
+  for (const text of ["start here", "writing", "searching", "Review finished", "/image.png", "sleep"]) assert.ok(timeline.includes(text), text);
+  assert.match(JSON.stringify(await a.getSlot({ ...sid, slot_id: "diff:turn" }, {})), /edit/);
+  rpc.willRespond("thread/backgroundTerminals/list", { data: [{ processId: "p", command: "test" }] });
+  await a.runSessionAction({ ...sid, action_id: "terminals" }, {});
+  rpc.willRespond("thread/backgroundTerminals/terminate", { terminated: true });
+  rpc.willRespond("thread/backgroundTerminals/list", { data: [] });
+  await a.runSessionAction({ ...sid, action_id: "terminate:p" }, {});
+  assert.equal((await a.getSlot({ ...sid, slot_id: "terminals" }, {})).slot.status, "completed");
+});
+
+test("a passive child read keeps disk history unlocked and accepted input survives a delayed echo", async t => {
+  const { a, rpc, start } = await setup(t);
+  await start();
+  rpc.push("item/completed", { ...turn, item: { id: "activity", type: "subAgentActivity", agentThreadId: "child" } });
+  const q = { ...sid, slot_id: "subagent:child" };
+  const idle = { thread: { turns: [] } };
+  rpc.willRespond("thread/read", idle);
+  await a.getSlot(q, {});
+  assert.ok(!rpc.calls.some(c => c.method === "thread/resume"));
+  rpc.willRespond("thread/read", idle);
+  rpc.willRespond("thread/resume", idle);
+  rpc.willRespond("turn/start", { turn: { id: "ct" } });
+  const sent = await a.send({ ...q, client_msg_id: "child-client", parts }, {});
+  assert.ok(sent.outcome === "started");
+  const initial = a.engine.getTurn("parent", "ct", q.slot_id)!;
+  assert.equal(initial.items[0]!.id, sent.item_id);
+  rpc.willRespond("thread/read", { thread: { turns: [{ id: "ct", status: "completed", items: [
+    { id: "remote-user", type: "userMessage", clientId: "child-client", content: parts },
+    { id: "reply", type: "agentMessage", text: "hello" },
+  ] }] } });
+  const end = await a.getSlot(q, {});
+  assert.ok(end.kind === "timeline");
+  const items = end.turns[0]!.items;
+  assert.deepEqual(items.map(it => it.type), ["user", "message"]);
+  assert.equal(items[0]?.id, sent.item_id);
+  assert.equal(items[0]?.stable_id, "remote-user");
+  assert.equal(end.turns[0]?.seq, initial.seq);
+  assert.equal(items[0]?.seq, initial.items[0]?.seq);
+});
+
+test("only the client claiming a queued input may steer it, preserving native attachments", async t => {
+  const { a, rpc, start, snapshot } = await setup(t);
+  await start();
+  const input = [{ type: "skill", name: "sample", path: "/sample" }, ...parts, { type: "localImage", path: "/file.png" }];
+  const entry = { id: "external", input, clientUserMessageId: "ext" };
+  rpc.willRespond("thread/queue/list", { data: [entry] });
+  rpc.push("thread/queue/changed", turn);
+  await tick();
+  const promote = () => a.promoteQueued({ ...sid, queue_id: entry.id, mode: "steer" }, {});
+  rpc.willRespond("thread/queue/delete", { deleted: false });
+  await assert.rejects(promote(), /already taken/);
+  assert.equal(rpc.calls.filter(c => c.method === "turn/steer").length, 0);
+  rpc.willRespond("thread/queue/delete", { deleted: true });
+  rpc.willRespond("turn/steer", {});
+  await promote();
+  assert.equal(snapshot().queued.length, 0);
+  assert.deepEqual((rpc.calls.at(-1)?.params as any).input, input);
+});
+
+test("a queue change racing the add response cannot supersede its refresh", async t => {
+  const { a, rpc, start, snapshot } = await setup(t);
+  await start();
+  const entry = { id: "queued", input: parts, clientUserMessageId: "q" };
+  let finish!: (value: unknown) => void;
+  rpc.willRespond("thread/queue/list", new Promise(resolve => { finish = resolve; }));
+  rpc.push("thread/queue/changed", turn);
+  await tick();
+  rpc.willRespond("thread/queue/list", { data: [] });
+  rpc.willRespond("thread/queue/add", { queuedSubmission: entry });
+  rpc.willRespond("thread/queue/list", { data: [entry] });
+  const pending = a.send({ ...sid, parts, client_msg_id: "q", delivery: "queue" }, {});
+  await tick();
+  assert.equal(rpc.calls.filter(c => c.method === "thread/queue/list").length, 1);
+  finish({ data: [] });
+  await pending;
+  assert.deepEqual(snapshot().queued.map(it => it.id), ["queued"]);
+});
+
+test("unsupported review and terminal methods disable their own entries independently", async t => {
+  const { a, rpc } = await setup(t);
+  rpc.willReject("review/start", "method not found");
+  await assert.rejects(a.runCommand({ ...sid, command_id: "review" }, {}), /Review unavailable/);
+  assert.ok(!(await a.getCommands(sid, {})).commands.some(c => c.id === "review"));
+  rpc.willReject("thread/backgroundTerminals/list", "method not found");
+  await assert.rejects(a.runSessionAction({ ...sid, action_id: "terminals" }, {}), /terminals unavailable/);
+  await assert.rejects(a.runSessionAction({ ...sid, action_id: "terminals" }, {}), /Unknown terminal/);
+});

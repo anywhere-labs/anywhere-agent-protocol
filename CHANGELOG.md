@@ -2,7 +2,7 @@
 
 ## 未发布
 
-- Codex 可通过实验性本机代理接入桌面端正在运行的对话，跟随输出、追加指令和处理审批。断线重连后可继续查看对话。支持查看计划、管理目标和回退对话历史，回退不会更改文件。其他客户端占用的对话仍可只读查看。（[#25](https://github.com/anywhere-labs/anywhere-agent-protocol/pull/25)）
+- Codex 可通过实验性本机代理接入桌面端正在运行的对话，跟随输出、追加指令和处理审批。断线重连后可继续查看对话。支持技能、代码审查、计划模式、桌面队列同步、子代理控制、后台终端管理、目标管理和回退对话历史，回退不会更改文件。其他客户端占用的对话仍可只读查看。（[#25](https://github.com/anywhere-labs/anywhere-agent-protocol/pull/25)）
 
 - 宿主可以为 Codex 新对话开启首轮自动命名。生成标题会额外调用一次模型，并保留手动指定的名字。首轮极快返回时也能正确处理完成事件。（[046f32f1](https://github.com/anywhere-labs/anywhere-agent-protocol/commit/046f32f1d76c2d1347006b808f5e0144252d50e1)）
 - Codex 压缩完成后会立即报告完成状态，即使当前任务还在继续。（[3bccf0b7](https://github.com/anywhere-labs/anywhere-agent-protocol/commit/3bccf0b7bc854bfc1db3a339ad6c70cff23cf1d2)）

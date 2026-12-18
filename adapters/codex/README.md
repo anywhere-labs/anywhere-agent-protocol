@@ -53,3 +53,11 @@ A disconnected adapter can reconnect to the same host. The bridge pings the host
 - Plan updates appear as checklist slots. Collaboration calls show their prompts, target threads and results in the timeline. A local image or audio attachment keeps its host path.
 - A loaded thread exposes goal actions when the server answers `thread/goal/get`. Setting a goal saves it paused. Resume it explicitly to let Codex start working.
 - `sessions.rewind` supports conversation history on servers with `thread/revert`. It keeps the selected turn and removes all later turns. Passing a null target removes the entire history. Files stay unchanged. Wait for pending work to finish and refresh if another client has changed the history.
+
+## Native commands and child threads
+
+- Enabled workspace skills appear as commands and refresh on `skills/changed`. Use `/review` to review uncommitted changes or supply custom review instructions. Select Plan or Default when the server lists collaboration modes.
+- Native queue changes sync across connected clients. An older server without queue methods uses the in-memory queue. Promoting during an active turn claims the submission by deleting it before steering or interrupting. Those calls are separate. Check the thread before resending after a disconnection.
+- Open `subagent:<threadId>` to read a child timeline. Reading idle history leaves the writer lock free. Use its slot ID to send, steer or interrupt when available. Child approvals appear on the parent with the slot ID.
+- Plans, file patches, tool progress and review notices update live. Open the turn’s diff document for file changes. The background terminals action lists existing commands and offers a separate stop action for each process.
+- A fork can retain history through a specified turn. Rewinding clears questions belonging to discarded turns. Audio paths can appear in history. Audio input stays disabled because the tested server omits the audio when preparing model input.

@@ -45,7 +45,7 @@ Packages:
 
 ---
 
-The optional [Codex desktop transport](adapters/codex/README.md#experimental-desktop-transport) follows live turns through a local Go bridge and respects the active writer.
+The optional [Codex desktop transport](adapters/codex/README.md#experimental-desktop-transport) follows live turns through a local Go bridge and respects the active writer. It also supports shared queues, workspace skills and child thread controls.
 
 ## Quick Start
 
