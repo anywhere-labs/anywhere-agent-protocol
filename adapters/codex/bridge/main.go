@@ -22,6 +22,7 @@ import (
 	"os/signal"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/coder/websocket"
@@ -30,6 +31,11 @@ import (
 func secret() string { return rand.Text() + rand.Text() }
 
 type bridge struct {
+	installation                         string
+	account                              [32]byte
+	expires                              time.Time
+	pingInterval, pongTimeout            time.Duration
+	stopping                             bool
 	prefix, key, serverID, environmentID string
 	upstream                             http.Handler
 	mu                                   sync.Mutex
@@ -49,7 +55,7 @@ func newBridge() *bridge {
 		FlushInterval: -1, ErrorLog: log.New(io.Discard, "", 0),
 		ErrorHandler: func(w http.ResponseWriter, _ *http.Request, _ error) { w.WriteHeader(502) },
 	}
-	return &bridge{prefix: "/" + secret(), key: secret(), serverID: secret(), environmentID: secret(), upstream: proxy}
+	return &bridge{pingInterval: 30 * time.Second, pongTimeout: 15 * time.Second, prefix: "/" + secret(), key: secret(), serverID: secret(), environmentID: secret(), upstream: proxy}
 }
 
 const control = "/backend-api/wham/remote/control/server"
@@ -75,17 +81,7 @@ func (b *bridge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(405)
 			return
 		}
-		b.mu.Lock()
-		defer b.mu.Unlock()
-		if b.host != nil {
-			w.WriteHeader(409)
-			return
-		}
-		b.token = secret()
-		w.Header().Set("Content-Type", "application/json")
-		w.Header().Set("Cache-Control", "no-store")
-		json.NewEncoder(w).Encode(map[string]string{"server_id": b.serverID, "environment_id": b.environmentID,
-			"remote_control_token": b.token, "expires_at": time.Now().UTC().Add(time.Hour).Format(time.RFC3339)})
+		b.register(w, r)
 	case control:
 		b.serveHost(w, r)
 	default:
@@ -97,9 +93,92 @@ func (b *bridge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		b.upstream.ServeHTTP(w, r)
 	}
 }
+
+// Both requests use account auth, not the WebSocket token. The private
+// per-run URL is the local capability. Bind renewals to this installation
+// and account without persisting or logging account credentials.
+func (b *bridge) register(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Server       string `json:"server_id"`
+		Installation string `json:"installation_id"`
+	}
+	if json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&body) != nil ||
+		body.Installation == "" || r.Header.Get("x-codex-installation-id") != body.Installation {
+		w.WriteHeader(400)
+		return
+	}
+	bearer, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+	if !ok || strings.TrimSpace(bearer) == "" {
+		w.WriteHeader(401)
+		return
+	}
+	account := sha256.Sum256([]byte(r.Header.Get("chatgpt-account-id")))
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.stopping {
+		w.WriteHeader(503)
+		return
+	}
+	if b.installation != "" && (body.Installation != b.installation || account != b.account) {
+		w.WriteHeader(403)
+		return
+	}
+	if r.URL.Path == control+"/refresh" {
+		if b.installation == "" || body.Server != b.serverID || hmac.Equal([]byte(bearer), []byte(b.token)) {
+			w.WriteHeader(403)
+			return
+		}
+	} else if b.host != nil {
+		w.WriteHeader(409)
+		return
+	}
+	b.installation = body.Installation
+	b.account = account
+	b.token = secret()
+	b.expires = time.Now().UTC().Add(time.Hour).Truncate(time.Second)
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	json.NewEncoder(w).Encode(map[string]string{"server_id": b.serverID, "environment_id": b.environmentID,
+		"remote_control_token": b.token, "expires_at": b.expires.Format(time.RFC3339)})
+}
+
+func (b *bridge) heartbeat(ctx context.Context, c *websocket.Conn) {
+	t := time.NewTicker(b.pingInterval)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			ping, cancel := context.WithTimeout(ctx, b.pongTimeout)
+			err := c.Ping(ping)
+			cancel()
+			if err != nil {
+				c.CloseNow()
+				return
+			}
+		}
+	}
+}
+
+// The host reader and the adapter reader may both notice the same disconnect.
+func (b *bridge) detach(host *websocket.Conn, s *stream) {
+	b.mu.Lock()
+	if b.client != s || b.host != host {
+		b.mu.Unlock()
+		return
+	}
+	b.client = nil
+	b.mu.Unlock()
+	s.conn.CloseNow()
+	if send(host, envelope{Type: "client_closed", Client: s.id, Stream: s.id}) != nil {
+		host.CloseNow()
+	}
+}
+
 func (b *bridge) serveHost(w http.ResponseWriter, r *http.Request) {
 	b.mu.Lock()
-	if b.host != nil || b.token == "" || !hmac.Equal([]byte(r.Header.Get("Authorization")), []byte("Bearer "+b.token)) {
+	if b.stopping || b.host != nil || !time.Now().Before(b.expires) || b.token == "" || !hmac.Equal([]byte(r.Header.Get("Authorization")), []byte("Bearer "+b.token)) {
 		b.mu.Unlock()
 		w.WriteHeader(403)
 		return
@@ -112,6 +191,9 @@ func (b *bridge) serveHost(w http.ResponseWriter, r *http.Request) {
 	c.SetReadLimit(maxMessage * 2)
 	b.host = c
 	b.mu.Unlock()
+	ctx, cancel := context.WithCancel(r.Context())
+	defer cancel()
+	go b.heartbeat(ctx, c)
 	defer func() {
 		b.mu.Lock()
 		b.host = nil
@@ -133,8 +215,7 @@ func (b *bridge) serveHost(w http.ResponseWriter, r *http.Request) {
 		b.mu.Unlock()
 		if client != nil && e.Client == client.id && e.Stream == client.id {
 			if err := client.deliver(e); err != nil {
-				client.conn.CloseNow()
-				return
+				b.detach(c, client)
 			}
 		}
 		if e.Type == "server_message" || e.Type == "server_message_chunk" {
@@ -153,7 +234,7 @@ func (b *bridge) attach(w http.ResponseWriter, r *http.Request) {
 	// Mutual proof keeps the adapter secret and messages off a rebound port.
 	b.mu.Lock()
 	host := b.host
-	if host == nil || b.client != nil {
+	if b.stopping || host == nil || b.client != nil {
 		b.mu.Unlock()
 		w.WriteHeader(503)
 		return
@@ -177,20 +258,13 @@ func (b *bridge) attach(w http.ResponseWriter, r *http.Request) {
 	}
 	s := &stream{id: secret(), conn: c}
 	b.mu.Lock()
-	if b.host != host || b.client != nil {
+	if b.stopping || b.host != host || b.client != nil {
 		b.mu.Unlock()
 		return
 	}
 	b.client = s
 	b.mu.Unlock()
-	defer func() {
-		b.mu.Lock()
-		if b.client == s {
-			b.client = nil
-		}
-		b.mu.Unlock()
-		send(host, envelope{Type: "client_closed", Client: s.id, Stream: s.id})
-	}()
+	defer b.detach(host, s)
 	if send(c, map[string]string{"proof": proof(b.key, "server:"+nonce)}) != nil {
 		return
 	}
@@ -213,14 +287,36 @@ func run() error {
 	defer listener.Close()
 	b := newBridge()
 	srv := &http.Server{Handler: b, ReadHeaderTimeout: 5 * time.Second, IdleTimeout: 90 * time.Second, ErrorLog: log.New(io.Discard, "", 0)}
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	go func() { <-ctx.Done(); srv.Close() }()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		<-ctx.Done()
+		b.mu.Lock()
+		b.stopping = true
+		host, client := b.host, b.client
+		b.mu.Unlock()
+		if client != nil {
+			client.conn.CloseNow()
+		}
+		if host != nil {
+			host.CloseNow()
+		}
+		drain, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		if srv.Shutdown(drain) != nil {
+			srv.Close()
+		}
+	}()
 	if err = json.NewEncoder(os.Stdout).Encode(map[string]any{"port": listener.Addr().(*net.TCPAddr).Port, "key": b.key,
 		"chatgptBaseUrl": "http://" + listener.Addr().String() + b.prefix + "/backend-api/"}); err != nil {
 		return err
 	}
-	return srv.Serve(listener)
+	err = srv.Serve(listener)
+	stop()
+	<-done
+	return err
 }
 func main() {
 	if err := run(); err != nil && !errors.Is(err, http.ErrServerClosed) {

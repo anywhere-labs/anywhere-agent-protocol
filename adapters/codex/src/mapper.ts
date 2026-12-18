@@ -136,6 +136,7 @@ export function buildCodexCommands(flags: {
 }
 
 export function buildCodexCapabilities(flags: {
+  noRevert?: boolean;
   running: boolean;
   locked?: boolean;
   providerUnavailable?: boolean;
@@ -185,7 +186,7 @@ export function buildCodexCapabilities(flags: {
     rename: cap(true, true),
     delete: busy ? cap(true, false, "turn_running") : cap(true, true),
     fork: busy ? cap(true, false, "turn_running") : cap(true, true),
-    rewind: cap(false, false, "files_not_supported"),
+    rewind: flags.noRevert ? cap(false) : busy ? cap(true, false, "turn_running") : cap(true),
     set_selections: cap(true, true),
     run_command: busy ? cap(true, false, "turn_running") : cap(true, true),
     input_image: cap(true, true),

@@ -114,3 +114,149 @@ test("watching a loaded desktop thread attaches to the active turn, disk history
     assert.deepEqual(desktop.calls.at(-1)?.params, { threadId: "first", turnId: "t" });
   } finally { await adapter.close(); }
 });
+
+const sid = { session_id: "first" };
+const record = { id: "first", cwd: process.cwd(), turns: [], status: { type: "notLoaded" } };
+const turn = { ...thread, turnId: "t" };
+const pushDelta = (rpc: FakeRpc, delta: string) => rpc.push("item/agentMessage/delta", { ...turn, itemId: "reply", delta });
+
+function prepareFollow(rpc: FakeRpc, prefix = "Hel") {
+  rpc.willRespond("initialize", {});
+  rpc.willRespond("model/list", { data: [] });
+  rpc.willRespond("permissionProfile/list", { data: [] });
+  rpc.willRespond("thread/list", { data: [record] });
+  rpc.willRespond("thread/read", { thread: record });
+  rpc.willRespond("thread/loaded/list", { data: ["first"] });
+  rpc.willRespond("thread/resume", { thread: { ...record, turns: [
+    { id: "history", status: "completed", items: [{ type: "userMessage", id: "img", content: [{ type: "localImage", path: "/a.png" }] }] },
+    { id: "t", status: "inProgress", items: [{ type: "agentMessage", id: "reply", text: prefix }] },
+  ] } });
+}
+
+test("resume buffers early deltas and restores history before parallel observers see the active turn", async () => {
+  const { rpc, desktop } = setup();
+  prepareFollow(desktop);
+  const request = desktop.request.bind(desktop);
+  desktop.request = async <T>(method: string, params?: unknown) => {
+    if (method === "thread/resume") pushDelta(desktop, "lo");
+    return request<T>(method, params);
+  };
+  const adapter = await CodexAdapter.connect({ rpc });
+  try {
+    await assert.rejects(desktop.serverRequest("item/commandExecution/requestApproval", thread), /another Codex/);
+    const snaps = await Promise.all([adapter.getSnapshot(sid, {}), adapter.getSnapshot(sid, {})]);
+    for (const snap of snaps) {
+      assert.equal(snap.session.status, "running");
+      assert.equal(snap.turns.length, 2);
+      assert.match(JSON.stringify(snap.turns[0]), /a\.png/);
+      assert.match(JSON.stringify(snap.turns[1]), /Hello/);
+    }
+    assert.equal(desktop.calls.filter(c => c.method === "thread/resume").length, 1);
+    desktop.push("turn/plan/updated", { ...turn, plan: [{ step: "Read", status: "completed" }, { step: "Write", status: "inProgress" }] });
+    assert.equal((await adapter.getSlots(sid, {})).slots[0]?.summary, "1/2");
+    desktop.willRespond("turn/interrupt", {});
+    const interrupt = adapter.interrupt(sid, {});
+    setImmediate(() => desktop.push("turn/completed", { ...thread, turn: { id: "t", status: "interrupted" } }));
+    await interrupt;
+    assert.equal((await adapter.getSlots(sid, {})).slots[0]?.status, "cancelled");
+  } finally { await adapter.close(); }
+});
+
+test("loss ends the old turn without draining the queue and reconnect starts from the host prefix", async () => {
+  let desktop = new FakeRpc();
+  const rpc = new DesktopRouter({ desktop: () => desktop, managed: () => undefined },
+    { busy: () => false, locked: () => false });
+  prepareFollow(desktop);
+  const adapter = await CodexAdapter.connect({ rpc });
+  try {
+    await adapter.getSnapshot(sid, {});
+    pushDelta(desktop, "lo");
+    desktop.push("item/started", { ...turn, item: { id: "cmd", type: "commandExecution", command: "ls" } });
+    desktop.push("item/commandExecution/outputDelta", { ...turn, itemId: "cmd", delta: "old" });
+    await adapter.send({ ...sid, delivery: "queue", client_msg_id: "q", parts: [{ type: "text", text: "later" }] }, {});
+    desktop.crash();
+    assert.equal(adapter["engine"].getTurns("first").at(-1)?.status, "error");
+    assert.equal(adapter["engine"].getQueued("first").length, 1);
+    assert.equal(adapter["texts"].size + adapter["toolOutputs"].size, 0);
+    desktop = new FakeRpc();
+    prepareFollow(desktop, "Hello again");
+    assert.equal((await adapter.getSnapshot(sid, {})).session.status, "running");
+    pushDelta(desktop, "!");
+    assert.match(JSON.stringify((await adapter.getSnapshot(sid, {})).turns), /Hello again!/);
+  } finally { await adapter.close(); }
+});
+
+test("clientId suppresses only our start and steer echoes, preserving desktop additions", async () => {
+  const { rpc, desktop } = setup();
+  prepareFollow(desktop);
+  const pushUser = (clientId: string | null, id: string) => desktop.push("item/started", { ...turn,
+    item: { id, type: "userMessage", clientId, content: [{ type: "localImage", path: "/extra.png" }] } });
+  const request = desktop.request.bind(desktop);
+  desktop.request = async <T>(method: string, params?: unknown) => {
+    if (method === "turn/steer") pushUser("s", "early");
+    return request<T>(method, params);
+  };
+  const adapter = await CodexAdapter.connect({ rpc });
+  try {
+    await adapter.getSnapshot(sid, {});
+    const parts = [{ type: "text" as const, text: "from AA" }];
+    desktop.willRespond("turn/steer", {});
+    await adapter.send({ ...sid, client_msg_id: "s", parts }, {});
+    pushUser("s", "late");
+    const users = async () => (await adapter.getSnapshot(sid, {})).turns.at(-1)!.items.filter(i => i.type === "user");
+    assert.equal((await users()).length, 1);
+    desktop.push("turn/completed", { ...thread, turn: { id: "t", status: "completed" } });
+    desktop.willRespond("turn/start", { turn: { id: "next" } });
+    await adapter.send({ ...sid, client_msg_id: "start", parts }, {});
+    desktop.push("item/started", { ...thread, turnId: "next", item: { id: "echo", type: "userMessage",
+      clientId: "start", content: [{ type: "text", text: "from AA" }] } });
+    desktop.push("item/started", { ...thread, turnId: "next", item: { id: "from-desktop", type: "userMessage",
+      clientId: null, content: [{ type: "localImage", path: "/extra.png" }] } });
+    const messages = await users();
+    assert.equal(messages.length, 2);
+    assert.equal(messages[1]?.parts[0]?.type, "attachment");
+  } finally { await adapter.close(); }
+});
+
+test("goal actions follow server capabilities and external changes", async () => {
+  const { rpc, desktop } = setup();
+  prepareFollow(desktop);
+  const goal = { objective: "finish tests", status: "active" };
+  desktop.willRespond("thread/goal/get", { goal });
+  const adapter = await CodexAdapter.connect({ rpc });
+  try {
+    const actions = async () => (await adapter.getSnapshot(sid, {})).session.actions;
+    assert.equal((await actions()).find(a => a.id === "set_goal")?.initial_value, goal.objective);
+    desktop.willRespond("thread/goal/set", { goal: { ...goal, status: "paused" } });
+    await adapter.runSessionAction({ ...sid, action_id: "pause_goal" }, {});
+    assert.deepEqual(desktop.calls.at(-1)?.params, { ...thread, origin: "user", status: "paused" });
+    assert.ok((await actions()).some(a => a.id === "resume_goal"));
+    desktop.push("thread/goal/cleared", thread);
+    assert.ok(!(await actions()).some(a => a.id === "clear_goal"));
+    desktop.willRespond("thread/goal/set", { goal: { ...goal, status: "paused" } });
+    await adapter.runSessionAction({ ...sid, action_id: "set_goal", input: goal.objective }, {});
+    assert.deepEqual(desktop.calls.at(-1)?.params, { ...thread, origin: "user", status: "paused", objective: goal.objective });
+  } finally { await adapter.close(); }
+});
+
+test("conversation rewind keeps the target, rejects file mode and checks for newer desktop turns", async () => {
+  const { rpc, desktop } = setup();
+  prepareFollow(desktop);
+  const adapter = await CodexAdapter.connect({ rpc });
+  try {
+    const original = await adapter.getSnapshot(sid, {});
+    desktop.push("turn/completed", { ...thread, turn: { id: "t", status: "completed" } });
+    const target = { ...sid, after_turn_id: "history" };
+    await assert.rejects(adapter.rewindSession({ ...target, mode: "both" }, {}), /files/);
+    const turns = [{ id: "history" }, { id: "t" }];
+    desktop.willRespond("thread/read", { thread: { turns: [...turns, { id: "extra" }] } });
+    await assert.rejects(adapter.rewindSession(target, {}), /history changed/);
+    assert.ok(!desktop.calls.some(c => c.method === "thread/revert"));
+    desktop.willRespond("thread/read", { thread: { turns } });
+    desktop.willRespond("thread/revert", { thread: { turns: [] } });
+    const result = await adapter.rewindSession(target, {});
+    assert.deepEqual(desktop.calls.at(-1)?.params, { ...thread, beforeTurnId: "t" });
+    assert.notEqual(result.epoch, original.epoch);
+    assert.deepEqual((await adapter.getSnapshot(sid, {})).turns.map(t => t.id), ["history"]);
+  } finally { await adapter.close(); }
+});

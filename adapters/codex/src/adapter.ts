@@ -1,3 +1,4 @@
+import { collaboration, userMessage } from "./desktop-items.js";
 import { DesktopRouter, connectBridge, type CodexDesktopOptions } from "./desktop.js";
 import { randomUUID } from "node:crypto";
 import { realpathSync } from "node:fs";
@@ -153,6 +154,13 @@ interface SessionState {
   modeOverridden?: boolean;
   exists: boolean;
   /** True while `codex app-server` has this thread loaded in memory; cleared on `thread/closed`, `notLoaded`, or eviction errors. */
+  following?: Promise<void>;
+  early?: Array<{ method: string; params: unknown }>;
+  steering?: Set<string>;
+  goal?: { objective: string; status: string } | null;
+  goalChecked?: boolean;
+  reverting?: boolean;
+  noRevert?: boolean;
   resumed: boolean;
   /** True when another Codex process holds this thread's exclusive writer lock (read-only fallback via `thread/read`). */
   lockedByOtherWriter: boolean;
@@ -437,20 +445,28 @@ export class CodexAdapter implements AapHandler {
           this.engine.getQueued(st.id).length ||
           [...this.pending.values()].some((request) => request.sessionId === st.id)));
       },
-      lost: (id) => {
-        const st = this.stateByThread(id);
-        if (!st) return;
-        st.resumed = false;
-        this.cancelPending(st.id);
-        if (st.turn || st.compacting) {
-          this.flush();
-          st.turn = null;
+    }, desktop.idleMs) : spawnManaged());
+    if (this.rpc instanceof DesktopRouter) this.rpc.onLost((id) => {
+      const st = this.stateByThread(id);
+      if (!st) return;
+      st.resumed = false;
+      st.early = undefined;
+      st.goalChecked = false;
+      st.goal = undefined;
+      this.cancelPending(st.id);
+      if (st.turn || st.compacting) {
+        st.hydration = null;
+        if (st.turn) {
+          this.finishTurn(st, "error", {
+            code: "connection_lost", message: "Codex disconnected. Reconnect to check the result.", retryable: true,
+          }, false);
+        } else {
           st.compacting = false;
-          st.hydration = null;
+          st.pendingCompactTokensBefore = undefined;
           this.syncHeader(st);
         }
-      },
-    }, desktop.idleMs) : spawnManaged());
+      }
+    });
     this.rpc.setServerRequestHandler(this.handleServerRequest.bind(this));
     this.rpc.onNotification(this.onNotification);
     this.rpc.onClose((reason) => {
@@ -990,6 +1006,10 @@ export class CodexAdapter implements AapHandler {
     }
     const st = this.stateByThread(p.threadId ?? p.turn?.threadId);
     if (!st) return;
+    if (st.early) {
+      st.early.push({ method, params });
+      return;
+    }
     if (st.startingTurn && (method.startsWith("turn/") || method.startsWith("item/") || method === "rawResponseItem/completed" || method === "error")) {
       st.startingTurn.push({ method, params });
       return;
@@ -1004,6 +1024,20 @@ export class CodexAdapter implements AapHandler {
           break;
         }
         return;
+      case "turn/plan/updated": {
+        if (!p.turnId || !Array.isArray(p.plan)) return;
+        const turn = this.ensureTurnFor(st, String(p.turnId));
+        const entries = p.plan.map((step: any, i: number) => ({
+          id: String(i), text: String(step.step ?? ""),
+          status: step.status === "completed" ? "completed" as const : step.status === "inProgress" ? "in_progress" as const : "pending" as const,
+        }));
+        this.engine.upsertChecklistSlot(st.id, {
+          id: "plan_" + turn, kind: "checklist", role: "plan", title: p.explanation || "Plan",
+          status: entries.length && entries.every(e => e.status === "completed") ? "completed" : "running",
+          parent_turn_id: turn, updated_at: new Date().toISOString(),
+        }, entries);
+        return;
+      }
       case "turn/started":
         if (p.turn?.id) this.ensureTurnFor(st, String(p.turn.id));
         return;
@@ -1034,7 +1068,18 @@ export class CodexAdapter implements AapHandler {
           this.engine.updateSession(st.id, (cur) => ({ ...cur, title }));
         }
         return;
+      case "thread/goal/updated":
+      case "thread/goal/cleared":
+        st.goal = p.goal ?? null;
+        st.goalChecked = true;
+        this.syncHeader(st);
+        return;
+      case "thread/reverted":
+        if (!st.reverting && !st.turn) void this.syncThreadState(st, { forceEmit: true }).catch(() => { st.hydration = null; });
+        return;
       case "thread/closed":
+        st.goalChecked = false;
+        st.goal = undefined;
         st.resumed = false;
         this.cancelPending(st.id);
         if (st.turn) {
@@ -1223,17 +1268,17 @@ export class CodexAdapter implements AapHandler {
     const seq = existing?.seq ?? this.texts.get(id)?.seq ?? this.engine.allocateItemSeq(st.id, turn);
     switch (item.type) {
       case "userMessage": {
-        // Desktop-originated turns arrive entirely through notifications. Suppress our own echo.
+        const client = item.clientId ?? item.clientUserMessageId;
         if (!this.replay && (!(this.rpc instanceof DesktopRouter) ||
-            this.engine.getItem(st.id, turn, "u_" + turn) ||
-            this.engine.getTurn(st.id, turn)?.items.some(it => it.type === "user" &&
-              it.client_msg_id && it.client_msg_id === item.clientUserMessageId))) return;
-        const parts = (Array.isArray(item.content) ? item.content : []).flatMap((c: any) =>
-          c?.type === "text" && typeof c.text === "string" && c.text ? [{ type: "text" as const, text: c.text }] : [],
-        );
-        if (parts.length > 0) upsert({ id, seq, type: "user", parts: displayParts(parts) });
+            (client && (st.steering?.has(client) || this.engine.getTurn(st.id, turn)?.items.some(
+              it => it.type === "user" && it.client_msg_id === client && it.id !== id))))) return;
+        const message = userMessage(item, seq);
+        if (message) upsert(message);
         return;
       }
+      case "collabAgentToolCall":
+        upsert(collaboration(item, seq, done));
+        return;
       case "agentMessage":
         if (done && typeof item.text === "string" && item.text.trim()) {
           this.texts.delete(id);
@@ -1663,7 +1708,27 @@ export class CodexAdapter implements AapHandler {
       kind: "button",
       ...(disabledReason ? { disabled: true, disabled_reason: disabledReason } : {}),
     });
+    if (st.goal !== undefined && !st.lockedByOtherWriter && !st.providerUnavailable) {
+      actions.push({ id: "set_goal", kind: "text_input", label: "Set paused goal",
+        initial_value: st.goal?.objective, description: st.goal?.status });
+      if (st.goal) {
+        if (st.goal.status === "active") actions.push({ id: "pause_goal", kind: "button", label: "Pause goal" });
+        if (st.goal.status === "paused") actions.push({ id: "resume_goal", kind: "button", label: "Resume goal" });
+        actions.push({ id: "clear_goal", kind: "button", label: "Clear goal", confirm: "Clear this conversation goal?" });
+      }
+    }
     return actions;
+  }
+
+  private async readGoal(st: SessionState) {
+    if (!st.resumed || st.goalChecked || st.lockedByOtherWriter || st.providerUnavailable) return;
+    st.goalChecked = true;
+    const result = await this.rpc.request<{ goal: SessionState["goal"] }>("thread/goal/get", { threadId: st.threadId })
+      .catch(() => undefined);
+    if (result && st.resumed && st.goal === undefined) {
+      st.goal = result.goal;
+      this.syncHeader(st);
+    }
   }
 
   protected async requestThreadListPage(
@@ -2114,8 +2179,44 @@ export class CodexAdapter implements AapHandler {
     return { session: this.engine.getSession(forkedId) };
   }
 
-  async rewindSession(): Promise<{ epoch: string }> {
-    throw new AapError("unsupported_capability", "Codex does not support file rewind");
+  async rewindSession(params: Parameters<AapHandler["rewindSession"]>[0], _ctx: CallOptions): Promise<{ epoch: string }> {
+    if (params.mode && params.mode !== "conversation") throw new AapError("unsupported_capability", "Codex cannot rewind files");
+    const st = await this.resolveState(params.session_id);
+    await this.ensureHydrated(st);
+    await this.followDesktop(st);
+    if (st.lockedByOtherWriter) throw lockedByOtherWriterError();
+    if (st.providerUnavailable) throw providerUnavailableError(st.threadModelProvider);
+    if (st.noRevert) throw new AapError("unsupported_capability", "Codex cannot revert this thread");
+    if (st.turn || st.compacting || st.startingTurn || st.reverting || this.engine.getQueued(st.id).length ||
+        this.engine.getInteractions(st.id).length) throw new AapError("busy", "Finish pending work before reverting");
+    const turns = this.engine.getTurns(st.id);
+    const index = params.after_turn_id === null ? 0 : turns.findIndex(t => t.id === params.after_turn_id) + 1;
+    if (params.after_turn_id !== null && !index) throw new AapError("not_found", "Unknown turn");
+    const before = turns[index];
+    if (!before) return { epoch: this.engine.getSnapshot(st.id).epoch };
+    st.reverting = true;
+    try {
+      await this.ensureResumed(st);
+      const threadId = st.threadId;
+      const { thread } = await this.rpc.request<{ thread: { turns: Turn[] } }>("thread/read", { threadId, includeTurns: true });
+      const raw = thread.turns;
+      if (st.turn || !Array.isArray(raw) || raw.length !== turns.length || raw.some((t, i) =>
+        t.id !== turns[i]?.id || ["running", "inProgress"].includes(t.status))) {
+        throw new AapError("busy", "Codex history changed. Refresh before reverting");
+      }
+      // Codex excludes the target; AAP keeps the requested turn. Never retry a destructive request.
+      await this.rpc.request("thread/revert", { threadId, beforeTurnId: before.id });
+      const removed = new Set(turns.slice(index).map(t => t.id));
+      for (const slot of this.engine.getSlots(st.id)) {
+        if (slot.parent_turn_id && removed.has(slot.parent_turn_id)) this.engine.deleteSlot(st.id, slot.id);
+      }
+      return { epoch: this.engine.resetTimelineEpoch(st.id, turns.slice(0, index)) };
+    } catch (err) {
+      if (!isMethodUnsupportedError(err) && !rpcErrorMessage(err).includes("unknown variant")) throw err;
+      st.noRevert = true;
+      this.syncHeader(st);
+      throw new AapError("unsupported_capability", "Update Codex for conversation rewind");
+    } finally { st.reverting = false; }
   }
 
   async runSessionAction(
@@ -2131,6 +2232,26 @@ export class CodexAdapter implements AapHandler {
       return { session: this.engine.getSession(params.session_id) };
     }
     const st = await this.resolveState(params.session_id);
+    if (["set_goal", "pause_goal", "resume_goal", "clear_goal"].includes(params.action_id)) {
+      if (st.lockedByOtherWriter) throw lockedByOtherWriterError();
+      if (st.providerUnavailable) throw providerUnavailableError(st.threadModelProvider);
+      await this.ensureResumed(st);
+      await this.readGoal(st);
+      if (!this.sessionActions(st).some(a => a.id === params.action_id)) throw new AapError("unsupported_capability", "Goal action unavailable");
+      const base = { threadId: st.threadId, origin: "user" };
+      if (params.action_id === "clear_goal") {
+        await this.rpc.request("thread/goal/clear", base);
+        st.goal = null;
+      } else {
+        const objective = params.input?.trim();
+        if (params.action_id === "set_goal" && !objective) throw new AapError("invalid_argument", "A goal is required");
+        const result = await this.rpc.request<{ goal: SessionState["goal"] }>("thread/goal/set", {
+          ...base, ...(params.action_id === "set_goal" ? { objective, status: "paused" } : { status: params.action_id === "pause_goal" ? "paused" : "active" }),
+        });
+        st.goal = result.goal;
+      }
+      return { session: this.syncHeader(st) };
+    }
     if (params.action_id === "continue_with_provider") {
       if (st.lockedByOtherWriter) throw lockedByOtherWriterError();
       if (st.turn || st.compacting) {
@@ -2237,9 +2358,24 @@ export class CodexAdapter implements AapHandler {
   }
 
   private async followDesktop(st: SessionState): Promise<void> {
-    if (!(this.rpc instanceof DesktopRouter) || st.resumed || st.providerUnavailable || st.startingTurn) return;
-    const result: ThreadResumeResult | undefined = await this.rpc.follow(st.threadId).catch(() => undefined);
-    if (!result?.thread || st.turn) return;
+    if (st.following) return st.following;
+    if (!(this.rpc instanceof DesktopRouter) || st.resumed || st.providerUnavailable || st.startingTurn || st.turn) return;
+    const events: NonNullable<SessionState["early"]> = [];
+    st.early = events;
+    st.following = this.rpc.follow(st.threadId).catch(() => undefined).then((result?: ThreadResumeResult) => {
+      if (st.early !== events || !result?.thread) return;
+      this.restoreDesktop(st, result);
+      st.early = undefined;
+      for (const event of events) this.onNotification(event.method, event.params);
+      this.flush();
+    }).finally(() => {
+      st.early = undefined;
+      st.following = undefined;
+    });
+    return st.following;
+  }
+
+  private restoreDesktop(st: SessionState, result: ThreadResumeResult): void {
     st.resumed = true;
     st.lockedByOtherWriter = false;
     this.applyResumeMeta(st, result);
@@ -2265,6 +2401,7 @@ export class CodexAdapter implements AapHandler {
     await this.ensureHydrated(st);
     this.flush();
     await this.followDesktop(st);
+    await this.readGoal(st);
     return this.engine.getSnapshot(st.id, params.max_turns ?? 50, {
       ...(params.include_commands !== undefined ? { includeCommands: params.include_commands } : {}),
       ...(params.slot_kinds !== undefined ? { slotKinds: params.slot_kinds } : {}),
@@ -2300,6 +2437,7 @@ export class CodexAdapter implements AapHandler {
       }
     }
     await this.followDesktop(st);
+    await this.readGoal(st);
     yield* this.engine.watchSession(st.id, params.max_turns ?? 50, ctx.signal, {
       ...(params.include_commands !== undefined ? { includeCommands: params.include_commands } : {}),
       ...(params.slot_kinds !== undefined ? { slotKinds: params.slot_kinds } : {}),
@@ -2359,12 +2497,8 @@ export class CodexAdapter implements AapHandler {
     if (!item || typeof item.id !== "string") return null;
     const id = item.id as string;
     switch (item.type) {
-      case "userMessage": {
-        const parts = (Array.isArray(item.content) ? item.content : []).flatMap((c: any) =>
-          c?.type === "text" && typeof c.text === "string" && c.text ? [{ type: "text" as const, text: c.text }] : [],
-        );
-        return parts.length > 0 ? { id, seq, type: "user", parts: displayParts(parts) } : null;
-      }
+      case "userMessage": return userMessage(item, seq);
+      case "collabAgentToolCall": return collaboration(item, seq, done);
       case "agentMessage":
         if (typeof item.text === "string" && item.text.trim()) {
           return { id, seq, type: "message", parts: [{ type: "text", text: item.text }] };
@@ -2815,6 +2949,7 @@ export class CodexAdapter implements AapHandler {
 
   async send(params: Parameters<AapHandler["send"]>[0], _ctx: CallOptions): Promise<SendResult> {
     const st = await this.resolveState(params.session_id);
+    if (st.reverting) throw new AapError("busy", "Reverting history");
     if (params.slot_id) throw new AapError("unsupported_capability", "Subagent input is not supported yet");
     await this.ensureHydrated(st);
     await this.followDesktop(st);
@@ -2937,10 +3072,13 @@ export class CodexAdapter implements AapHandler {
     if (!turn) throw new AapError("invalid_argument", "Cannot steer: no active turn");
     const items = this.toInput(input.parts, input.command);
     if (items.length === 0) throw new AapError("invalid_argument", "Nothing to send");
+    (st.steering ??= new Set()).add(input.client_msg_id);
     try {
       await this.rpc.request("turn/steer", { threadId: st.threadId, input: items, clientUserMessageId: input.client_msg_id, expectedTurnId: turn.id });
     } catch (err) {
       throw new AapError("invalid_argument", `Cannot steer: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      st.steering.delete(input.client_msg_id);
     }
     const itemId = `u_${randomUUID()}`;
     this.engine.upsertItem(st.id, turn.id, {
@@ -3001,7 +3139,7 @@ export class CodexAdapter implements AapHandler {
     }
   }
 
-  protected finishTurn(st: SessionState, status: "completed" | "interrupted" | "error", error?: { code: string; message: string; retryable: boolean }): void {
+  protected finishTurn(st: SessionState, status: "completed" | "interrupted" | "error", error?: { code: string; message: string; retryable: boolean }, drain = true): void {
     const active = st.turn;
     if (!active) return;
     this.flush();
@@ -3012,6 +3150,14 @@ export class CodexAdapter implements AapHandler {
     const tokensBefore = st.pendingCompactTokensBefore;
     st.pendingCompactTokensBefore = undefined;
     this.cancelPending(st.id, "turn");
+    const planId = "plan_" + active.id;
+    if (this.engine.getSlots(st.id, ["checklist"]).some(slot => slot.id === planId && slot.status === "running")) {
+      const plan = this.engine.getSlotSnapshot(st.id, planId);
+      if (plan.kind === "checklist") this.engine.upsertChecklistSlot(st.id, {
+        ...plan.slot, status: status === "error" ? "failed" : status === "interrupted" ? "cancelled" : "ready",
+        updated_at: new Date().toISOString(),
+      }, plan.entries);
+    }
     const turn = this.engine.getTurn(st.id, active.id);
     if (turn) {
       const tokensAfter = status === "completed" ? this.engine.getSession(st.id).usage?.context_used_tokens : undefined;
@@ -3041,7 +3187,7 @@ export class CodexAdapter implements AapHandler {
         void this.generateTitle(st, active.id);
       }
     }
-    void this.drainQueue(st);
+    if (drain) void this.drainQueue(st);
   }
 
   /** A sample reuses the current model and context without sending a message or creating a second turn. */
@@ -3087,6 +3233,7 @@ export class CodexAdapter implements AapHandler {
         status: busy ? "running" : cur.status === "error" ? "error" : "idle",
         capabilities: buildCodexCapabilities({
           running: busy,
+          noRevert: st.noRevert,
           locked: st.lockedByOtherWriter,
           providerUnavailable: st.providerUnavailable,
         }),

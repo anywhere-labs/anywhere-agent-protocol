@@ -53,7 +53,7 @@ type Source = "desktop" | "managed";
 type Factory = () => Promise<CodexRpcLike | undefined> | CodexRpcLike | undefined;
 interface Hooks {
   busy(id: string): boolean;
-  lost(id: string): void;
+  lost?(id: string): void;
   locked(err: unknown): boolean;
 }
 
@@ -79,6 +79,10 @@ export class DesktopRouter implements CodexRpcLike {
 
   constructor(private factories: Record<Source, Factory>, private hooks: Hooks, private idleMs = 60_000) {}
 
+  onLost(fn: (id: string) => void) {
+    const previous = this.hooks.lost;
+    this.hooks.lost = id => { previous?.(id); fn(id); };
+  }
   onClose(fn: (reason: string) => void) { this.closes.add(fn); }
   onNotification(fn: NotificationHandler) {
     this.listeners.add(fn);
@@ -122,7 +126,7 @@ export class DesktopRouter implements CodexRpcLike {
       for (const [id, owner] of this.owners) {
         if (owner !== rpc) continue;
         this.owners.delete(id);
-        if (!this.isClosed) this.hooks.lost(id);
+        if (!this.isClosed) this.hooks.lost?.(id);
       }
     });
     rpc.onNotification((method, params) => {
@@ -135,7 +139,7 @@ export class DesktopRouter implements CodexRpcLike {
     });
     rpc.setServerRequestHandler(async (method, params, requestId) => {
       const id = threadId(params);
-      if (!this.handler || (id && this.owners.has(id) && this.owners.get(id) !== rpc)) {
+      if (!this.handler || (id && this.owners.get(id) !== rpc)) {
         throw new Error("Request belongs to another Codex connection");
       }
       return this.handler(method, params, requestId);
@@ -168,9 +172,10 @@ export class DesktopRouter implements CodexRpcLike {
 
   /** Subscribe only to a thread the desktop already loaded. Browsing disk history must not take a lock. */
   async follow(id: string): Promise<any> {
-    if (this.owners.has(id) || this.isClosed) return;
+    if (this.isClosed) return;
     const current = this.following.get(id);
     if (current) return current;
+    if (this.owners.has(id)) return;
     const running = (async () => {
       const rpc = await this.get("desktop");
       if (!rpc) return;
@@ -190,7 +195,9 @@ export class DesktopRouter implements CodexRpcLike {
     const previous = this.owners.get(id);
     this.owners.set(id, rpc);
     try {
-      return await rpc.request("thread/resume", params);
+      const result = await rpc.request("thread/resume", params);
+      if (rpc.isClosed || this.owners.get(id) !== rpc) throw new Error("Codex thread disconnected during resume");
+      return result;
     } catch (err) {
       if (this.owners.get(id) === rpc) {
         if (previous && !previous.isClosed && !this.hooks.locked(err)) this.owners.set(id, previous);
