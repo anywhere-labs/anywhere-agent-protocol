@@ -209,3 +209,71 @@ test("unsupported review and terminal methods disable their own entries independ
   await assert.rejects(a.runSessionAction({ ...sid, action_id: "terminals" }, {}), /terminals unavailable/);
   await assert.rejects(a.runSessionAction({ ...sid, action_id: "terminals" }, {}), /Unknown terminal/);
 });
+
+test("Plan uses the selected catalog default and Default works without a model", async t => {
+  const { a, rpc, start } = await setup(t);
+  const state = a["states"].get("parent")!;
+  state.model = undefined;
+  await a.setSelections({ ...sid, values: { collaboration: "plan" } }, {});
+  await assert.rejects(start(), /Select a model/);
+  a["catalog"]!.models.push({ id: "fallback", displayName: "Fallback", description: "", efforts: [], defaultEffort: "medium" });
+  await start();
+  const sent = rpc.calls.find(call => call.method === "turn/start")!.params as any;
+  assert.equal(sent.collaborationMode.settings.model, "fallback");
+  rpc.push("turn/completed", { ...turn, turn: { id: "turn", status: "completed" } });
+  a["catalog"]!.models.length = 0;
+  await a.setSelections({ ...sid, values: { collaboration: "default" } }, {});
+  rpc.willRespond("turn/start", { turn: { id: "second" } });
+  await a.send({ ...sid, parts, client_msg_id: "second" }, {});
+  assert.equal((rpc.calls.at(-1)?.params as any).collaborationMode, undefined);
+});
+
+test("an unmaterialized thread queues locally and starts without an empty native id", async t => {
+  const { a, rpc } = await setup(t);
+  const state = a["states"].get("parent")!;
+  Object.assign(state, { exists: false, resumed: false, threadId: "" });
+  rpc.willRespond("thread/start", { thread: { id: "new-thread" } });
+  const result = await a.send({ ...sid, parts, delivery: "queue", client_msg_id: "first" }, {});
+  assert.equal(result.outcome, "queued");
+  await tick();
+  assert.ok(!rpc.calls.some(c => c.method.startsWith("thread/queue/")));
+  assert.equal((rpc.calls.find(c => c.method === "turn/start")?.params as any).threadId, "new-thread");
+});
+
+for (const timing of ["completed", "late completion", "unknown delivery"] as const) {
+  test("promoting a queued steer handles " + timing, async t => {
+    const { a, rpc, start, snapshot } = await setup(t);
+    await start();
+    const input = [...parts, { type: "localImage", path: "/test.png" }];
+    const entry = { id: "q", clientUserMessageId: "original", input };
+    rpc.willRespond("thread/queue/list", { data: [entry] });
+    rpc.push("thread/queue/changed", turn);
+    await tick();
+    rpc.willRespond("thread/queue/delete", { deleted: true });
+    let reject!: (e: Error) => void;
+    rpc.willRespond("turn/steer", new Promise((_, fail) => { reject = fail; }));
+    const pending = a.promoteQueued({ ...sid, queue_id: "q", mode: "steer" }, {});
+    await tick();
+    assert.equal(rpc.calls.at(-1)?.method, "turn/steer");
+    if (timing === "completed") {
+      rpc.push("turn/completed", { ...turn, turn: { id: "turn", status: "completed" } });
+      rpc.willRespond("turn/start", { turn: { id: "next" } });
+    } else if (timing === "late completion") {
+      const restored = { ...entry, id: "restored" };
+      rpc.willRespond("thread/queue/add", { queuedSubmission: restored });
+      rpc.willRespond("thread/queue/list", { data: [restored] });
+    }
+    reject(Error(timing === "unknown delivery" ? "timeout" : "no active turn to steer"));
+    if (timing === "unknown delivery") await assert.rejects(pending, /timeout/);
+    else {
+      const result = await pending;
+      assert.equal(result.outcome, timing === "completed" ? "started" : "queued");
+      const resubmitted = rpc.calls.slice().reverse().find(c => c.method === "turn/start" || c.method === "thread/queue/add")!.params as any;
+      assert.equal(resubmitted.clientUserMessageId, "original");
+      assert.deepEqual(resubmitted.input, input);
+      if (timing === "late completion") assert.equal(snapshot().queued[0]?.id, "restored");
+    }
+    assert.equal(rpc.calls.filter(c => c.method === "turn/start").length, timing === "completed" ? 2 : 1);
+    assert.equal(rpc.calls.filter(c => c.method === "thread/queue/add").length, timing === "late completion" ? 1 : 0);
+  });
+}

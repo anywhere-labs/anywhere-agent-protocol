@@ -61,7 +61,7 @@ import {
   type CodexModelProviderSummary,
   type CodexProviderCatalog,
 } from "./mapper.js";
-import { CodexRpc, REQUEST_RESOLVED, type CodexRpcLike, type RpcId, type ServerRequestHandler } from "./rpc.js";
+import { CodexRpc, CodexRpcError, REQUEST_RESOLVED, type CodexRpcLike, type RpcId, type ServerRequestHandler } from "./rpc.js";
 
 const AA_ATTACHMENT_PREVIEW_RE =
   /@(?:\/|~\/|[A-Za-z]:[/\\])[^\r\n@]*?[/\\]attachments[/\\](?:[^/\\\s@]+[/\\])?[0-9a-z]{4,14}-[0-9a-f]{12}-((?:[^\s@]+?\.[A-Za-z0-9]{1,10})(?=\s|@|$|[^\x00-\x7F])|[^\s@]+)/gu;
@@ -208,15 +208,14 @@ function isRolloutMissingError(err: unknown): boolean {
   return msg.includes("no rollout found") || msg.includes("list_turns is not supported");
 }
 
-/** True when an older server or test fake does not implement `thread/resume` or `thread/read`. */
+/** Older servers may omit methods or return only a JSON-RPC error code. */
 function isMethodUnsupportedError(err: unknown): boolean {
   const msg = rpcErrorMessage(err).toLowerCase();
   return (
     msg.includes("method not found") ||
     msg.includes("unknown method") ||
     msg.includes("-32601") ||
-    msg.includes("no response queued for thread/resume") ||
-    msg.includes("no response queued for thread/read")
+    (err instanceof CodexRpcError && err.code === -32601)
   );
 }
 
@@ -442,13 +441,7 @@ export class CodexAdapter implements AapHandler {
       managed: spawnManaged,
     }, {
       locked: isThreadLockedError,
-      busy: (id) => {
-        const st = this.stateByThread(id);
-        return Boolean(st && (st.turn || st.startingTurn || st.resuming || st.compacting ||
-          st.autoTitle === "sampling" || !this.engine.hasSession(st.id) || !this.engine.getTurns(st.id).length ||
-          this.engine.getQueued(st.id).length ||
-          [...this.pending.values()].some((request) => request.sessionId === st.id)));
-      },
+      busy: id => this.threadBusy(id),
     }, desktop.idleMs) : spawnManaged());
     this.children = new Children(this.rpc, this.engine, (raw, prev) => this.materializeRawTurns(raw, true, prev));
     if (this.rpc instanceof DesktopRouter) this.rpc.onLost((id) => {
@@ -943,6 +936,18 @@ export class CodexAdapter implements AapHandler {
   protected readonly toolOutputs = new Map<string, { sessionId: ID; turnId: ID; output: string; dirty: boolean }>();
   protected flushTimer: NodeJS.Timeout | null = null;
 
+  private threadBusy(id: string): boolean {
+    const child = this.children.find(id);
+    if (child && (child.active || child.reading || child.timer)) return true;
+    const st = this.stateByThread(id);
+    for (const request of this.pending.values()) {
+      if (request.params.threadId === id || request.sessionId === st?.id) return true;
+    }
+    return Boolean(st && (st.turn || st.startingTurn || st.resuming || st.compacting ||
+      st.autoTitle === "sampling" || !this.engine.hasSession(st.id) || !this.engine.getTurns(st.id).length ||
+      this.engine.getQueued(st.id).length));
+  }
+
   protected stateByThread(threadId: unknown): SessionState | undefined {
     return typeof threadId === "string" ? this.states.get(threadId) : undefined;
   }
@@ -1024,16 +1029,17 @@ export class CodexAdapter implements AapHandler {
       }
       return;
     }
-    const child = this.children.find(p.threadId);
+    const tid = p.threadId ?? p.turn?.threadId;
+    const child = this.children.find(tid);
     if (child && method !== "serverRequest/resolved") {
       if (method === "thread/closed" || method === "turn/completed") {
-        this.cancelPending(child.parent, method === "thread/closed" ? "thread" : "turn", p.threadId);
+        this.cancelPending(child.parent, method === "thread/closed" ? "thread" : "turn", tid);
       }
-      if (method === "thread/closed") this.children.invalidate(p.threadId);
+      if (method === "thread/closed") this.children.invalidate(tid);
       else this.children.changed(child);
       return;
     }
-    const st = this.stateByThread(child?.parent ?? p.threadId ?? p.turn?.threadId);
+    const st = this.stateByThread(child?.parent ?? tid);
     if (!st) return;
     if (st.early) {
       st.early.push({ method, params });
@@ -2473,7 +2479,7 @@ export class CodexAdapter implements AapHandler {
 
   private async followDesktop(st: SessionState): Promise<void> {
     if (st.following) return st.following;
-    if (!(this.rpc instanceof DesktopRouter) || st.resumed || st.providerUnavailable || st.startingTurn || st.turn) return;
+    if (!(this.rpc instanceof DesktopRouter) || !st.exists || st.resumed || st.providerUnavailable || st.startingTurn || st.turn) return;
     const events: NonNullable<SessionState["early"]> = [];
     st.early = events;
     st.following = this.rpc.follow(st.threadId).catch(() => undefined).then((result?: ThreadResumeResult) => {
@@ -3099,14 +3105,12 @@ export class CodexAdapter implements AapHandler {
       const delivery = params.delivery ?? "auto";
       if (params.command) await this.discover(st);
       if (delivery === "queue") {
+        if (!st.exists || !st.threadId) return this.enqueue(st, params);
         if (!st.resumed) await this.ensureResumed(st);
         if (st.features.queue === undefined) await st.features.refreshQueue(st.threadId);
         if (st.features.queue) {
           const input = this.toInput(params.parts, params.command, st.features);
-          const { queuedSubmission } = await this.rpc.request<{ queuedSubmission: { id: string } }>("thread/queue/add",
-            { threadId: st.threadId, input, clientUserMessageId: params.client_msg_id });
-          await st.features.refreshQueue(st.threadId).catch(() => undefined);
-          return { outcome: "queued" as const, queue_id: queuedSubmission.id };
+          return st.features.add(st.threadId, input, params.client_msg_id);
         }
         return this.enqueue(st, params);
       }
@@ -3174,10 +3178,11 @@ export class CodexAdapter implements AapHandler {
   ): Promise<SendResult> {
     const res = await this.withResumedThread(st, () => {
       const activePolicy = this.policyFor(st.mode, st.cwd);
+      const model = st.model ?? this.catalog?.models[0]?.id;
       return this.rpc.request<{ turn: { id: string } }>("turn/start", {
         threadId: st.threadId,
         input: items,
-        ...st.features.settings(st.model, st.effort),
+        ...st.features.settings(model, st.effort),
         clientUserMessageId: input.client_msg_id,
         cwd: st.cwd,
         ...(st.model ? { model: st.model } : {}),
@@ -3228,7 +3233,7 @@ export class CodexAdapter implements AapHandler {
     try {
       await this.rpc.request("turn/steer", { threadId: st.threadId, input: items, clientUserMessageId: input.client_msg_id, expectedTurnId: turn.id });
     } catch (err) {
-      throw new AapError("invalid_argument", `Cannot steer: ${err instanceof Error ? err.message : String(err)}`);
+      throw new AapError("invalid_argument", `Cannot steer: ${rpcErrorMessage(err)}`, { cause: err });
     } finally {
       st.steering.delete(input.client_msg_id);
     }
@@ -3280,7 +3285,19 @@ export class CodexAdapter implements AapHandler {
     if (st.features.queue) await st.features.remove(st.threadId, params.queue_id);
     else this.engine.setQueued(st.id, queued.filter((q) => q.id !== params.queue_id));
     const input = { client_msg_id: message.client_msg_id ?? message.id, parts: message.parts, ...(message.command ? { command: message.command } : {}) };
-    if (st.turn && params.mode === "steer") return this.steer(st, input, nativeInput);
+    if (st.turn && params.mode === "steer") {
+      try { return await this.steer(st, input, nativeInput); }
+      catch (err) {
+        // The deleted submission was definitely rejected. An unknown delivery
+        // (timeout or disconnect) must never trigger another write.
+        if (!(err instanceof AapError) ||
+            !/^(no active turn(?: to steer)?|turn not found)[.]?$/i.test(rpcErrorMessage(err.cause))) throw err;
+        if (!st.turn) return this.startTurn(st, input, nativeInput);
+        // Final notification is still in flight or another turn has begun.
+        if (nativeInput) return st.features.add(st.threadId, nativeInput, input.client_msg_id);
+        return this.enqueue(st, input);
+      }
+    }
     if (st.turn) await this.interruptAndWait(st);
     return this.startTurn(st, input, nativeInput);
   }

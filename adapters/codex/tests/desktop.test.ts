@@ -260,3 +260,38 @@ test("conversation rewind keeps the target, rejects file mode and checks for new
     assert.deepEqual((await adapter.getSnapshot(sid, {})).turns.map(t => t.id), ["history"]);
   } finally { await adapter.close(); }
 });
+
+test("managed idle release waits for the child and its approvals even when the parent is idle", async t => {
+  const managed = new FakeRpc();
+  let adapter: CodexAdapter;
+  const router = new DesktopRouter({ desktop: () => undefined, managed: () => managed },
+    { busy: id => adapter["threadBusy"](id), locked: () => false }, 20);
+  managed.willRespond("initialize", {});
+  managed.willRespond("model/list", { data: [] });
+  managed.willRespond("permissionProfile/list", { data: [] });
+  managed.willRespond("thread/start", { thread: { id: "first" } });
+  managed.willRespond("turn/start", { turn: { id: "t" } });
+  adapter = await CodexAdapter.connect({ rpc: router });
+  t.after(() => adapter.close());
+  await adapter.createSession({}, {});
+  await adapter.send({ ...sid, parts: [{ type: "text", text: "spawn" }], client_msg_id: "spawn" }, {});
+  managed.push("item/started", { ...thread, turnId: "t", item: {
+    id: "spawn", type: "collabAgentToolCall", receiverThreadIds: ["child"],
+  } });
+  const active = { thread: { turns: [{ id: "ct", status: "inProgress", items: [] }] } };
+  managed.willRespond("thread/read", active);
+  managed.willRespond("thread/resume", active);
+  await adapter.getSlot({ ...sid, slot_id: "subagent:child" }, {});
+  managed.push("turn/completed", { ...thread, turn: { id: "t", status: "completed" } });
+  await delay(65);
+  assert.equal(managed.isClosed, false);
+  const approval = managed.serverRequest("item/commandExecution/requestApproval", { threadId: "child", turnId: "ct" });
+  assert.ok(adapter["threadBusy"]("child"));
+  managed.willRespond("thread/read", { thread: { turns: [{ id: "ct", status: "completed", items: [] }] } });
+  managed.push("turn/completed", { turn: { threadId: "child", id: "ct", status: "completed" } });
+  assert.equal(adapter.engine.getInteractions("first").length, 0);
+  await approval;
+  for (let i = 0; i < 50 && !managed.isClosed; i++) await delay(10);
+  assert.equal(adapter.engine.getSlotSnapshot("first", "subagent:child").slot.status, "completed");
+  assert.equal(managed.isClosed, true);
+});

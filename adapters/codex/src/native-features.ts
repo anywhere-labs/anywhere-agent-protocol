@@ -1,5 +1,5 @@
 import { AapError, type AapSessionEngine, type Command, type QueuedMessage, type Selection, type TimelineItem } from "@anywhere-labs/aap";
-import type { CodexRpcLike } from "./rpc.js";
+import { CodexRpcError, type CodexRpcLike } from "./rpc.js";
 import { userMessage } from "./desktop-items.js";
 
 type Skill = { name: string; path: string; description: string; enabled: boolean };
@@ -41,7 +41,7 @@ export class Features {
 
   settings(model?: string, effort?: string) {
     const mode = this.modes.find(m => m.mode === this.collaboration);
-    if (!mode) return {};
+    if (!mode || (!model && mode.mode === "default")) return {};
     if (!model) throw new AapError("invalid_argument", "Select a model before switching collaboration mode");
     return { collaborationMode: { mode: mode.mode, settings: {
       model, reasoning_effort: effort ?? mode.reasoning_effort ?? null, developer_instructions: null,
@@ -93,12 +93,20 @@ export class Features {
       this.queue = true;
       if (JSON.stringify(existing) !== JSON.stringify(queue)) this.engine.setQueued(this.id, queue);
     } catch (err) {
-      if (!this.queue && /method not found|unknown (method|variant)|-32601|no response queued/i.test(String(err))) {
+      if (!this.queue && ((err instanceof CodexRpcError && err.code === -32601) ||
+          /method not found|unknown (method|variant)|-32601/i.test(String(err)))) {
         this.queue = false;
         return;
       }
       throw err;
     }
+  }
+
+  async add(threadId: string, input: unknown[], clientUserMessageId: string) {
+    const { queuedSubmission } = await this.rpc.request<{ queuedSubmission: { id: string } }>(
+      "thread/queue/add", { threadId, input, clientUserMessageId });
+    await this.refreshQueue(threadId).catch(() => undefined);
+    return { outcome: "queued" as const, queue_id: queuedSubmission.id };
   }
 
   async remove(threadId: string, queuedSubmissionId: string) {
