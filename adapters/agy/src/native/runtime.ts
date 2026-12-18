@@ -1,3 +1,4 @@
+import { commandItems, commandList, commands } from "./commands.js";
 import { launchHub } from "./hub.js";
 import { randomUUID } from "node:crypto";
 import { join, resolve } from "node:path";
@@ -5,7 +6,7 @@ import { homedir } from "node:os";
 import { isDeepStrictEqual } from "node:util";
 import { setTimeout as wait } from "node:timers/promises";
 
-import { AapError } from "@anywhere-labs/aap";
+import { AapError, type CommandInvocation } from "@anywhere-labs/aap";
 import type { AgyNotificationHandler, AgyRequestHandler } from "../jsonrpc.js";
 import type { AgyContentBlock, AgySessionSetupResult } from "../types.js";
 import type { Backend, Payload } from "./connect.js";
@@ -23,6 +24,7 @@ interface Session extends Projection {
   watching?: AbortController;
 
   reserved?: Lease;
+  command?: Payload[];
   observers: number;
   refreshing?: Promise<void>;
 }
@@ -134,6 +136,7 @@ export class NativeRuntime {
 
   private async create(cwd: string, signal?: AbortSignal) {
     let catalog: Catalog = {};
+    let availableCommands: ReturnType<typeof commandList> = [];
     const id = await this.handoff.create(async server => {
       catalog = await models(server, signal, true);
       const projectId = await projectFor(server, cwd, signal);
@@ -145,10 +148,11 @@ export class NativeRuntime {
       if (!cascadeId) throw new Error("Antigravity did not return a conversation ID");
       const meta = await server.call("GetConversationMetadata", { conversationId: cascadeId }, signal);
       if (meta.metadata?.projectId !== projectId) throw new AapError("busy", "Antigravity selected a different project");
+      availableCommands = commandList(await commands(server, cascadeId, projectId, catalog.currentModelId, signal));
       return cascadeId as string;
     });
     this.session(id).catalog = catalog;
-    return setup(id, catalog);
+    return { ...setup(id, catalog), availableCommands };
   }
 
   private update(id: string, state: Session, server: Backend, view: RecordView) {
@@ -164,6 +168,7 @@ export class NativeRuntime {
       state.catalog = await models(lease.backend, signal);
       const selected = lease.view.steps.slice().reverse().find(step => step.userInput)?.userInput?.userConfig?.plannerConfig?.planModel;
       if (selected) state.catalog.currentModelId = selected;
+      const availableCommands = commandList(await commands(lease.backend, id, lease.view.project, state.catalog.currentModelId, signal));
       if (replay) {
         state.steps = [];
         this.update(id, state, lease.backend, lease.view);
@@ -171,7 +176,7 @@ export class NativeRuntime {
       if (!lease.view.idle && !state.active) {
         setImmediate(() => this.watchExternal(id));
       }
-      return { ...setup(id, state.catalog), active: !lease.view.idle, ...outcome(lease.view) };
+      return { ...setup(id, state.catalog), availableCommands, active: !lease.view.idle, ...outcome(lease.view) };
     } finally { lease.release(lease.view); }
   }
 
@@ -226,7 +231,7 @@ export class NativeRuntime {
     })().finally(() => { state.refreshing = undefined; });
   }
 
-  async prepare(id: string, signal?: AbortSignal) {
+  async prepare(id: string, signal?: AbortSignal, command?: CommandInvocation) {
     const state = this.session(id);
     if (state.refreshing) await state.refreshing;
     if (state.active || state.reserved || state.wasRunning) throw new AapError("busy", "Antigravity is processing this conversation");
@@ -241,11 +246,24 @@ export class NativeRuntime {
       this.emit("native/end", { sessionId: id, ...outcome(lease.view) });
     }
     state.reserved = lease;
+    try {
+      // A previous command catalog may belong to a retired backend or another model.
+      if (command) state.command = commandItems(
+        await commands(lease.backend, id, lease.view.project, state.catalog.currentModelId, signal), command);
+    } catch (err) {
+      state.reserved = undefined;
+      lease.release(lease.view);
+      throw err;
+    }
   }
 
   private async send(id: string, blocks: AgyContentBlock[]) {
     const state = this.session(id);
     const body = message(id, blocks, state.catalog.currentModelId);
+    if (state.command) {
+      body.items.unshift(...state.command);
+      state.command = undefined;
+    }
     if (state.active) {
       const active = state.active;
       const backend = this.handoff.owner(id);

@@ -20,6 +20,8 @@ const response = { type: "CORTEX_STEP_TYPE_PLANNER_RESPONSE", status: done, plan
 class FakeBackend implements Backend {
   constructor(public kind: Backend["kind"], public id = String(kind)) {}
   calls: Method[] = [];
+  commands: Payload[] = [];
+  sent?: Payload;
   closed = false;
   get exited() { return this.closed; }
   idle = true;
@@ -34,6 +36,9 @@ class FakeBackend implements Backend {
     assert.ok(!this.closed, "a retired process cannot be used");
     this.calls.push(method);
     switch (method) {
+      case "GetSlashCommands":
+        assert.equal(body.cascadeConfig.plannerConfig.planModel, "MODEL_A");
+        return { commands: this.commands };
       case "GetCascadeModelConfigData":
         return { clientModelConfigs: [{ modelOrAlias: { model: "MODEL_A" }, label: "Model A" }] };
       case "ListProjects": return { projectIds: [this.project] };
@@ -49,6 +54,7 @@ class FakeBackend implements Backend {
         status: this.idle ? "CASCADE_RUN_STATUS_IDLE" : "CASCADE_RUN_STATUS_RUNNING",
       };
       case "SendUserCascadeMessage":
+        this.sent = body;
         assert.equal(body.cascadeConfig.plannerConfig.planModel, "MODEL_A");
         this.steps.push(prompt);
         if (this.mode === "unknown") throw new Error("connection lost after delivery");
@@ -416,4 +422,33 @@ test("desktop cancellation reaches both the external observer and AA steering th
     assert.equal(result.stopReason, "cancelled");
     assert.equal(end, "cancelled");
   } finally { await runtime.close(); }
+});
+
+test("commands are discovered per project, validated again, and sent as a native scope item", async () => {
+  const server = new FakeBackend("managed");
+  const dir = await mkdtemp(join(tmpdir(), "aap-slash-"));
+  const info = { name: "plan", type: "SLASH_COMMAND_TYPE_SYSTEM", modelFacingText: "server-only prompt" };
+  server.commands = [{ info }, { info: { ...info, name: "custom" }, arguments: [{ name: "required" }] }];
+  const adapter = await AgyAgentAdapter.connect({ geminiDir: dir, native: {
+    desktopRunning: async () => false, managed: async () => server, idleMs: 0,
+  } });
+  try {
+    const { session } = await adapter.createSession({ cwd: process.cwd() }, {});
+    const sid = { session_id: session.id };
+    const { commands } = await adapter.getCommands(sid, {});
+    assert.equal(session.capabilities.run_command.available, true);
+    assert.deepEqual(commands.map(c => [c.name, c.source]), [["plan", "builtin"]]);
+    assert.ok(!JSON.stringify(commands).includes(info.modelFacingText));
+    await adapter.runCommand({ ...sid, command_id: "plan", args: "only docs" }, {});
+    await until(adapter, "idle");
+    assert.deepEqual(server.sent?.items, [{ item: { slashCommand: { info } } }, { text: "only docs" }]);
+    server.commands = [];
+    await assert.rejects(adapter.runCommand({ ...sid, command_id: "plan" }, {}), /unavailable/);
+    assert.equal(server.calls.filter(m => m === "SendUserCascadeMessage").length, 1);
+    await adapter.send(request, {});
+    await until(adapter, "idle");
+  } finally {
+    await adapter.close();
+    await rm(dir, { recursive: true, force: true });
+  }
 });

@@ -1003,7 +1003,7 @@ export class AgyAgentAdapter implements AapHandler {
       throw mapped;
     }
   }
-  protected buildSessionCapabilities(st: { running: boolean }) {
+  protected buildSessionCapabilities(st: { running: boolean; commands?: Command[] }) {
     const prompt = this.init.agentCapabilities?.promptCapabilities;
     const result = buildAgyCapabilities({
       running: st.running,
@@ -1011,7 +1011,7 @@ export class AgyAgentAdapter implements AapHandler {
       supportsAudio: Boolean(prompt?.audio),
       supportsFork: this.init.agentCapabilities?.sessionCapabilities?.fork != null,
     });
-    if (!this.options.spawner) {
+    if (!this.options.spawner && !st.commands?.length) {
       result.run_command = cap(false);
     }
     return result;
@@ -3625,6 +3625,7 @@ export class AgyAgentAdapter implements AapHandler {
     if (!acc) throw new AapError("invalid_argument", "Cannot steer: no active turn");
     const worker = await this.pool.ensureWorker(st.appDataDir, st.agentPersona);
     await this.ensureSessionOpenOnWorker(st, worker, signal);
+    if (worker.rpc instanceof NativeRuntime && input.command) throw new AapError("busy", "Wait for the current task before running a command");
     const blocks = await aapPartsToAgyPrompt(input.parts, input.command, this.promptEncodingOptions());
     if (!st.running || st.activeTurn !== acc) {
       throw new AapError("invalid_argument", "Cannot steer: no active turn");
@@ -3684,8 +3685,9 @@ export class AgyAgentAdapter implements AapHandler {
   ): Promise<SendResult> {
     const worker = await this.pool.ensureWorker(st.appDataDir, st.agentPersona);
     await this.ensureSessionOpenOnWorker(st, worker, _signal);
-    const blocks = await aapPartsToAgyPrompt(input.parts, input.command, this.promptEncodingOptions());
-    if (worker.rpc instanceof NativeRuntime) await worker.rpc.prepare(st.sessionId, _signal);
+    const native = worker.rpc instanceof NativeRuntime ? worker.rpc : undefined;
+    const blocks = await aapPartsToAgyPrompt(input.parts, native ? undefined : input.command, this.promptEncodingOptions());
+    if (native) await native.prepare(st.sessionId, _signal, input.command);
     const seq = this.engine.allocateTurnSeq(st.sessionId);
     const turnId = `turn_${seq}`;
     const now = new Date().toISOString();

@@ -131,6 +131,7 @@ export interface AgySessionModeState {
 }
 
 export interface AgyAvailableCommand {
+  builtin?: boolean;
   name: string;
   description?: string;
   input?: { hint?: string } | null;

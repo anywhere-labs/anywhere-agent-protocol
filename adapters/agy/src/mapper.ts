@@ -783,7 +783,7 @@ export function mapAgyCommands(commands: readonly AgyAvailableCommand[] | null |
     const cleanName = normalizeCommandName(cmd.name);
     if (!cleanName || seen.has(cleanName)) continue;
     seen.add(cleanName);
-    const isBuiltin = BUILTIN_AGY_COMMAND_NAMES.has(cleanName);
+    const isBuiltin = cmd.builtin ?? BUILTIN_AGY_COMMAND_NAMES.has(cleanName);
     const defaultMatch = DEFAULT_AGY_COMMANDS.find((c) => c.name === cleanName);
     const placeholder =
       cmd.input?.hint ??

@@ -2,7 +2,7 @@ import { request, type IncomingMessage } from "node:http";
 
 export const service = "/exa.language_server_pb.LanguageServerService/";
 export const unary = [
-  "ListProjects", "ReadProjects", "CreateProject", "GetCascadeModelConfigData",
+  "GetSlashCommands", "ListProjects", "ReadProjects", "CreateProject", "GetCascadeModelConfigData",
   "GetAllCascadeTrajectories", "GetConversationMetadata", "GetCascadeTrajectory",
   "WaitForConversationFullyIdle", "StartCascade", "SendUserCascadeMessage",
   "DeleteCascadeTrajectory", "ForkConversation", "UpdateConversationAnnotations", "HandleCascadeUserInteraction", "CancelCascadeInvocation",

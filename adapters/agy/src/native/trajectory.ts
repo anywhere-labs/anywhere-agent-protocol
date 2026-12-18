@@ -71,7 +71,7 @@ export function setup(id: string, catalog: NonNullable<AgySessionSetupResult["mo
 }
 
 export function message(id: string, blocks: AgyContentBlock[], model?: string) {
-  const items: { text: string }[] = [];
+  const items: Payload[] = [];
   const images: { mimeType: string; base64Data: string }[] = [];
   for (const part of blocks) {
     if (part.type === "text") items.push({ text: part.text });
@@ -106,7 +106,10 @@ export function projectSteps(id: string, view: RecordView, state: Projection, se
     };
     if (step.userInput) {
       if (!prev) chunk("user_message_chunk", step.userInput.userResponse ||
-        (step.userInput.items ?? []).map((item: Payload) => item.text ?? "").join(""));
+        (step.userInput.items ?? []).map((item: Payload) => {
+          const name = item.item?.slashCommand?.info?.name;
+          return name ? "/" + name + " " : item.text ?? "";
+        }).join("").trimEnd());
     } else if (step.plannerResponse) {
       for (const [field, kind] of [["response", "agent_message_chunk"], ["thinking", "agent_thought_chunk"]] as const) {
         const old = prev?.plannerResponse?.[field] ?? "";
