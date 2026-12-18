@@ -103,6 +103,10 @@ test("watching a loaded desktop thread attaches to the active turn, disk history
       assert.equal(snap.session.status, id === "first" ? "running" : "idle");
     }
     assert.equal(desktop.calls.filter(c => c.method === "thread/resume").length, 1);
+    desktop.push("item/started", { threadId: "first", turnId: "t",
+      item: { id: "from-desktop", type: "userMessage", content: [{ type: "text", text: "desktop question" }] } });
+    const current = await adapter.getSnapshot({ session_id: "first" }, {});
+    assert.equal(current.turns.at(-1)?.items.at(-1)?.type, "user");
     desktop.willRespond("turn/interrupt", {});
     const interrupt = adapter.interrupt({ session_id: "first" }, {});
     setImmediate(() => desktop.push("turn/completed", { threadId: "first", turn: { id: "t", status: "interrupted" } }));

@@ -333,7 +333,7 @@ function parseProviderCatalogFromConfig(config: Record<string, unknown> | undefi
 /** True when another Codex process (e.g. Codex Desktop or another CLI) holds this thread's exclusive writer lock. */
 function isThreadLockedError(err: unknown): boolean {
   const msg = rpcErrorMessage(err).toLowerCase();
-  if (msg.includes("already has an active writer") || msg.includes("active writer")) return true;
+  if (msg.includes("already has an active writer")) return true;
   if (err && typeof err === "object" && "data" in err) {
     const data = (err as { data?: unknown }).data;
     if (data && typeof data === "object" && (data as Record<string, unknown>).reason === "thread_active_writer") {
@@ -1090,7 +1090,11 @@ export class CodexAdapter implements AapHandler {
     const turn = this.ensureTurnFor(st, turnId);
     let acc = this.texts.get(itemId);
     if (!acc) {
-      acc = { sessionId: st.id, turnId: turn, seq: this.engine.allocateItemSeq(st.id, turn), type, text: "", dirty: false };
+      const previous = this.engine.getItem(st.id, turn, itemId);
+      const prefix = previous?.type === "message"
+        ? previous.parts.map(part => part.type === "text" ? part.text : "").join("")
+        : previous?.type === "thinking" ? previous.text : "";
+      acc = { sessionId: st.id, turnId: turn, seq: previous?.seq ?? this.engine.allocateItemSeq(st.id, turn), type, text: prefix, dirty: false };
       this.texts.set(itemId, acc);
     }
     acc.text += delta;
@@ -1219,8 +1223,11 @@ export class CodexAdapter implements AapHandler {
     const seq = existing?.seq ?? this.texts.get(id)?.seq ?? this.engine.allocateItemSeq(st.id, turn);
     switch (item.type) {
       case "userMessage": {
-        // Live, the adapter already recorded the user's message when it sent it; only history needs it.
-        if (!this.replay) return;
+        // Desktop-originated turns arrive entirely through notifications. Suppress our own echo.
+        if (!this.replay && (!(this.rpc instanceof DesktopRouter) ||
+            this.engine.getItem(st.id, turn, "u_" + turn) ||
+            this.engine.getTurn(st.id, turn)?.items.some(it => it.type === "user" &&
+              it.client_msg_id && it.client_msg_id === item.clientUserMessageId))) return;
         const parts = (Array.isArray(item.content) ? item.content : []).flatMap((c: any) =>
           c?.type === "text" && typeof c.text === "string" && c.text ? [{ type: "text" as const, text: c.text }] : [],
         );

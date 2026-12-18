@@ -39,11 +39,13 @@ yarn test
 | `@anywhere-labs/aap/adapters` | [`packages/aap-ts/src/adapters.ts`](packages/aap-ts/src/adapters.ts) | 适配器共用工具：子进程环境隔离与 Windows 启动、stdio JSON-RPC 连接、ACP 风格错误与表单映射 |
 | `@anywhere-labs/aap-adapter-acp` | [`adapters/acp/`](adapters/acp/README.md) | ACP v2 / v1 适配器 |
 | `@anywhere-labs/aap-adapter-claude` | [`adapters/claude/`](adapters/claude/README.md) | Claude Code 适配器，通过 Claude Agent SDK 驱动 |
-| `@anywhere-labs/aap-adapter-codex` | [`adapters/codex/`](adapters/codex/README.md) | Codex 适配器，通过 `codex app-server` JSON-RPC 驱动。实验性桌面接入可通过本机 Go 代理跟随运行中的会话，按写锁归属选择后台 |
+| `@anywhere-labs/aap-adapter-codex` | [`adapters/codex/`](adapters/codex/README.md) | Codex 适配器，通过 `codex app-server` JSON-RPC 驱动 |
 | `@anywhere-labs/aap-adapter-agy` | [`adapters/agy/`](adapters/agy/README.md) | Antigravity 适配器，通过 `agy acp` 驱动并读取本地数据目录 |
 | `@anywhere-labs/aap-adapter-pi` | [`adapters/pi/`](adapters/pi/README.md) | Pi 适配器，通过 `pi --mode rpc` 与本地 JSONL 树直读驱动，支持权限/计划模式与 Project Trust |
 
 ---
+
+可选的 [Codex 桌面接入](adapters/codex/README.md#experimental-desktop-transport) 通过本机 Go 代理跟随运行中的对话，按写锁归属选择后台。
 
 ## 快速开始
 

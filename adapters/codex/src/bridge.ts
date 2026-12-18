@@ -6,6 +6,8 @@ export interface CodexBridge {
   /** Private per-run URL for an isolated App Server's chatgpt_base_url. */
   chatgptBaseUrl: string;
   endpoint(): CodexBridgeEndpoint | undefined;
+  /** Aborted immediately on stop or process failure, so the supervisor can stop its host. */
+  signal: AbortSignal;
   close(): void;
 }
 
@@ -13,11 +15,13 @@ export interface CodexBridge {
 export function startCodexBridge(executable: string): Promise<CodexBridge> {
   return new Promise((resolve, reject) => {
     const child = spawn(executable, [], { stdio: ["ignore", "pipe", "ignore"], windowsHide: true });
+    const shutdown = new AbortController();
     let stopped = false;
     function close() {
       if (stopped) return;
       stopped = true;
       clearTimeout(timer);
+      shutdown.abort();
       child.kill();
       reject(new Error("Codex bridge failed to start"));
     }
@@ -34,7 +38,7 @@ export function startCodexBridge(executable: string): Promise<CodexBridge> {
             !/^\/[a-z2-7]{32,}\/backend-api\/$/i.test(url.pathname) ||
             typeof key !== "string" || key.length < 32) return close();
         clearTimeout(timer);
-        resolve({ chatgptBaseUrl, endpoint: () => stopped ? undefined : { port, key }, close });
+        resolve({ chatgptBaseUrl, signal: shutdown.signal, endpoint: () => stopped ? undefined : { port, key }, close });
       } catch { close(); }
     });
   });

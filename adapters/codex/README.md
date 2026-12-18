@@ -34,7 +34,7 @@ const bridge = await startCodexBridge(absoluteBridgePath);
 try {
   // Host-specific setup. Set chatgpt_base_url only in a disposable profile.
   // Initialize the host and explicitly enable remoteControl/enable with ephemeral: true.
-  const host = await launchIsolatedHost(bridge.chatgptBaseUrl);
+  const host = await launchIsolatedHost(bridge.chatgptBaseUrl, bridge.signal);
   try {
     const adapter = await CodexAdapter.connect({ desktop: { endpoint: bridge.endpoint, idleMs: 60_000 } });
     try { await serve(adapter); } finally { await adapter.close(); }
@@ -42,6 +42,6 @@ try {
 } finally { bridge.close(); }
 ```
 
-`launchIsolatedHost` and `serve` are supplied by the embedding application. Use one trusted supervisor per profile. Both processes must see the same Codex home, account and workspace. Never save the bridge URL in a daily profile or print either endpoint. The bridge listens on an ephemeral IPv4 loopback port, issues a per-run host path and enrollment token, and authenticates one adapter by mutual HMAC challenge. It forwards other backend requests (potentially including account headers) to the fixed HTTPS ChatGPT upstream. A local HTTP listener cannot protect a host that continues sending credentials after another process rebinds the port. Keep experiments isolated, use test accounts, stop the host on bridge exit and discard its configuration before stopping the bridge. No automatic installation or persistent desktop configuration changes. Cloud/mobile pairing and coexistence are unverified and pairing routes are disabled.
+`launchIsolatedHost` and `serve` are supplied by the embedding application. Have the supervisor stop the host as soon as the bridge signal aborts. Use one trusted supervisor per profile. Both processes must see the same Codex home, account and workspace. Never save the bridge URL in a daily profile or print either endpoint. The bridge listens on an ephemeral IPv4 loopback port, issues a per-run host path and enrollment token, and authenticates one adapter by mutual HMAC challenge. It forwards other backend requests (potentially including account headers) to the fixed HTTPS ChatGPT upstream. A local HTTP listener cannot protect a host that continues sending credentials after another process rebinds the port. Keep experiments isolated, use test accounts, stop the host on bridge exit and discard its configuration before stopping the bridge. No automatic installation or persistent desktop configuration changes. Cloud/mobile pairing and coexistence are unverified and pairing routes are disabled.
 
 New threads prefer a connected desktop. Opening a loaded desktop thread subscribes to its running turn. Disk-only reads stay passive. A writer conflict on resume permits one attempt on the other server. If both are locked the thread stays read-only. A failed delivery is never retried across servers. The managed process releases idle threads after 60 seconds by default (0 disables this). Pending work and unsaved empty threads keep it alive. Reopening after a lost connection rechecks the host. Closing AAP leaves the desktop host running.
