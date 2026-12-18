@@ -770,15 +770,16 @@ export class AgyAgentAdapter implements AapHandler {
     }
   }
 
-  private async checkAuth(signal?: AbortSignal) {
+  private async checkAuth(signal?: AbortSignal, explicit = false) {
     if (this.options.spawner || this.desktopBlocked) return;
     const worker = await this.pool.ensureWorker(this.createAppDataDirValue);
     if (!(worker.rpc instanceof NativeRuntime)) return;
-    const result = await worker.rpc.auth(signal).catch(() => undefined);
+    const result = await worker.rpc.auth(signal, explicit).catch(() => undefined);
     if (result) {
       this.authenticated = result.authenticated;
       this.accountLabel = result.label;
       this.syncAgentDescriptor();
+      return result;
     }
   }
 
@@ -2794,7 +2795,12 @@ export class AgyAgentAdapter implements AapHandler {
     params: { agent?: string; method_id: string; input?: Record<string, string> },
     ctx: CallOptions,
   ): Promise<AuthenticateResult> {
-    if (!this.options.spawner) return { status: "pending_external", instructions: "Sign in with Antigravity Desktop or run agy login for CLI sessions." };
+    if (!this.options.spawner) {
+      await this.checkDesktop();
+      const auth = await this.checkAuth(ctx.signal, true);
+      if (auth?.authenticated) return { status: "authenticated", ...(auth.label ? { account_label: auth.label } : {}) };
+      return { status: "pending_external", instructions: "Sign in with Antigravity Desktop or run agy login for CLI sessions." };
+    }
     const methodId = params.method_id.trim();
     if (!methodId) throw new AapError("invalid_argument", "method_id is required");
     const methods = this.init.authMethods ?? [];
@@ -3930,7 +3936,9 @@ export class AgyAgentAdapter implements AapHandler {
     const tokensBefore = ref.tokensBefore ?? positiveIntOrUndefined(existing.ext?.["aap/tokens_before"]);
     if (tokensBefore !== undefined && tokensAfter >= tokensBefore) return;
     const prevAfter = positiveIntOrUndefined(existing.ext?.["aap/tokens_after"]);
-    if (prevAfter === tokensAfter) return;
+    // The first native usage after compaction belongs to the checkpoint.
+    // Later usage updates describe the growing conversation.
+    if (prevAfter === tokensAfter || (!this.options.spawner && prevAfter !== undefined)) return;
     const nextExt: Record<string, unknown> = {
       ...(existing.ext ?? {}),
       ...(tokensBefore !== undefined ? { "aap/tokens_before": tokensBefore } : {}),
@@ -4483,8 +4491,9 @@ export class AgyAgentAdapter implements AapHandler {
       const st = this.managedSessions.get(params.sessionId);
       if (!st) return;
       if (method === "native/checkpoint") {
+        this.flushPendingDeltas(st.sessionId);
         const turns = this.engine.getTurns(st.sessionId);
-        const i = turns.findIndex(t => t.items.some(it => it.stable_id === params.next));
+        const i = turns.findIndex(t => t.items.find(it => it.type === "user")?.stable_id === params.next);
         const turn = turns[i - 1];
         if (turn) this.engine.upsertTurn(st.sessionId, { ...turn, checkpoint: { files_restorable: true } });
         return;

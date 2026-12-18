@@ -26,6 +26,8 @@ class FakeBackend implements Backend {
   reverted?: Payload;
   appended?: Payload[];
   edits = false;
+  previewIndexes: number[] = [];
+  emptyPreview?: number;
   child?: FakeBackend;
   sent?: Payload;
   closed = false;
@@ -49,7 +51,9 @@ class FakeBackend implements Backend {
         this.forkIndex = body.forkAtStepIndex;
         return { newCascadeId: "branch" };
       case "GetTurnDiff": return { fileDiffs: { "file:///tmp/file": { originalContents: "old", modifiedContents: "new" } } };
-      case "GetRevertPreview": return { codeEditPreviews: this.edits ? [{}] : [] };
+      case "GetRevertPreview":
+        this.previewIndexes.push(body.stepIndex);
+        return { codeEditPreviews: this.edits && this.emptyPreview !== body.stepIndex ? [{}] : [] };
       case "RevertToCascadeStep":
         this.reverted = body;
         this.steps.splice(body.stepIndex + 1);
@@ -75,7 +79,7 @@ class FakeBackend implements Backend {
       case "SendUserCascadeMessage":
         this.sent = body;
         assert.equal(body.cascadeConfig.plannerConfig.planModel, "MODEL_A");
-        this.steps.push(prompt);
+        this.steps.push(body.images?.length ? { ...prompt, userInput: { images: body.images } } : prompt);
         if (this.mode === "unknown") throw new Error("connection lost after delivery");
         if (this.mode === "normal") this.steps.push(...(this.appended ?? [response]));
         else {
@@ -478,6 +482,9 @@ test("native auth, changing the model and a disappearing command invalidate the 
     const auth = async () => (await adapter.getAgents({}, {})).agents[0]!.auth;
     assert.equal((await auth()).status, "unauthenticated");
     first.auth = true;
+    assert.equal((await auth()).status, "unauthenticated");
+    assert.equal(first.calls.filter(m => m === "GetAuthStatus").length, 1);
+    assert.equal((await adapter.authenticate({ method_id: "terminal-login" }, {})).status, "authenticated");
     assert.equal((await auth()).account_label, "user@example.org");
     first.commands = [{ info: { name: "compact", type: "SLASH_COMMAND_TYPE_SYSTEM" } }];
     await adapter.setSelections({ ...sid, values: { model: "MODEL_B" } }, {});
@@ -634,4 +641,150 @@ test("Sidecar health is cached only for the same reachable descriptor", async ()
     server.close();
     await rm(dir, { recursive: true, force: true });
   }
+});
+
+test("passive agent snapshots never cold-start a managed backend and share live auth probes", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "aap-discovery-"));
+  const first = new FakeBackend("managed");
+  const desktop = new FakeBackend("desktop");
+  let launches = 0, visible = false;
+  const adapter = await AgyAgentAdapter.connect({ geminiDir: dir, native: {
+    managed: async () => { launches++; return first; },
+    desktop: async () => visible ? desktop : undefined, desktopRunning: async () => visible,
+  } });
+  const watch = async () => {
+    const it = adapter.watchAgents({}, {})[Symbol.asyncIterator]();
+    try { assert.equal((await it.next()).value.type, "agents_snapshot"); }
+    finally { await it.return?.(); }
+  };
+  try {
+    await adapter.getAgents({}, {});
+    await watch();
+    assert.equal(launches, 0);
+    assert.equal(first.calls.length, 0);
+    visible = true;
+    desktop.auth = true;
+    const [result] = await Promise.all([adapter.getAgents({}, {}), watch()]);
+    assert.equal(result.agents[0]?.auth.account_label, "user@example.org");
+    assert.equal(desktop.calls.filter(method => method === "GetAuthStatus").length, 1);
+    assert.equal(launches, 0);
+    visible = false;
+    assert.equal((await adapter.authenticate({ method_id: "terminal-login" }, {})).status, "pending_external");
+    assert.equal(launches, 1);
+    assert.equal((await adapter.getAgents({}, {})).agents[0]?.auth.status, "unauthenticated");
+    assert.equal(first.calls.filter(method => method === "GetAuthStatus").length, 1);
+  } finally {
+    await adapter.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("all recoverable boundaries survive hydration, including before an empty preview", async () => {
+  await exercise(async ({ adapter, first }) => {
+    const sid = { session_id: "first" };
+    const edit = { type: "CORTEX_STEP_TYPE_CODE_ACTION", status: done, codeAction: {} };
+    first.edits = true;
+    first.steps = [prompt, response, prompt, edit, response, prompt, edit, response, prompt, edit];
+    const reload = async () => {
+      await adapter.runSessionAction({ ...sid, action_id: "reload" }, {});
+      return (await until(adapter, "idle")).turns.map(t => t.checkpoint?.files_restorable ?? false);
+    };
+    assert.deepEqual(await reload(), [true, true, true, false]);
+    assert.deepEqual(first.previewIndexes, [1, 4, 7]);
+    first.previewIndexes.length = 0;
+    first.emptyPreview = 7;
+    assert.deepEqual(await reload(), [true, true, false, false]);
+    assert.deepEqual(first.previewIndexes, [1, 4, 7]);
+    await adapter.send(request, {});
+    await until(adapter, "idle");
+    assert.deepEqual(first.previewIndexes, [1, 4, 7], "a text turn has no new file changes to preview");
+  });
+});
+
+test("image-only prompts keep live attachments, replay one stable user item and permit fork and rewind", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "aap-image-"));
+  try {
+    const path = join(dir, "sample.png");
+    await writeFile(path, Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aY3cAAAAASUVORK5CYII=", "base64"));
+    await exercise(async ({ adapter, first }) => {
+      const sid = { session_id: "first" };
+      await adapter.send({ ...request, parts: [{ type: "attachment", path, media_type: "image/png" }] }, {});
+      const live = await until(adapter, "idle");
+      const user = live.turns[0]?.items[0];
+      assert.equal(first.sent?.images.length, 1);
+      assert.ok(user?.type === "user" && user.parts[0]?.type === "attachment");
+      assert.equal(user.stable_id, "trajectory:0");
+      await adapter.send({ ...request, client_msg_id: "next" }, {});
+      await until(adapter, "idle");
+      await adapter.forkSession({ ...sid, upto_turn_id: live.turns[0]!.id }, {});
+      assert.equal(first.forkIndex, 1);
+      await adapter.runSessionAction({ ...sid, action_id: "reload" }, {});
+      const replay = await until(adapter, "idle");
+      const users = replay.turns.flatMap(t => t.items.filter(item => item.type === "user"));
+      assert.deepEqual(users.map(item => item.stable_id), ["trajectory:0", "trajectory:2"]);
+      assert.deepEqual(users[0]?.parts, [{ type: "text", text: "[Image]" }]);
+      await adapter.rewindSession({ ...sid, after_turn_id: replay.turns[0]!.id }, {});
+      assert.equal(first.reverted?.stepIndex, 1);
+    });
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});
+
+test("a child acquires its own lease before the idle parent returns to the pool", async () => {
+  const { ChildTimelines } = await import("../src/native/children.js");
+  const server = new FakeBackend("managed");
+  server.steps = [{ type: "CORTEX_STEP_TYPE_INVOKE_SUBAGENT", status: done,
+    invokeSubagent: { results: [{ conversationId: "child" }] } }];
+  server.child = new FakeBackend("managed");
+  server.child.idle = false;
+  const handoff = new Handoff({ managed: async () => server, running: async () => false,
+    desktop: async () => undefined, idleMs: 15 });
+  const stop = new AbortController();
+  const children = new ChildTimelines(handoff, stop.signal, () => {}, async () => ({}));
+  const lease = await handoff.acquire("first");
+  const acquire = handoff.acquire.bind(handoff);
+  let resume!: () => void;
+  const gate = new Promise<void>(resolve => { resume = resolve; });
+  handoff.acquire = async (...args) => { await gate; return acquire(...args); };
+  let released = false;
+  try {
+    const updating = children.update("first", server, lease.view).then(() => {
+      lease.release(lease.view);
+      released = true;
+    });
+    await wait(55);
+    assert.equal(released, false);
+    assert.equal(server.closed, false);
+    resume();
+    await updating;
+    await wait(55);
+    assert.equal(server.closed, false);
+    server.child.idle = true;
+    server.child.steps = [response];
+    for (let i = 0; i < 100 && !server.closed; i++) await wait(10);
+    assert.equal(server.closed, true);
+    assert.equal(children.busy("first"), false);
+  } finally {
+    resume();
+    stop.abort();
+    lease.release();
+    await handoff.close();
+  }
+});
+
+test("compaction uses the first model usage past intervening system and user steps", async () => {
+  const { projectSteps } = await import("../src/native/trajectory.js");
+  const updates: Payload[] = [];
+  const steps = [
+    { ...response, metadata: { modelUsage: { inputTokens: 700, outputTokens: 10 } } },
+    { type: "CORTEX_STEP_TYPE_CHECKPOINT", status: done, checkpoint: { sessionSummary: "ok" } },
+    { type: "CORTEX_STEP_TYPE_SYSTEM_MESSAGE", status: done, systemMessage: {} },
+    prompt,
+    { ...response, metadata: { modelUsage: { inputTokens: 50, cacheReadTokens: "20", outputTokens: 5 } } },
+    { ...response, metadata: { modelUsage: { inputTokens: 80, outputTokens: 4 } } },
+  ];
+  projectSteps("first", { idle: true, project: "project", track: "track", steps },
+    { steps: [], approvals: new Map() }, new FakeBackend("managed"), u => updates.push(u), async () => ({}));
+  const notice = updates.find(u => u.sessionUpdate === "checkpoint");
+  assert.equal(notice?.tokensBefore, 710);
+  assert.equal(notice?.tokensAfter, 75);
 });

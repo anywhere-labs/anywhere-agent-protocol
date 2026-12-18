@@ -28,6 +28,7 @@ interface Session extends Projection {
 
   reserved?: Lease;
   editing?: boolean;
+  previews?: { backend: string; track: string; checked: Map<number, number> };
   command?: Payload[];
   observers: number;
   refreshing?: Promise<void>;
@@ -116,14 +117,35 @@ export class NativeRuntime {
 
   canCreate() { return this.handoff.canCreate(); }
 
-  async auth(signal?: AbortSignal) {
-    return this.handoff.inspect(async server => {
-      const { authResult } = await server.call("GetAuthStatus", {}, signal);
-      if (!authResult?.hasValidAuth) return { authenticated: false };
-      const { userStatus } = await server.call("GetUserStatus", {}, signal).catch(() => ({ userStatus: undefined }));
-      const label = userStatus?.email || userStatus?.name;
-      return { authenticated: true, label: typeof label === "string" ? label : undefined };
-    });
+  private authCache?: {
+    backend: string;
+    expires: number;
+    result: Promise<{ authenticated: boolean; label?: string }>;
+  };
+
+  async auth(signal?: AbortSignal, explicit = false) {
+    const read = (server: Backend) => {
+      const cached = this.authCache;
+      if (!explicit && cached?.backend === server.id && cached.expires > Date.now()) return cached.result;
+      const result = this.readAuth(server, signal);
+      this.authCache = { backend: server.id, expires: Date.now() + 15_000, result };
+      void result.catch(() => { if (this.authCache?.result === result) this.authCache = undefined; });
+      return result;
+    };
+    if (explicit) return this.handoff.inspect(read);
+    // Discovery must neither launch a server nor extend its idle lifetime.
+    const server = await this.handoff.current();
+    if (server && !server.exited) return read(server);
+  }
+
+  private async readAuth(server: Backend, signal?: AbortSignal) {
+    const timeout = AbortSignal.timeout(2000);
+    const stop = signal ? AbortSignal.any([signal, timeout]) : timeout;
+    const { authResult } = await server.call("GetAuthStatus", {}, stop);
+    if (!authResult?.hasValidAuth) return { authenticated: false };
+    const { userStatus } = await server.call("GetUserStatus", {}, stop).catch(() => ({ userStatus: undefined }));
+    const label = userStatus?.email || userStatus?.name;
+    return { authenticated: true, label: typeof label === "string" ? label : undefined };
   }
 
   async catalog(signal?: AbortSignal) {
@@ -195,19 +217,31 @@ export class NativeRuntime {
     projectSteps(id, view, state, server, update => this.emit("session/update", { sessionId: id, update }),
       this.ask);
     state.wasRunning = !view.idle;
-    if (server.supportsRevert !== false && view.idle && view.steps.some(s => s.codeAction)) {
-      const starts = view.steps.flatMap((s, i) => s.userInput ? [i] : []);
-      for (const index of starts.slice(1).reverse()) {
-        if (!view.steps.slice(index).some(s => s.codeAction)) continue;
+    if (server.supportsRevert !== false && view.idle) await this.checkpoints(id, state, server, view);
+    await this.children.update(id, server, view);
+  }
+
+  private async checkpoints(id: string, state: Session, server: Backend, view: RecordView) {
+    if (state.previews?.backend !== server.id || state.previews.track !== view.track) {
+      state.previews = { backend: server.id, track: view.track, checked: new Map() };
+    }
+    const { checked } = state.previews;
+    let lastEdit = -1;
+    for (const [i, step] of view.steps.entries()) if (step.codeAction) lastEdit = i;
+    // The preview includes all edits after this boundary. Retry an empty
+    // result after another edit, and retry transient errors on the next read.
+    const starts = view.steps.flatMap((s, i) => s.userInput && i <= lastEdit ? [i] : []);
+    const pending = starts.slice(1).filter(i => (checked.get(i) ?? -1) < lastEdit);
+    for (let offset = 0; offset < pending.length; offset += 4) {
+      await Promise.all(pending.slice(offset, offset + 4).map(async index => {
         const result = await server.call("GetRevertPreview", { cascadeId: id, stepIndex: index - 1 },
           AbortSignal.timeout(2000)).catch(() => undefined);
-        if (result?.codeEditPreviews?.length) this.emit("native/checkpoint", {
-          sessionId: id, next: view.track + ":" + index,
-        });
-        break;
-      }
+        if (!result) return;
+        const restorable = Boolean(result.codeEditPreviews?.length);
+        checked.set(index, restorable ? Infinity : lastEdit);
+        if (restorable) this.emit("native/checkpoint", { sessionId: id, next: view.track + ":" + index });
+      }));
     }
-    await this.children.update(id, server, view);
   }
 
   child(id: string, child: string, blocks?: AgyContentBlock[], signal?: AbortSignal) {
@@ -225,6 +259,7 @@ export class NativeRuntime {
       if (replay) {
         state.steps = [];
         state.diffs?.clear();
+        state.previews = undefined;
         this.children.forget(id);
         await this.update(id, state, lease.backend, lease.view);
       } else { state.steps = lease.view.steps; state.wasRunning = !lease.view.idle; }

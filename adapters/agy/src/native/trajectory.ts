@@ -111,15 +111,22 @@ export function projectSteps(id: string, view: RecordView, state: Projection, se
         (step.userInput.items ?? []).map((item: Payload) => {
           const name = item.item?.slashCommand?.info?.name;
           return name ? "/" + name + " " : item.text ?? "";
-        }).join("").trimEnd());
+        }).join("").trimEnd() || (step.userInput.images?.length ? "[Image]" : ""));
     } else if (step.checkpoint || step.type === "CORTEX_STEP_TYPE_CHECKPOINT") {
       if (!isDeepStrictEqual(prev?.checkpoint, step.checkpoint) || prev?.status !== step.status) {
+        let tokensAfter: number | undefined;
+        for (let i = index; i < view.steps.length; i++) {
+          const candidate = view.steps[i]!;
+          if (!candidate.metadata?.modelUsage) continue;
+          tokensAfter = usage([candidate])?.used;
+          if (tokensAfter) break;
+        }
         emit({ sessionUpdate: "checkpoint", messageId,
           status: step.status.endsWith("_DONE") ? "completed" : step.status.endsWith("_CANCELED") ? "cancelled" :
             step.status.endsWith("_ERROR") ? "failed" : "running",
           summary: step.checkpoint?.sessionSummary || step.checkpoint?.userIntent,
           tokensBefore: usage(view.steps.slice(0, index))?.used,
-          tokensAfter: usage(view.steps.slice(index, index + 2))?.used,
+          tokensAfter,
         });
       }
     } else if (step.plannerResponse) {

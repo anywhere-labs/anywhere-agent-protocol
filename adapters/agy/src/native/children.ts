@@ -6,6 +6,7 @@ import type { Backend, Payload } from "./connect.js";
 import { readView, type Handoff, type RecordView } from "./handoff.js";
 import { message, projectSteps, type Projection } from "./trajectory.js";
 
+type Lease = Awaited<ReturnType<Handoff["acquire"]>>;
 type Child = Projection & { parent: string; running: boolean; cancelling?: boolean };
 
 function ids(view: RecordView): Set<string> {
@@ -41,7 +42,20 @@ export class ChildTimelines {
       const latest = await readView(server, id, AbortSignal.timeout(2000)).catch(() => undefined);
       if (!latest || this.following.has(id)) continue;
       this.project(parent, id, server, latest);
-      if (view.idle && !latest.idle) this.follow(parent, id, server);
+      if (view.idle && !latest.idle) {
+        // The caller still holds a parent lease here. Do not let it release
+        // until this child has its own hold on the very same backend.
+        this.following.add(id);
+        try {
+          const lease = await this.handoff.acquire(parent, this.signal);
+          this.follow(parent, id, server, lease);
+        } catch {
+          this.following.delete(id);
+          const child = this.states.get(id);
+          if (child) child.running = false;
+          if (!this.signal.aborted) this.status(parent, id, "failed");
+        }
+      }
     }
   }
 
@@ -66,10 +80,8 @@ export class ChildTimelines {
     if (!state.running) state.cancelling = false;
   }
 
-  private follow(parent: string, id: string, server: Backend, held?: ReturnType<Handoff["acquire"]>, previous = -1) {
-    this.following.add(id);
+  private follow(parent: string, id: string, server: Backend, lease: Lease, previous = -1) {
     void (async () => {
-      const lease = await (held ?? this.handoff.acquire(parent, this.signal));
       const start = Date.now();
       try {
         if (server.id !== lease.backend.id) throw Error("Subagent backend changed");
@@ -110,7 +122,7 @@ export class ChildTimelines {
       catch (err) { this.following.delete(id); throw err; }
       state.running = true;
       transferred = true;
-      this.follow(parent, id, server, Promise.resolve(lease), previous.steps.length);
+      this.follow(parent, id, server, lease, previous.steps.length);
     } finally { if (!transferred) lease.release(); }
   }
 }
