@@ -1,3 +1,4 @@
+import { DesktopRouter, connectBridge, type CodexDesktopOptions } from "./desktop.js";
 import { randomUUID } from "node:crypto";
 import { realpathSync } from "node:fs";
 import { extname } from "node:path";
@@ -112,6 +113,8 @@ export interface CodexAdapterOptions {
   defaultCwd?: string;
   codexExecutable?: string;
   codexArgs?: string[];
+  /** Opt in to loopback desktop routing. */
+  desktop?: CodexDesktopOptions;
   env?: NodeJS.ProcessEnv;
   onStderr?: (line: string) => void;
   /** Inject an RPC connection instead of spawning `codex app-server` (used by tests). */
@@ -411,15 +414,43 @@ export class CodexAdapter implements AapHandler {
     this.agentId = options.agentId ?? "codex";
     this.agentTitle = options.agentTitle ?? "Codex";
     this.defaultCwd = canonicalCwd(options.defaultCwd ?? process.cwd());
-    this.rpc =
-      options.rpc ??
-      new CodexRpc({
+    const spawnManaged = () => new CodexRpc({
         executable: options.codexExecutable,
         args: options.codexArgs,
         cwd: this.defaultCwd,
         env: options.env,
         onStderr: options.onStderr,
       });
+    const desktop = options.desktop;
+    this.rpc = options.rpc ?? (desktop ? new DesktopRouter({
+      desktop: async () => {
+        const endpoint = await desktop.endpoint();
+        return endpoint && connectBridge(endpoint);
+      },
+      managed: spawnManaged,
+    }, {
+      locked: isThreadLockedError,
+      busy: (id) => {
+        const st = this.stateByThread(id);
+        return Boolean(st && (st.turn || st.startingTurn || st.resuming || st.compacting ||
+          st.autoTitle === "sampling" || !this.engine.hasSession(st.id) || !this.engine.getTurns(st.id).length ||
+          this.engine.getQueued(st.id).length ||
+          [...this.pending.values()].some((request) => request.sessionId === st.id)));
+      },
+      lost: (id) => {
+        const st = this.stateByThread(id);
+        if (!st) return;
+        st.resumed = false;
+        this.cancelPending(st.id);
+        if (st.turn || st.compacting) {
+          this.flush();
+          st.turn = null;
+          st.compacting = false;
+          st.hydration = null;
+          this.syncHeader(st);
+        }
+      },
+    }, desktop.idleMs) : spawnManaged());
     this.rpc.setServerRequestHandler(this.handleServerRequest.bind(this));
     this.rpc.onNotification(this.onNotification);
     this.rpc.onClose((reason) => {
@@ -2198,6 +2229,27 @@ export class CodexAdapter implements AapHandler {
     return { session: this.engine.getSession(st.id) };
   }
 
+  private async followDesktop(st: SessionState): Promise<void> {
+    if (!(this.rpc instanceof DesktopRouter) || st.resumed || st.providerUnavailable || st.startingTurn) return;
+    const result: ThreadResumeResult | undefined = await this.rpc.follow(st.threadId).catch(() => undefined);
+    if (!result?.thread || st.turn) return;
+    st.resumed = true;
+    st.lockedByOtherWriter = false;
+    this.applyResumeMeta(st, result);
+    const turns = result.thread.turns;
+    if (Array.isArray(turns)) {
+      const last = turns.at(-1);
+      st.questions.restore(turns);
+      const current = this.engine.getTurns(st.id);
+      const next = this.materializeRawTurns(turns, true, current);
+      if (!turnsContentEqual(current, next)) this.engine.resetTimelineEpoch(st.id, next);
+      if (last?.status === "inProgress" || last?.status === "running") {
+        st.turn = { id: String(last.id), interrupted: false };
+      }
+    }
+    this.syncHeader(st);
+  }
+
   async getSnapshot(
     params: { session_id: ID; max_turns?: number; include_commands?: boolean; slot_kinds?: SlotKind[] },
     _ctx: CallOptions,
@@ -2205,6 +2257,7 @@ export class CodexAdapter implements AapHandler {
     const st = await this.resolveState(params.session_id);
     await this.ensureHydrated(st);
     this.flush();
+    await this.followDesktop(st);
     return this.engine.getSnapshot(st.id, params.max_turns ?? 50, {
       ...(params.include_commands !== undefined ? { includeCommands: params.include_commands } : {}),
       ...(params.slot_kinds !== undefined ? { slotKinds: params.slot_kinds } : {}),
@@ -2239,6 +2292,7 @@ export class CodexAdapter implements AapHandler {
         await this.syncThreadState(st, { forceEmit: false }).catch(() => undefined);
       }
     }
+    await this.followDesktop(st);
     yield* this.engine.watchSession(st.id, params.max_turns ?? 50, ctx.signal, {
       ...(params.include_commands !== undefined ? { includeCommands: params.include_commands } : {}),
       ...(params.slot_kinds !== undefined ? { slotKinds: params.slot_kinds } : {}),
@@ -2756,6 +2810,8 @@ export class CodexAdapter implements AapHandler {
     const st = await this.resolveState(params.session_id);
     if (params.slot_id) throw new AapError("unsupported_capability", "Subagent input is not supported yet");
     await this.ensureHydrated(st);
+    await this.followDesktop(st);
+    if (st.lockedByOtherWriter && this.rpc instanceof DesktopRouter) await this.syncThreadState(st);
     if (st.lockedByOtherWriter) throw lockedByOtherWriterError();
     if (st.providerUnavailable) throw providerUnavailableError(st.threadModelProvider);
     return this.engine.deduplicateSend(st.id, params.client_msg_id, async () => {

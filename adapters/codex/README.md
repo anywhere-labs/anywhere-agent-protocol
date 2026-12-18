@@ -22,3 +22,26 @@ const adapter = await CodexAdapter.connect({ defaultCwd: process.cwd() });
 The `aap-adapter-codex` binary serves the adapter over MeshCall. Requires the `codex` CLI on `PATH`.
 
 Source and tests: <https://github.com/anywhere-labs/anywhere-agent-protocol> (`adapters/codex`).
+
+## Experimental desktop transport
+
+By default the adapter uses its own stdio App Server. An opt-in supervisor can launch a [local Go bridge](bridge/) before an isolated desktop App Server and pass its endpoint to AAP. Build the bridge separately with Go 1.24+ in `adapters/codex/bridge` using `go build -o /path/to/codex-bridge .`. The executable is not part of the npm package.
+
+```ts
+import { CodexAdapter, startCodexBridge } from "@anywhere-labs/aap-adapter-codex";
+
+const bridge = await startCodexBridge(absoluteBridgePath);
+try {
+  // Host-specific setup. Set chatgpt_base_url only in a disposable profile.
+  // Initialize the host and explicitly enable remoteControl/enable with ephemeral: true.
+  const host = await launchIsolatedHost(bridge.chatgptBaseUrl);
+  try {
+    const adapter = await CodexAdapter.connect({ desktop: { endpoint: bridge.endpoint, idleMs: 60_000 } });
+    try { await serve(adapter); } finally { await adapter.close(); }
+  } finally { await host.close(); }
+} finally { bridge.close(); }
+```
+
+`launchIsolatedHost` and `serve` are supplied by the embedding application. Use one trusted supervisor per profile. Both processes must see the same Codex home, account and workspace. Never save the bridge URL in a daily profile or print either endpoint. The bridge listens on an ephemeral IPv4 loopback port, issues a per-run host path and enrollment token, and authenticates one adapter by mutual HMAC challenge. It forwards other backend requests (potentially including account headers) to the fixed HTTPS ChatGPT upstream. A local HTTP listener cannot protect a host that continues sending credentials after another process rebinds the port. Keep experiments isolated, use test accounts, stop the host on bridge exit and discard its configuration before stopping the bridge. No automatic installation or persistent desktop configuration changes. Cloud/mobile pairing and coexistence are unverified and pairing routes are disabled.
+
+New threads prefer a connected desktop. Opening a loaded desktop thread subscribes to its running turn. Disk-only reads stay passive. A writer conflict on resume permits one attempt on the other server. If both are locked the thread stays read-only. A failed delivery is never retried across servers. The managed process releases idle threads after 60 seconds by default (0 disables this). Pending work and unsaved empty threads keep it alive. Reopening after a lost connection rechecks the host. Closing AAP leaves the desktop host running.

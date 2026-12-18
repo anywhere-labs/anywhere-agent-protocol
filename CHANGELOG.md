@@ -2,6 +2,8 @@
 
 ## 未发布
 
+- Codex 可通过实验性本机代理接入桌面端正在运行的对话，跟随输出、追加指令和处理审批。其他客户端占用的对话仍可只读查看。
+
 - 宿主可以为 Codex 新对话开启首轮自动命名。生成标题会额外调用一次模型，并保留手动指定的名字。首轮极快返回时也能正确处理完成事件。（[046f32f1](https://github.com/anywhere-labs/anywhere-agent-protocol/commit/046f32f1d76c2d1347006b808f5e0144252d50e1)）
 - Codex 压缩完成后会立即报告完成状态，即使当前任务还在继续。（[3bccf0b7](https://github.com/anywhere-labs/anywhere-agent-protocol/commit/3bccf0b7bc854bfc1db3a339ad6c70cff23cf1d2)）
 - Codex 支持非阻塞提问，任务完成或重新打开对话后仍可补答。已处理的提问可以通过宿主保存的记录去重。（[476d0b4d](https://github.com/anywhere-labs/anywhere-agent-protocol/commit/476d0b4d139999b854d48ff8d0b0e180a731a381)）

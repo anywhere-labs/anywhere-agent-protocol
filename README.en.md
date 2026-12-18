@@ -39,7 +39,7 @@ Packages:
 | `@anywhere-labs/aap/adapters` | [`packages/aap-ts/src/adapters.ts`](packages/aap-ts/src/adapters.ts) | Shared adapter utilities: child-process env isolation and Windows launching, stdio JSON-RPC connection, ACP-style error and form mapping |
 | `@anywhere-labs/aap-adapter-acp` | [`adapters/acp/`](adapters/acp/README.md) | ACP v2 / v1 adapter |
 | `@anywhere-labs/aap-adapter-claude` | [`adapters/claude/`](adapters/claude/README.md) | Claude Code adapter, driven through the Claude Agent SDK |
-| `@anywhere-labs/aap-adapter-codex` | [`adapters/codex/`](adapters/codex/README.md) | Codex adapter, driven through the `codex app-server` JSON-RPC protocol |
+| `@anywhere-labs/aap-adapter-codex` | [`adapters/codex/`](adapters/codex/README.md) | Codex adapter, driven through the `codex app-server` JSON-RPC protocol. Experimental desktop routing follows live turns through a local Go bridge and respects the active writer. |
 | `@anywhere-labs/aap-adapter-agy` | [`adapters/agy/`](adapters/agy/README.md) | Antigravity adapter, driven through `agy acp` plus the local data directory |
 | `@anywhere-labs/aap-adapter-pi` | [`adapters/pi/`](adapters/pi/README.md) | Pi adapter, driven through `pi --mode rpc` plus zero-process JSONL session trees, permission/plan modes, and Project Trust |
 
