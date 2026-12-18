@@ -539,7 +539,7 @@ export class CodexAdapter implements AapHandler {
       const defaultMode = modeFromConfig(configRes?.config);
       await this.refreshProviderCatalog(configRes?.config);
       const catalog: CodexCatalog = {
-        models: (models.data ?? []).slice(0, 10).map((m: any) => ({
+        models: (models.data ?? []).map((m: any) => ({
           id: m.id ?? "unknown",
           displayName: m.displayName ?? m.id ?? "Model",
           description: m.description ?? "",
