@@ -15,7 +15,7 @@ const adapter = await AgyAgentAdapter.connect({
 serveStdio(adapter);
 ```
 
-也可以用 `aap-adapter-agy --cwd <项目目录> --install-plugin`。用 `--server`、`AGY_LANGUAGE_SERVER` 或 `native.serverPath` 指定桌面包内的 `language_server`。用 `--agy-bin` 指定 CLI。查看完整参数请运行 `aap-adapter-agy --help`。
+也可以用 `aap-adapter-agy --cwd <项目目录> --install-plugin`。用 `--server`、`AGY_LANGUAGE_SERVER` 或 `native.serverPath` 指定桌面包内的 `language_server`。适配器从安装包读取版本号，单独部署后台时用 `AGY_SERVER_VERSION` 或 `native.serverVersion` 提供对应版本。用 `--agy-bin` 指定 CLI。查看完整参数请运行 `aap-adapter-agy --help`。
 
 - 安装了桌面版时，新会话默认写入 `antigravity`。适配器按本地文件夹匹配真实项目，找不到时创建项目，存在多个匹配时暂停创建。桌面未运行时，适配器按需启动包内后台，无需打开图形窗口。
 - 桌面已运行时，通过已启用的插件连接桌面后台。首次使用须明确选择 `--install-plugin` 或 `native.installPlugin`。它调用官方 `agy plugin install` 安装或更新本地插件，保留手动禁用的状态。Electron 宿主需用 `native.node` 指定可独立运行的 Node 可执行文件。可用 `agy plugin disable agents-anywhere` 或 `agy plugin uninstall agents-anywhere` 停用或卸载。

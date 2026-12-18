@@ -1,3 +1,4 @@
+import { installedVersion } from "./version.js";
 import { spawn, execFile } from "node:child_process";
 import { randomBytes, randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
@@ -51,7 +52,10 @@ export async function launch(options: NativeOptions, appDataDir: string, root: s
     "--app_data_dir", appDataDir, "--config_dir", options.configDir ?? "config",
     "--disable_telemetry", "--api_server_url", "https://generativelanguage.googleapis.com",
     "--cloud_code_endpoint", "https://daily-cloudcode-pa.googleapis.com"];
-  if (options.serverVersion) args.push("--override_ide_version", options.serverVersion);
+  const version = options.serverVersion ?? env?.AGY_SERVER_VERSION ?? process.env.AGY_SERVER_VERSION ??
+    await installedVersion(executable);
+  if (!version) throw new Error("Cannot read the installed Antigravity version. Specify native.serverVersion or AGY_SERVER_VERSION.");
+  args.push("--override_ide_version", version);
   if (resolve(root) !== join(homedir(), ".gemini")) args.push("--gemini_dir", root);
   const child = spawn(executable, args, {
     env: { ...sanitizeChildEnv(process.env, env), ANTIGRAVITY_SERVER_CSRF_TOKEN: csrf, AGY_REQUIRE_AUTHENTICATED_UI_BOOTSTRAP: "1" },

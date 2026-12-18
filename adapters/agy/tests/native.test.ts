@@ -1,3 +1,5 @@
+import { writeFile } from "node:fs/promises";
+import { installedVersion } from "../src/native/version.js";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { mkdtemp, rm } from "node:fs/promises";
@@ -221,4 +223,22 @@ test("Connect framing handles split UTF-8, coalesced frames and malformed traile
   assert.deepEqual(results, [{ text: "你好" }, { text: "你好" }]);
   await assert.rejects(decode((async function* () { yield Buffer.from([0, 255, 255, 255, 255]); })()).next(), /Invalid/);
   assert.equal(canonicalFolder("C:\\Test\\Project", true), canonicalFolder("c:\\test\\project", true));
+});
+
+test("standalone startup reads the installed IDE version and rejects invalid ASAR lengths", async () => {
+  const root = await mkdtemp(join(tmpdir(), "aap-version-"));
+  try {
+    const manifest = Buffer.from(JSON.stringify({ version: "2.40.0" }));
+    const index = Buffer.from(JSON.stringify({ files: { "package.json": { offset: "0", size: manifest.length } } }));
+    const header = Buffer.alloc(16);
+    header.writeUInt32LE(index.length + 8, 4);
+    header.writeUInt32LE(index.length, 12);
+    const path = join(root, "app.asar");
+    const bin = join(root, "bin", "language_server");
+    await writeFile(path, Buffer.concat([header, index, manifest]));
+    assert.equal(await installedVersion(bin), "2.40.0");
+    header.writeUInt32LE(0xffffffff, 12);
+    await writeFile(path, header);
+    assert.equal(await installedVersion(bin), undefined);
+  } finally { await rm(root, { recursive: true, force: true }); }
 });
