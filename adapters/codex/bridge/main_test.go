@@ -1,6 +1,8 @@
 package main
 
 import (
+	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/json"
 	"github.com/coder/websocket"
@@ -422,5 +424,95 @@ func TestUpstreamWebSocketUpgradeOverHTTP2Server(t *testing.T) {
 	}
 	if string(got) != "echo:hello" {
 		t.Fatalf("expected echo:hello, got %q", string(got))
+	}
+}
+
+func TestAccountsCheckBackfillsUnconstrainedWorkspaceOrigin(t *testing.T) {
+	upstreamSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != accountsCheckPath {
+			w.WriteHeader(404)
+			return
+		}
+		switch r.URL.Query().Get("mode") {
+		case "map_gzip":
+			var buf bytes.Buffer
+			gz := gzip.NewWriter(&buf)
+			_, _ = gz.Write([]byte(`{"accounts":{"a1":{"account":{"account_id":"a1","workspace_backend_origin":null}},"a2":{"account":{"account_id":"a2","workspace_backend_origin":"https://eu.example.com"}}}}`))
+			_ = gz.Close()
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("Content-Encoding", "gzip")
+			w.WriteHeader(200)
+			_, _ = w.Write(buf.Bytes())
+		default:
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(200)
+			_, _ = w.Write([]byte(`{"accounts":[{"id":"p1","workspace_backend_origin":"NO_CONSTRAINT","account_routing_override":"NO_CONSTRAINT"},{"id":"p2","workspace_backend_origin":"https://gov.example.com"},{"id":"p3"}],"default_account_id":"p1"}`))
+		}
+	}))
+	defer upstreamSrv.Close()
+
+	targetURL, err := url.Parse(upstreamSrv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantOrigin := "https://" + targetURL.Host
+	baseTransport := upstreamSrv.Client().Transport.(*http.Transport).Clone()
+	b := newBridge()
+	b.logger = nil
+	b.upstream = newUpstreamProxy(targetURL, baseTransport, nil)
+
+	proxySrv := httptest.NewServer(b)
+	defer proxySrv.Close()
+
+	// 1. List format: NO_CONSTRAINT and missing get upstream HTTPS origin; explicit HTTPS origin preserved.
+	resp, err := http.Get(proxySrv.URL + b.prefix + accountsCheckPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != 200 {
+		t.Fatalf("expected 200, got %d", resp.StatusCode)
+	}
+	var listDoc struct {
+		Accounts []map[string]any `json:"accounts"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&listDoc); err != nil {
+		t.Fatal(err)
+	}
+	if len(listDoc.Accounts) != 3 {
+		t.Fatalf("expected 3 accounts, got %d", len(listDoc.Accounts))
+	}
+	if listDoc.Accounts[0]["workspace_backend_origin"] != wantOrigin {
+		t.Fatalf("expected NO_CONSTRAINT rewritten to %q, got %v", wantOrigin, listDoc.Accounts[0]["workspace_backend_origin"])
+	}
+	if listDoc.Accounts[1]["workspace_backend_origin"] != "https://gov.example.com" {
+		t.Fatalf("explicit HTTPS origin should be preserved, got %v", listDoc.Accounts[1]["workspace_backend_origin"])
+	}
+	if listDoc.Accounts[2]["workspace_backend_origin"] != wantOrigin {
+		t.Fatalf("missing origin should be backfilled to %q, got %v", wantOrigin, listDoc.Accounts[2]["workspace_backend_origin"])
+	}
+
+	// 2. Map format + gzip upstream response.
+	resp2, err := http.Get(proxySrv.URL + b.prefix + accountsCheckPath + "?mode=map_gzip")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp2.Body.Close()
+	if resp2.Header.Get("Content-Encoding") != "" {
+		t.Fatalf("expected Content-Encoding stripped after rewrite, got %q", resp2.Header.Get("Content-Encoding"))
+	}
+	var mapDoc struct {
+		Accounts map[string]struct {
+			Account map[string]any `json:"account"`
+		} `json:"accounts"`
+	}
+	if err := json.NewDecoder(resp2.Body).Decode(&mapDoc); err != nil {
+		t.Fatal(err)
+	}
+	if mapDoc.Accounts["a1"].Account["workspace_backend_origin"] != wantOrigin {
+		t.Fatalf("expected null origin rewritten to %q, got %v", wantOrigin, mapDoc.Accounts["a1"].Account["workspace_backend_origin"])
+	}
+	if mapDoc.Accounts["a2"].Account["workspace_backend_origin"] != "https://eu.example.com" {
+		t.Fatalf("explicit origin overwritten: %v", mapDoc.Accounts["a2"].Account["workspace_backend_origin"])
 	}
 }

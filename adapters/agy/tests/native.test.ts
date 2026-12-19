@@ -2,7 +2,7 @@ import { writeFile } from "node:fs/promises";
 import { installedVersion } from "../src/native/version.js";
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as wait } from "node:timers/promises";
@@ -1321,4 +1321,63 @@ test("CLEARED compacted steps are treated as terminal idle and gitFolder.folderU
 
   const matched = await projectFor(fakeBackend, "/tmp/my-git-repo");
   assert.equal(matched, "p-git");
+});
+
+test("installedVersion reads virtual app.asar directory (Electron) and macOS Info.plist fallback", async () => {
+  const { installedVersion } = await import("../src/native/version.js");
+  const base = await mkdtemp(join(tmpdir(), "agy-version-test-"));
+  try {
+    // 1. Electron exposes app.asar as a virtual directory containing package.json
+    const electronBundle = join(base, "Electron.app", "Contents");
+    const electronExec = join(electronBundle, "Resources", "bin", "language_server");
+    await mkdir(join(electronBundle, "Resources", "app.asar"), { recursive: true });
+    await writeFile(join(electronBundle, "Resources", "app.asar", "package.json"), JSON.stringify({ version: "2.40.0" }));
+    assert.equal(await installedVersion(electronExec), "2.40.0");
+
+    // 2. macOS Info.plist fallback when neither app/package.json nor app.asar is readable
+    const plistBundle = join(base, "PlistOnly.app", "Contents");
+    const plistExec = join(plistBundle, "Resources", "bin", "language_server");
+    await mkdir(join(plistBundle, "Resources", "bin"), { recursive: true });
+    await writeFile(
+      join(plistBundle, "Info.plist"),
+      `<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>CFBundleShortVersionString</key><string>2.41.3</string></dict></plist>`,
+    );
+    assert.equal(await installedVersion(plistExec), "2.41.3");
+  } finally {
+    await rm(base, { recursive: true, force: true });
+  }
+});
+
+test("native models sort thought_level options monotonically from weak to strong in both families() and setup()", async () => {
+  const { families, setup } = await import("../src/native/models.js");
+  const entries = [
+    { modelId: "gemini-4-neon-high", name: "Gemini Neon (High)", family: "gemini-4-neon", familyName: "Gemini Neon", effort: "high", effortName: "High" },
+    { modelId: "gemini-4-neon-xhigh", name: "Gemini Neon (Extra)", family: "gemini-4-neon", familyName: "Gemini Neon", effort: "xhigh", effortName: "Extra" },
+    { modelId: "gemini-4-neon-medium", name: "Gemini Neon (Medium)", family: "gemini-4-neon", familyName: "Gemini Neon", effort: "medium", effortName: "Medium" },
+    { modelId: "gemini-4-neon-low", name: "Gemini Neon (Low)", family: "gemini-4-neon", familyName: "Gemini Neon", effort: "low", effortName: "Low" },
+  ];
+  const groups = families(entries, "gemini-4-neon-high");
+  assert.deepEqual(groups[0]?.thoughtLevels, ["low", "medium", "high", "xhigh"]);
+  assert.equal(groups[0]?.defaultThoughtLevel, "high");
+
+  const res = setup("c1", { currentModelId: "gemini-4-neon-high", defaultModelId: "gemini-4-neon-high", availableModels: entries });
+  const thoughtOpt = res.configOptions?.find((o) => o.id === "thought_level");
+  assert.equal(thoughtOpt?.currentValue, "high");
+  assert.deepEqual(
+    thoughtOpt?.options?.map((o) => ("value" in o ? o.value : "")),
+    ["low", "medium", "high", "xhigh"],
+  );
+
+  // Even stale cached families with unsorted thoughtLevels are sorted by buildPreSessionSelections.
+  const { buildPreSessionSelections } = await import("../src/mapper.js");
+  const pre = buildPreSessionSelections(
+    [{ id: "gemini-4-neon", name: "Gemini Neon", thoughtLevels: ["high", "xhigh", "medium", "low"], defaultThoughtLevel: "high" }],
+    [],
+  );
+  const preThought = pre.find((s) => s.id === "thought_level");
+  assert.equal(preThought?.value, "high");
+  assert.deepEqual(
+    preThought?.options?.map((o) => o.value),
+    ["low", "medium", "high", "xhigh"],
+  );
 });

@@ -5,6 +5,8 @@ package main
 
 import (
 	"bufio"
+	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto/hmac"
 	"crypto/rand"
@@ -14,6 +16,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"net/http"
@@ -21,6 +24,7 @@ import (
 	"net/url"
 	"os"
 	"os/signal"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -103,17 +107,148 @@ func (w *statusRecorder) Unwrap() http.ResponseWriter {
 	return w.ResponseWriter
 }
 
+const accountsCheckPath = "/backend-api/wham/accounts/check"
+const maxAccountsCheckBody = 4 << 20
+
+func normalizeAccountOriginField(account map[string]any, upstreamOrigin string) bool {
+	raw, exists := account["workspace_backend_origin"]
+	if !exists || raw == nil {
+		account["workspace_backend_origin"] = upstreamOrigin
+		return true
+	}
+	s, ok := raw.(string)
+	if !ok {
+		return false
+	}
+	trimmed := strings.TrimSpace(s)
+	if trimmed == "" || strings.EqualFold(trimmed, "NO_CONSTRAINT") {
+		account["workspace_backend_origin"] = upstreamOrigin
+		return true
+	}
+	return false
+}
+
+// Codex Desktop (>= 0.179) resolves workspace routing from /backend-api/wham/accounts/check.
+// When upstream returns "NO_CONSTRAINT" (or omits workspace_backend_origin), Codex falls back
+// to the origin of chatgpt_base_url, which fails its HTTPS origin check against loopback http://127.0.0.1.
+// Fill only unconstrained entries with the real HTTPS upstream origin; preserve explicit HTTPS origins.
+func normalizeAccountsCheckPayload(raw []byte, upstreamOrigin string) ([]byte, bool) {
+	var doc map[string]any
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		return raw, false
+	}
+	accounts, ok := doc["accounts"]
+	if !ok || accounts == nil {
+		return raw, false
+	}
+	changed := false
+	patchItem := func(item any) {
+		m, ok := item.(map[string]any)
+		if !ok {
+			return
+		}
+		if nested, ok := m["account"].(map[string]any); ok {
+			if normalizeAccountOriginField(nested, upstreamOrigin) {
+				changed = true
+			}
+			return
+		}
+		if normalizeAccountOriginField(m, upstreamOrigin) {
+			changed = true
+		}
+	}
+	switch v := accounts.(type) {
+	case []any:
+		for _, item := range v {
+			patchItem(item)
+		}
+	case map[string]any:
+		for _, item := range v {
+			patchItem(item)
+		}
+	default:
+		return raw, false
+	}
+	if !changed {
+		return raw, false
+	}
+	encoded, err := json.Marshal(doc)
+	if err != nil {
+		return raw, false
+	}
+	return encoded, true
+}
+
+func rewriteAccountsCheckResponse(resp *http.Response, upstreamOrigin string) error {
+	if resp == nil || resp.Request == nil || resp.StatusCode != http.StatusOK || resp.Request.Method != http.MethodGet {
+		return nil
+	}
+	if resp.Request.URL.Path != accountsCheckPath || upstreamOrigin == "" {
+		return nil
+	}
+	enc := strings.ToLower(strings.TrimSpace(resp.Header.Get("Content-Encoding")))
+	if enc != "" && enc != "identity" && enc != "gzip" {
+		return nil
+	}
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxAccountsCheckBody+1))
+	if err != nil {
+		return err
+	}
+	_ = resp.Body.Close()
+	if len(raw) > maxAccountsCheckBody {
+		resp.Body = io.NopCloser(bytes.NewReader(raw))
+		return nil
+	}
+	decoded := raw
+	if enc == "gzip" {
+		gz, err := gzip.NewReader(bytes.NewReader(raw))
+		if err != nil {
+			resp.Body = io.NopCloser(bytes.NewReader(raw))
+			return nil
+		}
+		plain, err := io.ReadAll(io.LimitReader(gz, maxAccountsCheckBody+1))
+		_ = gz.Close()
+		if err != nil || len(plain) > maxAccountsCheckBody {
+			resp.Body = io.NopCloser(bytes.NewReader(raw))
+			return nil
+		}
+		decoded = plain
+	}
+	patched, changed := normalizeAccountsCheckPayload(decoded, upstreamOrigin)
+	if !changed {
+		resp.Body = io.NopCloser(bytes.NewReader(raw))
+		return nil
+	}
+	resp.Body = io.NopCloser(bytes.NewReader(patched))
+	resp.ContentLength = int64(len(patched))
+	resp.Header.Set("Content-Length", strconv.Itoa(len(patched)))
+	resp.Header.Del("Content-Encoding")
+	resp.Header.Del("Transfer-Encoding")
+	return nil
+}
+
 func newUpstreamProxy(upstream *url.URL, base *http.Transport, logger *log.Logger) *httputil.ReverseProxy {
 	h2 := base.Clone()
 	http1 := base.Clone()
 	http1.ForceAttemptHTTP2 = false
 	http1.TLSNextProto = make(map[string]func(authority string, c *tls.Conn) http.RoundTripper)
+	upstreamOrigin := ""
+	if strings.EqualFold(upstream.Scheme, "https") && upstream.Host != "" {
+		upstreamOrigin = "https://" + upstream.Host
+	}
 	return &httputil.ReverseProxy{
 		Transport: &splitTransport{http1: http1, h2: h2},
 		Rewrite: func(p *httputil.ProxyRequest) {
 			p.SetURL(upstream)
 			p.Out.Host = upstream.Host
 			p.Out.Header.Del("Proxy-Authorization")
+			if p.Out.Method == http.MethodGet && p.Out.URL.Path == accountsCheckPath {
+				// Request plain JSON so ModifyResponse can backfill unconstrained workspace_backend_origin.
+				p.Out.Header.Set("Accept-Encoding", "identity")
+			}
+		},
+		ModifyResponse: func(resp *http.Response) error {
+			return rewriteAccountsCheckResponse(resp, upstreamOrigin)
 		},
 		FlushInterval: -1,
 		ErrorLog:      logger,
