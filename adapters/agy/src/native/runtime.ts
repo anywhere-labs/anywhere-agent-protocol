@@ -189,11 +189,27 @@ export class NativeRuntime {
   }
 
   private summaries(rows: Record<string, Payload>, partial = false) {
-    return Object.entries(rows).map(([sessionId, row]) => ({
-      sessionId, nativeMode: partial && row.annotations === undefined ? undefined : nativePreset(row.annotations?.permissionPreset), title: row.annotations?.title || row.summary, archived: !!row.annotations?.archived,
-      cwd: localFolder(row.workspaces?.[0]?.workspaceFolderAbsoluteUri),
-      updatedAt: row.lastModifiedTime, createdAt: row.createdTime,
-    }));
+    return Object.entries(rows).map(([sessionId, row]) => {
+      const rootId = typeof row.trajectoryMetadata?.rootConversationId === "string"
+        ? row.trajectoryMetadata.rootConversationId
+        : undefined;
+      const isChild = Boolean(
+        row.parentConversationId ||
+        (typeof row.nestingDepth === "number" && row.nestingDepth > 0) ||
+        (rootId && rootId !== sessionId),
+      );
+      return {
+        sessionId,
+        nativeMode: partial && row.annotations === undefined ? undefined : nativePreset(row.annotations?.permissionPreset),
+        title: row.annotations?.title || row.summary,
+        archived: !!row.annotations?.archived,
+        stepCount: typeof row.stepCount === "number" ? row.stepCount : 0,
+        ...(isChild ? { isChild: true } : {}),
+        cwd: localFolder(row.workspaces?.[0]?.workspaceFolderAbsoluteUri),
+        updatedAt: row.lastModifiedTime || row.createdTime,
+        createdAt: row.createdTime,
+      };
+    });
   }
 
   private subscription?: AbortController;

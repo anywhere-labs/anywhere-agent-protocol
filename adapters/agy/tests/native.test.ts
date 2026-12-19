@@ -1381,3 +1381,59 @@ test("native models sort thought_level options monotonically from weak to strong
     ["low", "medium", "high", "xhigh"],
   );
 });
+
+test("native modeSelection uses canonical DEFAULT_AGY_MODES order/labels/descriptions and native/summaries drops empty 0-step placeholders and children", async (t) => {
+  const { modeSelection } = await import("../src/native/mode.js");
+  const { NativeRuntime } = await import("../src/native/runtime.js");
+
+  const full = modeSelection("turbo", ["default", "request-review", "auto", "turbo"]);
+  assert.equal(full.label, "Local Permissions");
+  assert.equal(full.value, "turbo");
+  assert.deepEqual(
+    full.options?.map((o) => [o.value, o.label, Boolean(o.description)]),
+    [
+      ["request-review", "Request Review", true],
+      ["default", "Default", true],
+      ["auto", "Auto", true],
+      ["turbo", "Turbo", true],
+    ],
+  );
+
+  // Verify native/summaries drops empty 0-step untitled placeholders and child subagent trajectories.
+  const dir = await mkdtemp(join(tmpdir(), "agy-summaries-filter-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const fake = new FakeBackend("desktop", "d-filter");
+  const adapter = await AgyAgentAdapter.connect({
+    geminiDir: dir,
+    transport: "native",
+    native: { desktop: async () => fake, desktopRunning: async () => true, managed: async () => fake },
+  });
+  t.after(() => adapter.close());
+  const worker = await adapter["pool"].ensureWorker(adapter.createAppDataDir);
+  const rpc = worker.rpc;
+  assert.ok(rpc instanceof NativeRuntime);
+  adapter["handleWorkerNotification"](worker, "native/summaries", {
+    sessions: rpc["summaries"]({
+      "empty-placeholder": {
+        trajectoryId: "t1",
+        status: "CASCADE_RUN_STATUS_IDLE",
+        createdTime: "2026-11-23T07:43:17Z",
+        workspaces: [{ workspaceFolderAbsoluteUri: "file:///tmp/ws" }],
+      },
+      "child-subagent": {
+        trajectoryId: "t2",
+        summary: "Subagent task",
+        stepCount: 4,
+        trajectoryMetadata: { rootConversationId: "real-parent" },
+      },
+      "real-parent": {
+        trajectoryId: "t3",
+        summary: "Real conversation",
+        stepCount: 3,
+        lastModifiedTime: "2026-12-19T12:00:00Z",
+      },
+    }, true),
+  });
+  const listed = adapter["engine"].listSessions({}).filter((s) => adapter["isListedAndVisible"](s.id));
+  assert.deepEqual(listed.map((s) => s.id), ["real-parent"]);
+});
