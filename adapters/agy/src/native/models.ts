@@ -58,7 +58,11 @@ export function setup(id: string, catalog: Catalog): AgySessionSetupResult {
   const configOptions: AgySessionSetupResult["configOptions"] = [];
   if (entries.length) configOptions.push({
     id: "model", category: "model", name: "Model", type: "select", currentValue: current?.family ?? catalog.currentModelId,
-    options: groups.map(g => ({ value: g.id, name: g.name, description: entries.find(e => e.modelId === g.id)?.description })),
+    options: groups.map(g => ({
+      value: g.id, name: g.name,
+      description: (current?.family === g.id ? current.description : undefined) ??
+        entries.find(e => (e.modelId === g.id || e.family === g.id) && e.description)?.description,
+    })),
   });
   if (current?.family && current.effort) configOptions.push({
     id: "thought_level", category: "thought_level", name: "Thinking Level", type: "select", currentValue: current.effort,

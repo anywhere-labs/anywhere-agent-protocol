@@ -1,3 +1,4 @@
+import { modeSelection } from "./native/mode.js";
 import { families } from "./native/models.js";
 import { serverPath } from "./native/server.js";
 import { NativeRuntime } from "./native/runtime.js";
@@ -384,6 +385,8 @@ type LazyBrainSlotSource =
   | { kind: "timeline"; childSessionId: string; ref?: DiscoveredSubagentRef };
 
 interface ManagedSessionState {
+  nativeMode?: AgyPermissionPreset;
+  allowedModes?: AgyPermissionPreset[];
   mimeTypes?: string[];
   supportsRevert?: boolean;
   sessionId: ID;
@@ -1040,6 +1043,14 @@ export class AgyAgentAdapter implements AapHandler {
     return result;
   }
 
+  private liveSelections(st: ManagedSessionState) {
+    const live = mapLiveSelections(st.configOptions, st.legacyModes, this.cachedAgents(), st.agentPersona, this.permissionPreset);
+    if (this.acp) return live;
+    const choices = live.filter(item => item.id === "model" || item.id === "thought_level");
+    if (st.nativeMode && st.allowedModes?.length) choices.push(modeSelection(st.nativeMode, st.allowedModes));
+    return choices;
+  }
+
   protected buildSessionActions(st: ManagedSessionState) {
     if (!this.acp) return [{ id: "archive", kind: "button" as const, label: "Archive", disabled: st.running }];
     return buildAgySessionActions({
@@ -1068,13 +1079,7 @@ export class AgyAgentAdapter implements AapHandler {
       created_at: st.createdAt,
       updated_at: updatedAt,
       capabilities: this.buildSessionCapabilities(st),
-      selections: mapLiveSelections(
-        st.configOptions,
-        st.legacyModes,
-        this.cachedAgents(),
-        st.agentPersona,
-        this.permissionPreset,
-      ).filter(item => this.acp || item.id === "model" || item.id === "thought_level"),
+      selections: this.liveSelections(st),
       commands: st.commands.length > 0 ? st.commands : (this.acp ? [...DEFAULT_AGY_COMMANDS] : []),
       actions: this.buildSessionActions(st),
       ext: {
@@ -1186,13 +1191,7 @@ export class AgyAgentAdapter implements AapHandler {
         status: status ?? cur.status,
         updated_at: nextUpdatedAt,
         capabilities: this.buildSessionCapabilities(st),
-        selections: mapLiveSelections(
-          st.configOptions,
-          st.legacyModes,
-          this.cachedAgents(),
-          st.agentPersona,
-          this.permissionPreset,
-        ).filter(item => this.acp || item.id === "model" || item.id === "thought_level"),
+        selections: this.liveSelections(st),
         commands: st.commands.length > 0 || !this.acp ? st.commands : cur.commands,
         actions: this.buildSessionActions(st),
         ext: {
@@ -2547,6 +2546,8 @@ export class AgyAgentAdapter implements AapHandler {
   protected applySetup(st: ManagedSessionState, res: AgySessionSetupResult): void {
     st.supportsRevert = res.supportsRevert;
     st.mimeTypes = res.mimeTypes;
+    st.nativeMode = res.nativeMode;
+    st.allowedModes = res.allowedModes;
     if (typeof res.cwd === "string" && res.cwd.trim()) st.cwd = tryCanonicalizeCwd(res.cwd);
 
     const annotation = readAnnotationSync(this.geminiDir, st.appDataDir, st.sessionId);
@@ -2898,12 +2899,20 @@ export class AgyAgentAdapter implements AapHandler {
     const catalog = await this.loadCatalog(ctx.signal);
     const cwd = tryCanonicalizeCwd(params.cwd ?? this.defaultCwd);
     const defaultPreset = this.currentPermissionPreset(true);
+    const draft = params.draft_selections ?? {};
+    const selections = buildPreSessionSelections(catalog.families, catalog.agents, draft, defaultPreset)
+      .filter(item => this.acp || item.id === "model" || item.id === "thought_level");
+    if (!this.acp) {
+      const { rpc } = await this.pool.ensureWorker(this.createAppDataDirValue);
+      const allowed = rpc instanceof NativeRuntime ? await rpc.permissionOptions(ctx.signal) : [];
+      if (allowed.length) selections.push(modeSelection(
+        isAgyPermissionPreset(draft.mode) && allowed.includes(draft.mode) ? draft.mode : "default", allowed));
+    }
     return {
       agent: this.agentRef(),
       cwd,
       capabilities,
-      selections: buildPreSessionSelections(catalog.families, catalog.agents, params.draft_selections ?? {}, defaultPreset)
-        .filter(item => this.acp || item.id === "model" || item.id === "thought_level"),
+      selections,
       commands: (this.acp ? [...DEFAULT_AGY_COMMANDS] : []),
     };
   }
@@ -2989,8 +2998,8 @@ export class AgyAgentAdapter implements AapHandler {
     const selections = params.selections ?? {};
     const agentPersona =
       typeof selections.agent === "string" && selections.agent.trim() ? selections.agent.trim() : undefined;
-    if (!this.acp && (agentPersona || (selections.mode && selections.mode !== "default"))) {
-      throw new AapError("unsupported_capability", "Configure agents and permissions in the Antigravity host");
+    if (!this.acp && agentPersona) {
+      throw new AapError("unsupported_capability", "Configure agents in the Antigravity host");
     }
     const appDataDir = this.createAppDataDirValue;
 
@@ -3028,6 +3037,8 @@ export class AgyAgentAdapter implements AapHandler {
     });
     st.supportsRevert = setup.supportsRevert;
     st.mimeTypes = setup.mimeTypes;
+    st.nativeMode = setup.nativeMode;
+    st.allowedModes = setup.allowedModes;
     if (setup.configOptions && setup.configOptions.length > 0) st.configOptions = [...setup.configOptions];
     if (setup.modes) st.legacyModes = setup.modes;
     this.rememberModelCatalog(setup.models?.availableModels ?? []);
@@ -3042,7 +3053,7 @@ export class AgyAgentAdapter implements AapHandler {
 
     const selectionValues: Record<string, SelectionValue> = {};
     for (const [id, value] of Object.entries(selections)) {
-      if (id === "agent" || id === "mode") continue;
+      if (id === "agent" || (id === "mode" && (this.acp || value === "default"))) continue;
       selectionValues[id] = value;
     }
     if (Object.keys(selectionValues).length > 0) {
@@ -3340,13 +3351,7 @@ export class AgyAgentAdapter implements AapHandler {
         throw new AapError("invalid_argument", "Agent persona can only be chosen when creating a session");
       }
       // Re-derive valid selections on each step because changing `model` refreshes model-dependent `thought_level` options.
-      const live = mapLiveSelections(
-        st.configOptions,
-        st.legacyModes,
-        this.cachedAgents(),
-        st.agentPersona,
-        this.permissionPreset,
-      );
+      const live = this.liveSelections(st);
       const known = new Map(live.map((selection) => [selection.id, selection]));
       if (!known.has(id)) {
         throw new AapError(
@@ -3371,7 +3376,15 @@ export class AgyAgentAdapter implements AapHandler {
         );
       }
       if (id === "mode" && isAgyPermissionPreset(value)) {
-        await this.applyPermissionPreset(value, st, signal);
+        if (this.acp) await this.applyPermissionPreset(value, st, signal);
+        else {
+          if (st.running) throw new AapError("busy", "Wait until the conversation is idle");
+          const { rpc } = await this.pool.ensureWorker(st.appDataDir);
+          if (!(rpc instanceof NativeRuntime)) throw new AapError("unsupported_capability", "Native permission control unavailable");
+          st.allowedModes = await rpc.setMode(st.sessionId, value, signal);
+          st.nativeMode = value;
+          this.persistSessionHeader(st);
+        }
         continue;
       }
       const worker = await this.pool.ensureWorker(st.appDataDir, st.agentPersona);
@@ -4561,8 +4574,12 @@ export class AgyAgentAdapter implements AapHandler {
         if (!id || this.deletedIds.has(id) || this.childIds.has(id)) continue;
         if (row.archived) { this.archivedIds.add(id); remove(id); continue; }
         this.archivedIds.delete(id);
-        this.ensureManagedSession(id, { appDataDir: _worker.appDataDir, cwd: row.cwd, title: row.title ?? undefined,
+        const session = this.ensureManagedSession(id, { appDataDir: _worker.appDataDir, cwd: row.cwd, title: row.title ?? undefined,
           updatedAt: row.updatedAt, createdAt: row.createdAt });
+        if (session.allowedModes?.length && session.nativeMode !== row.nativeMode) {
+          session.nativeMode = row.nativeMode;
+          this.persistSessionHeader(session);
+        }
         this.listedIds.add(id);
       }
       return;

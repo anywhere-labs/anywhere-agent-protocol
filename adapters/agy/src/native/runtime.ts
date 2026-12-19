@@ -1,4 +1,6 @@
 import { setTimeout as wait } from "node:timers/promises";
+import { changeMode, nativePreset, policyFor, readMode } from "./mode.js";
+import type { AgyPermissionPreset } from "../store.js";
 import { MediaCache } from "./media.js";
 import { selectedModel, setup } from "./models.js";
 import { followSteps } from "./feed.js";
@@ -156,6 +158,11 @@ export class NativeRuntime {
     return { authenticated: true, label: typeof label === "string" ? label : undefined };
   }
 
+  async permissionOptions(signal?: AbortSignal) {
+    const backend = await this.handoff.current();
+    return backend && !backend.exited ? policyFor(backend, signal) : [];
+  }
+
   async catalog(signal?: AbortSignal) {
     return this.handoff.inspect(server => models(server, signal, true));
   }
@@ -169,7 +176,7 @@ export class NativeRuntime {
 
   private summaries(rows: Record<string, Payload>) {
     return Object.entries(rows).map(([sessionId, row]) => ({
-      sessionId, title: row.annotations?.title || row.summary, archived: !!row.annotations?.archived,
+      sessionId, nativeMode: nativePreset(row.annotations?.permissionPreset), title: row.annotations?.title || row.summary, archived: !!row.annotations?.archived,
       cwd: localFolder(row.workspaces?.[0]?.workspaceFolderAbsoluteUri),
       updatedAt: row.lastModifiedTime, createdAt: row.createdTime,
     }));
@@ -205,10 +212,12 @@ export class NativeRuntime {
   }
 
   private async create(cwd: string, signal?: AbortSignal) {
+    let allowedModes: AgyPermissionPreset[] = [];
     let catalog: Catalog = {};
     let availableCommands: ReturnType<typeof commandList> = [];
     const id = await this.handoff.create(async server => {
       catalog = await models(server, signal, true);
+      allowedModes = await policyFor(server, signal);
       const projectId = await projectFor(server, cwd, signal);
       if (!projectId) throw new AapError("invalid_argument", "Antigravity project unavailable");
       const { cascadeId } = await server.call("StartCascade", {
@@ -222,15 +231,14 @@ export class NativeRuntime {
       return cascadeId as string;
     });
     this.session(id).catalog = catalog;
-    return { ...setup(id, catalog), availableCommands, supportsRevert: this.handoff.owner(id)?.supportsRevert !== false };
+    return { ...setup(id, catalog), nativeMode: "default" as const, allowedModes, availableCommands, supportsRevert: this.handoff.owner(id)?.supportsRevert !== false };
   }
 
   private async update(id: string, state: Session, server: Backend, view: RecordView, indices?: number[]) {
     // GetTurnDiff aggregates a whole turn. Attach it once even when a model
     // uses several edit tools for the same file.
-    let previousEdit: number | undefined;
-    for (const [index, step] of indices ? indices.map(i => [i, view.steps[i]!] as const) : view.steps.entries()) {
-      if (step.userInput) previousEdit = undefined;
+    const updates = indices?.slice().sort((a, b) => a - b);
+    for (const [index, step] of updates ? updates.map(i => [i, view.steps[i]!] as const) : view.steps.entries()) {
       if (step.codeAction && step.status?.endsWith("_DONE") && !isDeepStrictEqual(state.steps[index], step)) {
         const diff = await server.call("GetTurnDiff", { conversationId: id, stepIndex: index }, AbortSignal.timeout(3000))
           .catch(() => undefined);
@@ -238,11 +246,16 @@ export class NativeRuntime {
           const path = localFolder(uri);
           return path ? [{ type: "diff", path, oldText: file.originalContents ?? "", newText: file.modifiedContents ?? "" }] : [];
         });
-        const changes = edits.filter(edit => previousEdit === undefined ||
-          !state.diffs?.get(previousEdit)?.some(old => isDeepStrictEqual(old, edit)));
+        // A patch may contain only the latest edit. Earlier diffs still
+        // belong to this turn until the nearest user input.
+        const seen: Payload[] = [];
+        for (let i = index - 1; i >= 0 && !view.steps[i]?.userInput; i--) {
+          const earlier = state.diffs?.get(i);
+          if (earlier) seen.push(...earlier);
+        }
+        const changes = edits.filter(edit => !seen.some(old => isDeepStrictEqual(old, edit)));
         if (changes.length) (state.diffs ??= new Map()).set(index, changes);
       }
-      if (state.diffs?.has(index)) previousEdit = index;
     }
     projectSteps(id, view, state, server, update => this.emit("session/update", { sessionId: id, update }),
       this.ask, indices);
@@ -296,7 +309,9 @@ export class NativeRuntime {
       if (!lease.view.idle && !state.active) {
         setImmediate(() => this.watchExternal(id));
       }
-      return { ...setup(id, state.catalog), availableCommands, supportsRevert: lease.backend.supportsRevert !== false, active: !lease.view.idle, ...outcome(lease.view) };
+      const allowedModes = await policyFor(lease.backend, signal);
+      const nativeMode = allowedModes.length ? await readMode(lease.backend, id, signal).catch(() => undefined) : undefined;
+      return { ...setup(id, state.catalog), nativeMode, allowedModes, availableCommands, supportsRevert: lease.backend.supportsRevert !== false, active: !lease.view.idle, ...outcome(lease.view) };
     } finally { lease.release(lease.view); }
   }
 
@@ -351,6 +366,14 @@ export class NativeRuntime {
         sourceCascadeId: id, forkAtStepIndex: target ? boundary(target.turns, target.id, lease.view) : lease.view.steps.length - 1,
       }, signal);
       return { sessionId: newCascadeId };
+    } finally { lease.release(lease.view); }
+  }
+
+  async setMode(id: string, value: AgyPermissionPreset, signal?: AbortSignal) {
+    const lease = await this.handoff.acquire(id, signal);
+    try {
+      if (!lease.view.idle) throw new AapError("busy", "Wait until the conversation is idle");
+      return await changeMode(lease.backend, id, value, signal);
     } finally { lease.release(lease.view); }
   }
 

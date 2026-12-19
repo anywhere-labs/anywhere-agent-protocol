@@ -188,6 +188,7 @@ export interface AgyInitializeResult {
 }
 
 export interface AgySessionListEntry {
+  nativeMode?: import("./store.js").AgyPermissionPreset;
   archived?: boolean;
   sessionId: string;
   cwd?: string;
@@ -198,6 +199,8 @@ export interface AgySessionListEntry {
 }
 
 export interface AgySessionSetupResult {
+  nativeMode?: import("./store.js").AgyPermissionPreset;
+  allowedModes?: import("./store.js").AgyPermissionPreset[];
   mimeTypes?: string[];
   supportsRevert?: boolean;
   sessionId?: string;

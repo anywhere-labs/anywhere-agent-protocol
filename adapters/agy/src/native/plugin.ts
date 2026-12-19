@@ -7,7 +7,7 @@ import { promisify } from "node:util";
 import { connect, type Backend } from "./connect.js";
 
 export const pluginName = "agents-anywhere";
-const version = "0.1.4";
+const version = "0.1.5";
 export interface PluginOptions {
   directory: string;
   agyCommand?: string;
@@ -31,7 +31,7 @@ export async function installAgySidecar(options: PluginOptions) {
   if (!options.node && process.versions.electron) throw new Error("Specify a Node runtime for the Antigravity plugin");
   const config = { command: node, args: ["sidecar.js", options.directory], restart_policy: "never" };
   if (found) {
-    if (typeof found.path !== "string" || (found.version !== version && !/^0\.(?:0\.\d+|1\.[0123])$/.test(found.version))) {
+    if (typeof found.path !== "string" || (found.version !== version && !/^0\.(?:0\.\d+|1\.[01234])$/.test(found.version))) {
       throw new Error("A different agents-anywhere plugin is installed. Check compatibility before updating.");
     }
     const manifest = JSON.parse(await readFile(join(found.path, "plugin.json"), "utf8"));
@@ -80,6 +80,7 @@ export async function findSidecar(directory: string): Promise<Backend | undefine
       };
       const wrapper: Backend = {
         ...backend,
+        supportsPolicy: Array.isArray(unary) && unary.includes("FetchAdminControls"),
         supportsQueue: Array.isArray(unary) && unary.includes("DeleteAgentMessage"),
         supportsRevert: Array.isArray(unary) && unary.includes("GetRevertPreview") && unary.includes("RevertToCascadeStep"),
         async call(...args) {

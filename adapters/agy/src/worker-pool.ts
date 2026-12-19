@@ -12,6 +12,19 @@ import {
 import { DEFAULT_PRIMARY_APP_DATA_DIR } from "./store.js";
 import type { AgyInitializeResult } from "./types.js";
 
+export function normalizeExtraAcpArgs(raw: readonly string[] = []) {
+  const extra: string[] = [];
+  let i = 0;
+  while (raw[i] === "acp") i++;
+  for (; i < raw.length; i++) {
+    const arg = raw[i]!;
+    if (/^--app[-_]data[-_]dir$/.test(arg)) {
+      if (raw[i + 1] && !raw[i + 1]!.startsWith("-")) i++;
+    } else if (!/^--app[-_]data[-_]dir=/.test(arg)) extra.push(arg);
+  }
+  return extra;
+}
+
 export const DEFAULT_AGY_CLIENT_INFO = { name: "Agents Anywhere", version: "0.1.0" } as const;
 
 export interface AgyWorkerInstance {
@@ -176,7 +189,7 @@ export class AgyWorkerPool {
           env: mergedEnv,
         })
       : this.options.transport === "acp"
-        ? AgyJsonRpcConnection.spawn(this.options.agyCommand, ["acp", ...args, ...(this.options.acpArgs ?? [])],
+        ? AgyJsonRpcConnection.spawn(this.options.agyCommand, ["acp", ...args, ...normalizeExtraAcpArgs(this.options.acpArgs)],
           { cwd: this.options.defaultCwd, env: mergedEnv, onStderr: this.options.onStderr })
         : new NativeRuntime({
           appDataDir,

@@ -30,14 +30,26 @@ export function desktopProcess(line: string, platform = process.platform) {
   return /\/(?:antigravity|Antigravity)\/(?:antigravity|Antigravity)$/.test(line.trim());
 }
 
-export async function desktopRunning() {
-  const win = process.platform === "win32";
-  const { stdout } = await promisify(execFile)(win ? "tasklist" : "ps",
-    win ? ["/FO", "CSV", "/NH"] : ["-A", "-o", process.platform === "darwin" ? "comm=" : "exe="], { windowsHide: true, timeout: 5000, maxBuffer: 4 << 20 })
-    .catch(() => ({ stdout: "" }));
-  // If process inspection fails, never infer that shared data is safe to write.
-  if (!stdout.trim()) return true;
-  return stdout.split(/\r?\n/).some(line => desktopProcess(line));
+async function processes(name: string, args: string[]) {
+  const { stdout } = await promisify(execFile)(name, args, { windowsHide: true, timeout: 5000, maxBuffer: 4 << 20 });
+  return stdout;
+}
+
+export async function desktopRunning(platform = process.platform, list = processes) {
+  const win = platform === "win32";
+  const columns = platform === "linux" ? ["exe=", "args="] : ["comm="];
+  for (const column of columns) {
+    const output = await list(win ? "tasklist" : "ps", win ? ["/FO", "CSV", "/NH"] : ["-A", "-o", column])
+      .catch(() => "");
+    if (!output.trim()) continue;
+    return output.split(/\r?\n/).some(line => {
+      if (column !== "args=") return desktopProcess(line, platform);
+      const match = /^(?:"([^"]+)"|'([^']+)'|(\S+))/.exec(line.trim());
+      return !!match && desktopProcess(match[1] ?? match[2] ?? match[3]!, platform);
+    });
+  }
+  // Without a process list it is unsafe to open the shared data directory.
+  return true;
 }
 
 export function serverPath() {

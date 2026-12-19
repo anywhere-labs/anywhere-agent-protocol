@@ -980,3 +980,118 @@ test("desktop summary watch consumes updates, archive, restore and delete after 
     assert.match(JSON.stringify(events[4]), /deleted|removed|delete/);
   });
 });
+
+test("ACP transport accepts the connector's acp argument exactly once and owns its app data directory", async t => {
+  const { AgyJsonRpcConnection } = await import("../src/jsonrpc.js");
+  const { FakeAgy } = await import("./fake-agy.js");
+  const dir = await mkdtemp(join(tmpdir(), "aap-acp-args-"));
+  const fake = new FakeAgy();
+  const calls: string[][] = [];
+  t.mock.method(AgyJsonRpcConnection, "spawn", (command: string, args: string[]) => {
+    calls.push([command, ...args]);
+    return fake.spawner({ appDataDir: "isolated", args });
+  });
+  try {
+    for (const acpArgs of [["acp"], ["acp", "acp", "--app-data-dir", "wrong", "--app_data_dir=wrong", "--verbose"]]) {
+      const adapter = await AgyAgentAdapter.connect({ transport: "acp", agyCommand: "agy", acpArgs,
+        primaryAppDataDir: "isolated", geminiDir: dir });
+      await adapter.close();
+    }
+    const expected = ["agy", "acp", "--gemini-dir", dir, "--app-data-dir", "isolated"];
+    assert.deepEqual(calls, [expected, [...expected, "--verbose"]]);
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});
+
+test("grouped models use the selected variant quota and standalone models retain theirs", async () => {
+  const { setup } = await import("../src/native/models.js");
+  const catalog = { currentModelId: "highId", availableModels: [
+    { modelId: "lowId", family: "neon", name: "Low", effort: "low", description: "5% remaining" },
+    { modelId: "highId", family: "neon", name: "High", effort: "high", description: "70% remaining" },
+    { modelId: "plain", name: "Plain", description: "30% remaining" },
+  ] };
+  const descriptions = () => setup("first", catalog).configOptions?.[0]?.options?.map(o => "description" in o && o.description);
+  assert.deepEqual(descriptions(), ["70% remaining", "30% remaining"]);
+  catalog.currentModelId = "plain";
+  assert.deepEqual(descriptions(), ["5% remaining", "30% remaining"]);
+});
+
+test("incremental code actions deduplicate cumulative diffs within a user turn only", async () => {
+  await exercise(async ({ adapter, first }) => {
+    first.stream = async function* () {
+      const edit = { type: "CORTEX_STEP_TYPE_CODE_ACTION", status: done, codeAction: { description: "Edit" } };
+      const steps = [prompt, edit, response, edit, prompt, edit];
+      for (const [index, step] of steps.entries()) yield { update: {
+        conversationId: "first", trajectoryId: first.track,
+        status: index === steps.length - 1 ? "CASCADE_RUN_STATUS_IDLE" : "CASCADE_RUN_STATUS_RUNNING",
+        mainTrajectoryUpdate: { stepsUpdate: { indices: [index], steps: [step], totalLength: index + 1 } },
+      } };
+    };
+    await adapter.send(request, {});
+    const snap = await until(adapter, "idle");
+    const tools = snap.turns.flatMap(t => t.items.filter(i => i.type === "tool"));
+    assert.equal(first.calls.filter(c => c === "GetTurnDiff").length, 3);
+    assert.deepEqual(tools.map(it => it.diffs?.length ?? 0), [1, 0, 1]);
+  });
+});
+
+test("Linux process detection falls back to argv[0] and fails closed only when both ps queries fail", async () => {
+  const { desktopRunning } = await import("../src/native/server.js");
+  for (const [args, expected] of [
+    ["/usr/share/antigravity/antigravity --flag", true],
+    ["/bin/sh -c /usr/share/antigravity/antigravity", false],
+    ["/usr/bin/agy acp", false],
+    ["", true],
+  ] as const) {
+    const calls: string[] = [];
+    assert.equal(await desktopRunning("linux", async (_, flags) => {
+      calls.push(flags[2]!);
+      if (flags[2] === "exe=") {
+        if (args.includes("--flag")) return "  ";
+        throw Error("unsupported column");
+      }
+      return args;
+    }), expected);
+    assert.deepEqual(calls, ["exe=", "args="]);
+  }
+});
+
+test("native mode updates only the session annotation, verifies it, and respects policy", async () => {
+  await exercise(async ({ first, adapter }) => {
+    const call = first.call.bind(first);
+    let preset: string | undefined;
+    let locked = false, ignore = false;
+    first.call = async (method, body = {}) => {
+      if (method === "FetchAdminControls") return locked ?
+        { adminControlsApplicable: true, agentControls: { permissionPresetLocked: true } } : {};
+      if (method === "UpdateConversationAnnotations") {
+        assert.equal(body.cascadeId, "first");
+        assert.equal(body.mergeAnnotations, true);
+        assert.deepEqual(Object.keys(body.annotations), ["permissionPreset"]);
+        if (!ignore) preset = body.annotations.permissionPreset;
+        return {};
+      }
+      if (method === "GetAllCascadeTrajectories") return {
+        trajectorySummaries: { first: { annotations: { permissionPreset: preset } } },
+      };
+      return call(method, body);
+    };
+    const sid = { session_id: "first" };
+    const change = (mode: string) => adapter.setSelections({ ...sid, values: { mode } }, {});
+    await change("request-review");
+    assert.equal(preset, "AGENT_PERMISSION_PRESET_REQUEST_REVIEW");
+    await adapter.runSessionAction({ ...sid, action_id: "reload" }, {});
+    const snap = await adapter.getSnapshot(sid, {});
+    assert.equal(snap.session.selections.find(s => s.id === "mode")?.value, "request-review");
+    await change("default");
+    assert.equal(preset, "AGENT_PERMISSION_PRESET_UNSPECIFIED");
+    ignore = true;
+    await assert.rejects(change("auto"), /did not confirm/);
+    locked = true;
+    await assert.rejects(change("turbo"), /host policy/);
+    assert.equal(preset, "AGENT_PERMISSION_PRESET_UNSPECIFIED");
+  });
+  const { allowedModes } = await import("../src/native/mode.js");
+  assert.deepEqual(allowedModes({ adminControlsApplicable: true, agentControls: {
+    maxPermissionPreset: "AGENT_PERMISSION_PRESET_REQUEST_REVIEW",
+  } }), ["default", "request-review"]);
+});
