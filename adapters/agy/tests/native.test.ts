@@ -1437,3 +1437,102 @@ test("native modeSelection uses canonical DEFAULT_AGY_MODES order/labels/descrip
   const listed = adapter["engine"].listSessions({}).filter((s) => adapter["isListedAndVisible"](s.id));
   assert.deepEqual(listed.map((s) => s.id), ["real-parent"]);
 });
+
+test("readView recovers truncated or huge trajectories via GetCascadeTrajectorySteps and throws when 0 steps survive", async () => {
+  const { readView } = await import("../src/native/handoff.js");
+  const tailSteps = [
+    { type: "CORTEX_STEP_TYPE_PLANNER_RESPONSE", status: done, plannerResponse: { response: "orphan" } },
+    { type: "CORTEX_STEP_TYPE_USER_INPUT", status: done, userInput: { items: [{ text: "recent turn" }] } },
+    { type: "CORTEX_STEP_TYPE_PLANNER_RESPONSE", status: done, plannerResponse: { response: "recent reply" } },
+  ];
+  const calls: string[] = [];
+  const hugeBackend: Backend = {
+    id: "huge-1",
+    kind: "managed",
+    supportsStepPages: true,
+    async call(method, body = {}) {
+      calls.push(method);
+      if (method === "GetConversationMetadata") return { trajectoryId: "track-huge", numSteps: 5000, metadata: { projectId: "p1" } };
+      if (method === "GetCascadeTrajectorySteps") {
+        assert.equal(body.cascadeId, "s-huge");
+        assert.equal(body.trajectoryVerbosity, "CLIENT_TRAJECTORY_VERBOSITY_PROD_UI");
+        return { steps: tailSteps };
+      }
+      throw new Error("unexpected call: " + method);
+    },
+    async *stream() {},
+    async close() {},
+  };
+  const view = await readView(hugeBackend, "s-huge");
+  assert.equal(calls.includes("GetCascadeTrajectory"), false, "huge trajectories should skip full GetCascadeTrajectory");
+  assert.equal(view.steps.length, 5000);
+  // Leading orphan step before first userInput is trimmed so the tail window starts cleanly on a user turn.
+  assert.equal(view.startIndex, 3501);
+  assert.equal(view.steps[3500], undefined);
+  assert.equal(view.steps[3501]?.userInput?.items?.[0]?.text, "recent turn");
+
+  // If GetCascadeTrajectory returns 0 steps despite numTotalSteps > 0 and recovery fails, fail loudly for transcript fallback.
+  const emptyTruncated: Backend = {
+    id: "trunc-0",
+    kind: "managed",
+    supportsStepPages: false,
+    async call(method) {
+      if (method === "GetConversationMetadata") return { trajectoryId: "track-trunc", numSteps: 400, metadata: { projectId: "p1" } };
+      if (method === "GetCascadeTrajectory") return { status: "CASCADE_RUN_STATUS_IDLE", numTotalSteps: 400, trajectory: { trajectoryId: "track-trunc", cascadeId: "s-trunc", steps: [] } };
+      throw new Error("unsupported");
+    },
+    async *stream() {},
+    async close() {},
+  };
+  await assert.rejects(readView(emptyTruncated, "s-trunc"), /truncated/i);
+});
+
+test("native generic tool steps format stepRenderInfo cleanly and large replays backfill older diffs/checkpoints asynchronously", async () => {
+  const { toolDetails } = await import("../src/native/tools.js");
+  const edited = toolDetails({
+    type: "CORTEX_STEP_TYPE_GENERIC",
+    status: done,
+    generic: {
+      result: {
+        stepRenderInfo: {
+          titlePrefix: "Edited",
+          icon: "edit",
+          titleParts: [
+            { fileDiff: { uri: "file:///tmp/demo.ts", diffStats: { additions: 5, deletions: 2 } } },
+          ],
+        },
+      },
+    },
+  });
+  assert.equal(edited.kind, "edit");
+  assert.equal(edited.title, "Edited demo.ts (+5 -2)");
+  assert.deepEqual(edited.locations, [{ path: "/tmp/demo.ts" }]);
+
+  await exercise(async ({ adapter, first }) => {
+    const sid = { session_id: "first" };
+    const edit = { type: "CORTEX_STEP_TYPE_CODE_ACTION", status: done, codeAction: { description: "Edit file" } };
+    first.edits = true;
+    first.steps = [];
+    // Build 7 user turns, each with 3 codeAction edits (21 edits total > SYNC_DIFF_LIMIT=16, 6 revert boundaries > 4).
+    for (let t = 0; t < 7; t++) {
+      first.steps.push(prompt, edit, edit, edit, response);
+    }
+    await adapter.runSessionAction({ ...sid, action_id: "reload" }, {});
+    const snap = await until(adapter, "idle");
+    assert.equal(snap.turns.length, 7);
+    // Latest 4 revert boundaries (turns 2,3,4,5) are marked synchronously right away.
+    assert.equal(snap.turns[5]?.checkpoint?.files_restorable, true);
+    // Wait briefly for background backfill to populate the earliest turns too without creating extra turns.
+    let backfilled = snap;
+    for (let i = 0; i < 40; i++) {
+      backfilled = await adapter.getSnapshot(sid, {});
+      if (backfilled.turns[0]?.checkpoint?.files_restorable && backfilled.turns[0]?.items.some((it) => it.type === "tool" && (it.diffs?.length ?? 0) > 0)) {
+        break;
+      }
+      await wait(25);
+    }
+    assert.equal(backfilled.turns.length, 7);
+    assert.equal(backfilled.turns[0]?.checkpoint?.files_restorable, true);
+    assert.ok(backfilled.turns[0]?.items.some((it) => it.type === "tool" && (it.diffs?.length ?? 0) > 0));
+  });
+});

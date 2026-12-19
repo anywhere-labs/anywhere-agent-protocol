@@ -2434,7 +2434,7 @@ export class AgyAgentAdapter implements AapHandler {
         }
       }
       this.applySetup(st, loaded);
-      const transcriptMeta = await this.readTranscriptMetadataFallback(st).catch(() => null);
+      const transcriptMeta = this.acp ? await this.readTranscriptMetadataFallback(st).catch(() => null) : null;
       if (this.acp) {
         this.reconcileCompactionsFromTranscript(st, transcriptMeta, preservedUpdatedAt);
         await this.restoreModelFromTranscript(st, transcriptMeta?.lastModel);
@@ -4650,7 +4650,20 @@ export class AgyAgentAdapter implements AapHandler {
         const turns = this.engine.getTurns(st.sessionId);
         const i = turns.findIndex(t => t.items.find(it => it.type === "user")?.stable_id === params.next);
         const turn = turns[i - 1];
-        if (turn) this.engine.upsertTurn(st.sessionId, { ...turn, checkpoint: { files_restorable: true } });
+        if (turn) this.engine.upsertTurn(st.sessionId, { ...turn, checkpoint: { files_restorable: true } }, { preserveUpdatedAt: true });
+        return;
+      }
+      if (method === "native/tool_diff" && typeof params.toolCallId === "string" && isRecord(params.tool)) {
+        const turns = this.engine.getTurns(st.sessionId);
+        for (const turn of turns) {
+          const existing = turn.items.find(
+            (it) => it.type === "tool" && (it.id === params.toolCallId || it.stable_id === params.toolCallId),
+          );
+          if (!existing || existing.type !== "tool") continue;
+          const merged = mergeAgyToolCallIntoItem(existing, params.tool as unknown as AgyToolCall, existing.seq);
+          this.engine.upsertItem(st.sessionId, turn.id, { ...merged, id: existing.id });
+          return;
+        }
         return;
       }
       if (st.activePrompts.size) return;
