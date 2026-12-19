@@ -32,6 +32,7 @@ export const EFFORT_LABELS: Record<string, string> = {
 };
 
 export interface CodexCatalog {
+  defaultModel?: string;
   models: Array<{ id: string; displayName: string; description: string; efforts: string[]; defaultEffort: string }>;
   profiles: Array<{ id: string; description: string | null; allowed: boolean }>;
   /** The level the user's Codex config already sets (`sandbox_mode`, `approvals_reviewer`); used when none is picked. */
@@ -45,7 +46,7 @@ export function buildCodexPreSessionSelections(
   const selections: Selection[] = [];
   if (catalog.models.length > 0) {
     const wanted = typeof draft.model === "string" ? draft.model : undefined;
-    const selected = catalog.models.find((m) => m.id === wanted) ?? catalog.models[0]!;
+    const selected = catalog.models.find((m) => m.id === wanted) ?? catalog.models.find(m => m.id === catalog.defaultModel) ?? catalog.models[0]!;
     selections.push({
       id: "model",
       kind: "single",

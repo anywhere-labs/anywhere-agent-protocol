@@ -1,3 +1,4 @@
+import { normalizeModels, resolveSelections, withCurrentModel } from "./selection-state.js";
 import { inactive, rejectedSteer, validTurnId } from "./turn-state.js";
 import { Children } from "./children.js";
 import { Features, extraItem } from "./native-features.js";
@@ -53,7 +54,6 @@ import {
 import { AsyncQuestions, displayParts, isAsyncQuestion, questionForm } from "./async-questions.js";
 import {
   CODEX_LOCKED_REASON,
-  CODEX_MODES,
   CODEX_PROVIDER_UNAVAILABLE_REASON,
   buildCodexCapabilities,
   buildCodexCommands,
@@ -164,6 +164,7 @@ interface SessionState {
   goal?: { objective: string; status: string } | null;
   goalChecked?: boolean;
   reverting?: boolean;
+  revertedToEmpty?: boolean;
   noRevert?: boolean;
   resumed: boolean;
   /** True when another Codex process holds this thread's exclusive writer lock (read-only fallback via `thread/read`). */
@@ -383,9 +384,14 @@ function turnsContentEqual(prev: readonly Turn[], next: readonly Turn[]): boolea
 /** The permission level a Codex config already sets, so a new session starts where the user's settings put it. */
 function modeFromConfig(config: Record<string, unknown> | undefined): string | undefined {
   if (!config) return undefined;
-  if (config.sandbox_mode === "danger-full-access" || config.approval_policy === "never") return "bypass";
+  if (config.sandbox_mode === "danger-full-access") return "bypass";
   if (config.approvals_reviewer === "auto_review") return "auto";
   return "default";
+}
+
+function higherAccess(previous: string, next: string) {
+  const levels = ["default", "auto", "bypass"];
+  return levels.indexOf(next) > levels.indexOf(previous);
 }
 
 function modeFromResume(res: ThreadResumeResult): string | undefined {
@@ -395,7 +401,7 @@ function modeFromResume(res: ThreadResumeResult): string | undefined {
       : typeof res.sandbox === "object" && res.sandbox !== null
         ? (res.sandbox as Record<string, unknown>).type
         : undefined;
-  if (sandboxType === "dangerFullAccess" || sandboxType === "danger-full-access" || res.approvalPolicy === "never") {
+  if (sandboxType === "dangerFullAccess" || sandboxType === "danger-full-access") {
     return "bypass";
   }
   if (res.approvalsReviewer === "auto_review") return "auto";
@@ -583,7 +589,16 @@ export class CodexAdapter implements AapHandler {
     if (this.catalog) return this.catalog;
     if (this.catalogInflight) return this.catalogInflight;
     this.catalogInflight = (async () => {
-      const models = await this.rpc.request<{ data: unknown[] }>("model/list", {});
+      const rows: unknown[] = [];
+      let cursor: string | undefined;
+      const seen = new Set<string>();
+      do {
+        const page = await this.rpc.request<{ data: unknown[]; nextCursor?: string | null }>("model/list", cursor ? { cursor } : {});
+        rows.push(...page.data);
+        cursor = page.nextCursor ?? undefined;
+        if (cursor && seen.has(cursor)) throw new Error("Codex repeated a model cursor");
+        if (cursor) seen.add(cursor);
+      } while (cursor);
       const profiles = await this.rpc.request<{ data: unknown[] }>("permissionProfile/list", {});
       const [configRes] = await Promise.all([
         this.rpc
@@ -594,14 +609,8 @@ export class CodexAdapter implements AapHandler {
       const defaultMode = modeFromConfig(configRes?.config);
       await this.refreshProviderCatalog(configRes?.config);
       const catalog: CodexCatalog = {
-        models: (models.data ?? []).slice(0, 10).map((m: any) => ({
-          id: m.id ?? "unknown",
-          displayName: m.displayName ?? m.id ?? "Model",
-          description: m.description ?? "",
-          efforts: (m.supportedReasoningEfforts ?? []).map((e: any) => e.reasoningEffort ?? "medium"),
-          defaultEffort: m.defaultReasoningEffort ?? "medium",
-        })),
-        profiles: (profiles.data ?? []).slice(0, 10).map((p: any) => ({
+        ...normalizeModels(rows, configRes?.config),
+        profiles: (profiles.data ?? []).map((p: any) => ({
           id: p.id ?? "default",
           description: p.description ?? null,
           allowed: p.allowed !== false,
@@ -609,11 +618,11 @@ export class CodexAdapter implements AapHandler {
         ...(defaultMode ? { defaultMode } : {}),
       };
       this.catalog = catalog;
-      this.catalogInflight = null;
       this.syncAgentDescriptor();
       return catalog;
     })();
-    return this.catalogInflight;
+    try { return await this.catalogInflight; }
+    finally { this.catalogInflight = null; }
   }
 
   protected async refreshProviderCatalog(configFromRead?: Record<string, unknown>): Promise<CodexProviderCatalog | null> {
@@ -1526,6 +1535,8 @@ export class CodexAdapter implements AapHandler {
     const catalog = await this.loadCatalog();
     const features = new Features(this.rpc, this.engine, "");
     await features.load(params.cwd ?? this.defaultCwd);
+    const collaboration = params.draft_selections?.collaboration;
+    if (typeof collaboration === "string" && features.modes.some(m => m.mode === collaboration)) features.collaboration = collaboration;
     const selections = buildCodexPreSessionSelections(catalog, params.draft_selections ?? {}).concat(features.selection());
     return {
       agent: this.agentRef(),
@@ -1656,7 +1667,9 @@ export class CodexAdapter implements AapHandler {
     }
     if (!st.modeOverridden) {
       const mode = modeFromResume(res);
-      if (mode) st.mode = mode;
+      // thread/read omits permissions. A resume inside turn/start must
+      // never silently grant more access than the user saw before sending.
+      if (mode && (!st.startingTurn || !higherAccess(st.mode, mode))) st.mode = mode;
     }
   }
 
@@ -1770,7 +1783,7 @@ export class CodexAdapter implements AapHandler {
   }
 
   protected selectionsFor(st: SessionState): Selection[] {
-    return buildCodexPreSessionSelections(this.catalog ?? { models: [], profiles: [] }, {
+    return buildCodexPreSessionSelections(withCurrentModel(this.catalog ?? { models: [], profiles: [] }, st.model, st.effort), {
       ...(st.model ? { model: st.model } : {}),
       ...(st.effort ? { effort: st.effort } : {}),
       mode: st.mode,
@@ -2028,11 +2041,16 @@ export class CodexAdapter implements AapHandler {
   private async createThread(params: CreateSessionRequest): Promise<ID> {
     const catalog = await this.loadCatalog();
     const cwd = params.cwd ? canonicalCwd(params.cwd) : this.defaultCwd;
-    const wantedModel = params.selections?.model;
-    // The session id is the thread id, so notifications, listings and other processes all agree on it.
-    const started = await this.rpc.request<{ thread: { id: string; name?: string | null; modelProvider?: string | null } }>("thread/start", {
-      cwd,
-      ...(typeof wantedModel === "string" ? { model: wantedModel } : {}),
+    const features = new Features(this.rpc, this.engine, "");
+    await features.load(cwd);
+    const selected = resolveSelections(catalog, features.modes, params.selections ?? {});
+    const mode = selected.mode ?? catalog.defaultMode ?? "default";
+    const policy = this.policyFor(mode, cwd);
+    const started = await this.rpc.request<{ thread: { id: string; name?: string | null; modelProvider?: string | null };
+      model?: string; reasoningEffort?: string | null }>("thread/start", {
+      cwd, approvalPolicy: policy.approvalPolicy, sandbox: policy.sandbox, approvalsReviewer: policy.reviewer,
+      ...(selected.model ? { model: selected.model } : {}),
+      ...(params.selections?.effort ? { config: { model_reasoning_effort: selected.effort } } : {}),
     });
     const id = String(started.thread.id);
     const st = this.newState(id, cwd, true, true);
@@ -2041,15 +2059,14 @@ export class CodexAdapter implements AapHandler {
       st.threadModelProvider = createdProvider.trim();
     }
     if (this.options.shouldAutoTitle && !params.title && !started.thread.name) st.autoTitle = "pending";
-    const selections = buildCodexPreSessionSelections(catalog, params.selections ?? {});
-    const pick = (sid: string): string | undefined => {
-      const value = selections.find((s) => s.id === sid)?.value;
-      return typeof value === "string" ? value : undefined;
-    };
-    st.model = pick("model") ?? (started as { model?: string }).model;
-    st.effort = pick("effort");
-    st.mode = pick("mode") ?? this.catalog?.defaultMode ?? "default";
-    st.modeOverridden = true;
+    st.model = selected.model ?? started.model ?? catalog.defaultModel;
+    st.effort = selected.effort ?? started.reasoningEffort ??
+      (catalog.models.find(m => m.id === st.model)?.defaultEffort || undefined);
+    st.mode = mode;
+    st.modeOverridden = selected.mode !== undefined;
+    st.features.adopt(features);
+    st.features.collaboration = selected.collaboration;
+    const selections = this.selectionsFor(st);
     st.hydration = Promise.resolve();
     this.engine.registerSession({
       id,
@@ -2065,12 +2082,7 @@ export class CodexAdapter implements AapHandler {
       commands: buildCodexCommands({ running: false, exists: true }),
       actions: this.sessionActions(st),
     });
-    await this.discover(st);
-    const mode = params.selections?.collaboration;
-    if (typeof mode === "string" && st.features.modes.some(m => m.mode === mode)) {
-      st.features.collaboration = mode;
-      this.syncHeader(st);
-    }
+    this.syncHeader(st);
     return id;
   }
 
@@ -2356,9 +2368,15 @@ export class CodexAdapter implements AapHandler {
       st.questions.reset(raw.slice(0, index));
       const removed = new Set(turns.slice(index).map(t => t.id));
       for (const slot of this.engine.getSlots(st.id)) {
-        if (slot.parent_turn_id && removed.has(slot.parent_turn_id)) this.engine.deleteSlot(st.id, slot.id);
+        if (slot.parent_turn_id && removed.has(slot.parent_turn_id)) {
+          this.children.forget(st.id, slot.id);
+          this.engine.deleteSlot(st.id, slot.id);
+        }
       }
-      return { epoch: this.engine.resetTimelineEpoch(st.id, turns.slice(0, index)) };
+      st.revertedToEmpty = index === 0;
+      const epoch = this.engine.resetTimelineEpoch(st.id, turns.slice(0, index));
+      this.syncHeader(st, { usage: undefined });
+      return { epoch };
     } catch (err) {
       if (!isMethodUnsupportedError(err) && !rpcErrorMessage(err).includes("unknown variant")) throw err;
       st.noRevert = true;
@@ -2902,7 +2920,7 @@ export class CodexAdapter implements AapHandler {
             metaPatch = this.applyThreadReadMeta(st, res.thread);
             const readTurns = Array.isArray(res.thread.turns) ? res.thread.turns : undefined;
             const hasExpectedHistory =
-              typeof res.thread.preview === "string" && res.thread.preview.trim().length > 0;
+              !st.revertedToEmpty && typeof res.thread.preview === "string" && res.thread.preview.trim().length > 0;
             if (readTurns && (readTurns.length > 0 || !hasExpectedHistory || wasLocked || st.providerUnavailable)) {
               rawTurns = readTurns;
             } else {
@@ -3023,7 +3041,7 @@ export class CodexAdapter implements AapHandler {
         metaPatch = this.applyThreadReadMeta(st, res.thread);
         const readTurns = Array.isArray(res.thread.turns) ? res.thread.turns : undefined;
         const hasExpectedHistory =
-          typeof res.thread.preview === "string" && res.thread.preview.trim().length > 0;
+          !st.revertedToEmpty && typeof res.thread.preview === "string" && res.thread.preview.trim().length > 0;
         if (readTurns && (readTurns.length > 0 || !hasExpectedHistory)) {
           turns = readTurns;
         }
@@ -3087,8 +3105,8 @@ export class CodexAdapter implements AapHandler {
   protected policyFor(mode: string, cwd: string): { approvalPolicy: string; sandbox: string; sandboxPolicy: Record<string, unknown>; reviewer?: string } {
     const writable = { type: "workspaceWrite", writableRoots: [cwd], networkAccess: false, excludeTmpdirEnvVar: false, excludeSlashTmp: false };
     if (mode === "auto") return { approvalPolicy: "on-request", sandbox: "workspace-write", sandboxPolicy: writable, reviewer: "auto_review" };
-    if (mode === "bypass") return { approvalPolicy: "never", sandbox: "danger-full-access", sandboxPolicy: { type: "dangerFullAccess" } };
-    return { approvalPolicy: "on-request", sandbox: "workspace-write", sandboxPolicy: writable };
+    if (mode === "bypass") return { approvalPolicy: "never", sandbox: "danger-full-access", sandboxPolicy: { type: "dangerFullAccess" }, reviewer: "user" };
+    return { approvalPolicy: "on-request", sandbox: "workspace-write", sandboxPolicy: writable, reviewer: "user" };
   }
 
   protected toInput(parts: Parameters<AapHandler["send"]>[0]["parts"], command?: Parameters<AapHandler["send"]>[0]["command"], features?: Features): unknown[] {
@@ -3136,6 +3154,7 @@ export class CodexAdapter implements AapHandler {
   async send(params: Parameters<AapHandler["send"]>[0], _ctx: CallOptions): Promise<SendResult> {
     const st = await this.resolveState(params.session_id);
     if (st.reverting) throw new AapError("busy", "Reverting history");
+    const shownMode = st.mode;
     if (params.slot_id) {
       await this.ensureHydrated(st);
       this.indexChildren(st);
@@ -3151,6 +3170,10 @@ export class CodexAdapter implements AapHandler {
     if (st.lockedByOtherWriter && this.rpc instanceof DesktopRouter) await this.syncThreadState(st);
     if (st.lockedByOtherWriter) throw lockedByOtherWriterError();
     if (st.providerUnavailable) throw providerUnavailableError(st.threadModelProvider);
+    if (!st.modeOverridden && higherAccess(shownMode, st.mode)) {
+      st.mode = shownMode;
+      this.syncHeader(st);
+    }
     return this.engine.deduplicateSend(st.id, params.client_msg_id, async () => {
       const delivery = params.delivery ?? "auto";
       if (params.command) await this.discover(st);
@@ -3213,6 +3236,7 @@ export class CodexAdapter implements AapHandler {
         ...(st.model ? { model: st.model } : {}),
         approvalPolicy: policy.approvalPolicy,
         sandbox: policy.sandbox,
+        approvalsReviewer: policy.reviewer,
       });
       st.threadId = String(started.thread.id);
       st.exists = true;
@@ -3236,7 +3260,7 @@ export class CodexAdapter implements AapHandler {
   ): Promise<SendResult> {
     const res = await this.withResumedThread(st, () => {
       const activePolicy = this.policyFor(st.mode, st.cwd);
-      const model = st.model ?? this.catalog?.models[0]?.id;
+      const model = st.model ?? this.catalog?.defaultModel ?? this.catalog?.models[0]?.id;
       return this.rpc.request<{ turn: { id: string } }>("turn/start", {
         threadId: st.threadId,
         input: items,
@@ -3488,6 +3512,7 @@ export class CodexAdapter implements AapHandler {
   /** Re-derives capabilities and selections from the adapter's state and publishes the session header. */
   protected syncHeader(st: SessionState, patch: Partial<Session> = {}): Session {
     const busy = Boolean(st.turn || st.compacting);
+    if (st.revertedToEmpty && this.engine.getTurns(st.id).length) st.revertedToEmpty = false;
     return this.engine.updateSession(st.id, (cur) => {
       const ext = this.mergeProviderExt(patch.ext ?? cur.ext, st);
       return {
@@ -3503,7 +3528,7 @@ export class CodexAdapter implements AapHandler {
         selections: this.selectionsFor(st),
         commands: buildCodexCommands({
           running: busy,
-          exists: st.exists,
+          exists: st.exists && !st.revertedToEmpty,
           locked: st.lockedByOtherWriter,
           providerUnavailable: st.providerUnavailable,
         }).concat(st.features.commands(busy || st.lockedByOtherWriter || st.providerUnavailable)),
@@ -3521,30 +3546,14 @@ export class CodexAdapter implements AapHandler {
     if (st.lockedByOtherWriter) throw lockedByOtherWriterError();
     if (st.providerUnavailable) throw providerUnavailableError(st.threadModelProvider);
     const catalog = await this.loadCatalog();
-    for (const [id, value] of Object.entries(params.values)) {
-      if (typeof value !== "string") throw new AapError("invalid_argument", `Selection ${id} takes a single value`);
-      if (id === "model") {
-        if (!catalog.models.some((m) => m.id === value)) throw new AapError("invalid_argument", `Unknown model: ${value}`);
-        st.model = value;
-        // Effort levels belong to the model: fall back to one the new model has.
-        const next = buildCodexPreSessionSelections(catalog, { model: value, ...(st.effort ? { effort: st.effort } : {}) });
-        const effort = next.find((s) => s.id === "effort")?.value;
-        st.effort = typeof effort === "string" ? effort : undefined;
-      } else if (id === "effort") {
-        const allowed = this.selectionsFor(st).find((s) => s.id === "effort")?.options ?? [];
-        if (!allowed.some((o) => o.value === value)) throw new AapError("invalid_argument", `Unknown effort level: ${value}`);
-        st.effort = value;
-      } else if (id === "collaboration") {
-        await this.discover(st);
-        if (!st.features.modes.some(m => m.mode === value)) throw new AapError("invalid_argument", "Unknown collaboration mode");
-        st.features.collaboration = value;
-      } else if (id === "mode") {
-        if (!CODEX_MODES.some((m) => m.value === value)) throw new AapError("invalid_argument", `Unknown permission mode: ${value}`);
-        st.mode = value;
-        st.modeOverridden = true;
-      } else {
-        throw new AapError("invalid_argument", `Unknown selection: ${id}`);
-      }
+    if (params.values.collaboration !== undefined) await st.features.load(st.cwd);
+    const next = resolveSelections(withCurrentModel(catalog, st.model, st.effort), st.features.modes, params.values, st);
+    if (next.model !== undefined) st.model = next.model;
+    st.effort = next.effort;
+    if (next.collaboration !== undefined) st.features.collaboration = next.collaboration;
+    if (next.mode !== undefined) {
+      st.mode = next.mode;
+      st.modeOverridden = true;
     }
     return { selections: this.syncHeader(st).selections };
   }
@@ -3589,7 +3598,7 @@ export class CodexAdapter implements AapHandler {
     if (st.turn || st.compacting) {
       throw new AapError("busy", "A turn is running; wait for it to finish before compacting");
     }
-    if (!st.exists || !st.threadId) {
+    if (!st.exists || !st.threadId || st.revertedToEmpty) {
       throw new AapError("invalid_argument", "Nothing to compact: the conversation has not started yet");
     }
     st.compacting = true;

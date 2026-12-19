@@ -35,6 +35,12 @@ export class Features {
     return this.loaded = task;
   }
 
+  adopt(source: Features) {
+    this.skills = source.skills;
+    this.modes = source.modes;
+    this.loaded = source.loaded;
+  }
+
   selection(): Selection[] {
     return this.modes.length ? [{ kind: "single", role: "collaboration", id: "collaboration", label: "Collaboration",
       value: this.collaboration ?? "default", options: this.modes.map(m => ({ value: m.mode, label: m.name })) }] : [];

@@ -60,6 +60,14 @@ export class Children {
     return child;
   }
 
+  forget(parent: string, slot: string) {
+    const child = this.children.get(slot.slice("subagent:".length));
+    if (child && child.parent === parent && child.slot.id === slot) {
+      this.cancelPending(parent, child.threadId);
+      this.children.delete(child.threadId);
+    }
+  }
+
   invalidate(threadId: string) {
     const child = this.find(threadId);
     if (!child) return;

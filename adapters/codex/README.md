@@ -13,7 +13,8 @@ First-party native AAP adapter for Codex, driven through the `codex app-server` 
 - Async messages with questions appear as non-blocking forms. A reply steers a running turn or starts a new one. History restores unanswered questions and shows readable answers.
 - Skipping an async question closes the form locally. Hosts can supply `hasInteractionReceipt(sessionId, interactionId)` to remember handled questions across restarts without storing answers.
 - A context compaction notice reports its own progress in `ext["aap/status"]`. It switches to `completed` as soon as Codex finishes compacting, even if the turn continues.
-- Model, effort and permission-mode selections, applied per turn
+- New conversations use the configured model and effort or the server default. The draft keeps its collaboration mode. Each selection update is validated as a whole before it takes effect. Resuming a thread during send cannot increase the permission level shown before sending.
+- Reverting to zero turns clears usage and removed subagent timelines. Context compaction becomes available again after the next turn.
 - `sessions.create` retries with the same `client_request_id` reuse the original thread. The adapter retains up to 128 recent request records in memory, plus any requests still in progress.
 
 ```ts
