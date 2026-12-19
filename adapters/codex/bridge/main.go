@@ -11,10 +11,12 @@ import (
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/subtle"
 	"crypto/tls"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"flag"
 	"fmt"
 	"io"
 	"log"
@@ -24,6 +26,7 @@ import (
 	"net/url"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -33,6 +36,8 @@ import (
 	"github.com/coder/websocket"
 )
 
+const bridgeVersion = "0.2.0"
+
 func secret() string { return rand.Text() + rand.Text() }
 
 type bridge struct {
@@ -41,6 +46,7 @@ type bridge struct {
 	expires                              time.Time
 	pingInterval, pongTimeout            time.Duration
 	stopping                             bool
+	port                                 int
 	prefix, key, serverID, environmentID string
 	upstream                             http.Handler
 	logger                               *log.Logger
@@ -300,6 +306,10 @@ func (b *bridge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		b.attach(w, r)
 		return
 	}
+	if r.URL.Path == "/aa/health" && r.Method == "GET" {
+		b.health(w, r)
+		return
+	}
 	if !strings.HasPrefix(r.URL.Path, b.prefix+"/backend-api/") || r.URL.RawPath != "" || strings.Contains(r.URL.Path, "..") {
 		w.WriteHeader(404)
 		return
@@ -524,18 +534,190 @@ func (b *bridge) attach(w http.ResponseWriter, r *http.Request) {
 		if err != nil || typ != websocket.MessageText || !json.Valid(data) {
 			return
 		}
-		if err = s.forward(host, seq, data); err != nil {
-			return
-		}
+	if err = s.forward(host, seq, data); err != nil {
+		return
+	}
 	}
 }
+
+func (b *bridge) health(w http.ResponseWriter, r *http.Request) {
+	expected := "Bearer " + b.key
+	got := r.Header.Get("Authorization")
+	if len(got) != len(expected) || subtle.ConstantTimeCompare([]byte(got), []byte(expected)) != 1 {
+		w.WriteHeader(403)
+		return
+	}
+	b.mu.Lock()
+	hostConnected := b.host != nil && !b.stopping
+	adapterAttached := b.client != nil && !b.stopping
+	port := b.port
+	b.mu.Unlock()
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"ok":               true,
+		"version":          bridgeVersion,
+		"pid":              os.Getpid(),
+		"port":             port,
+		"host_connected":   hostConnected,
+		"adapter_attached": adapterAttached,
+		"chatgpt_base_url": fmt.Sprintf("http://127.0.0.1:%d%s/backend-api/", port, b.prefix),
+	})
+}
+
+type serviceConfig struct {
+	Port          int    `json:"port"`
+	Prefix        string `json:"prefix"`
+	Key           string `json:"key"`
+	ServerID      string `json:"serverId"`
+	EnvironmentID string `json:"environmentId"`
+}
+
+type serviceDescriptor struct {
+	ID             string `json:"id"`
+	Version        string `json:"version"`
+	PID            int    `json:"pid"`
+	Port           int    `json:"port"`
+	Key            string `json:"key"`
+	ChatgptBaseURL string `json:"chatgptBaseUrl"`
+	StartedAt      string `json:"startedAt"`
+}
+
+func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	tmp := path + "." + secret()[:12] + ".tmp"
+	if err := os.WriteFile(tmp, data, perm); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return nil
+}
+
+func loadOrInitServiceConfig(dir string) (*serviceConfig, error) {
+	cfgPath := filepath.Join(dir, "config.json")
+	if raw, err := os.ReadFile(cfgPath); err == nil {
+		var cfg serviceConfig
+		if json.Unmarshal(raw, &cfg) == nil &&
+			strings.HasPrefix(cfg.Prefix, "/") && len(cfg.Prefix) >= 33 &&
+			len(cfg.Key) >= 32 && cfg.ServerID != "" && cfg.EnvironmentID != "" {
+			return &cfg, nil
+		}
+	}
+	cfg := &serviceConfig{
+		Port:          0,
+		Prefix:        "/" + secret(),
+		Key:           secret(),
+		ServerID:      secret(),
+		EnvironmentID: secret(),
+	}
+	return cfg, nil
+}
+
+func saveServiceConfig(dir string, cfg *serviceConfig) error {
+	raw, err := json.MarshalIndent(cfg, "", "  ")
+	if err != nil {
+		return err
+	}
+	return writeFileAtomic(filepath.Join(dir, "config.json"), append(raw, '\n'), 0o600)
+}
+
 func run() error {
-	listener, err := net.Listen("tcp4", "127.0.0.1:0")
+	fs := flag.NewFlagSet("codex-bridge", flag.ContinueOnError)
+	fs.SetOutput(os.Stderr)
+	serviceDir := fs.String("service-dir", "", "run as a persistent background service storing config.json and service.json in this directory")
+	showVersion := fs.Bool("version", false, "print bridge version and exit")
+	if err := fs.Parse(os.Args[1:]); err != nil {
+		return err
+	}
+	if *showVersion {
+		_, err := fmt.Fprintln(os.Stdout, bridgeVersion)
+		return err
+	}
+
+	b := newBridge()
+	var listenAddr string
+	var cfg *serviceConfig
+	if *serviceDir != "" {
+		if err := os.MkdirAll(*serviceDir, 0o700); err != nil {
+			return err
+		}
+		var err error
+		cfg, err = loadOrInitServiceConfig(*serviceDir)
+		if err != nil {
+			return err
+		}
+		b.prefix = cfg.Prefix
+		b.key = cfg.Key
+		b.serverID = cfg.ServerID
+		b.environmentID = cfg.EnvironmentID
+		if cfg.Port > 0 {
+			listenAddr = fmt.Sprintf("127.0.0.1:%d", cfg.Port)
+		} else {
+			listenAddr = "127.0.0.1:0"
+		}
+	} else {
+		listenAddr = "127.0.0.1:0"
+	}
+
+	listener, err := net.Listen("tcp4", listenAddr)
+	if err != nil && *serviceDir != "" && listenAddr != "127.0.0.1:0" {
+		// Preferred saved port is occupied by another process; claim a fresh loopback port and persist it.
+		b.logf("saved port unavailable (%v); binding fresh loopback port", err)
+		listener, err = net.Listen("tcp4", "127.0.0.1:0")
+	}
 	if err != nil {
 		return err
 	}
 	defer listener.Close()
-	b := newBridge()
+
+	port := listener.Addr().(*net.TCPAddr).Port
+	b.port = port
+	chatgptBaseURL := "http://" + listener.Addr().String() + b.prefix + "/backend-api/"
+
+	var instanceID string
+	var serviceFile string
+	if *serviceDir != "" && cfg != nil {
+		if cfg.Port != port {
+			cfg.Port = port
+		}
+		if err := saveServiceConfig(*serviceDir, cfg); err != nil {
+			return err
+		}
+		instanceID = secret()
+		serviceFile = filepath.Join(*serviceDir, "service.json")
+		desc, err := json.MarshalIndent(serviceDescriptor{
+			ID:             instanceID,
+			Version:        bridgeVersion,
+			PID:            os.Getpid(),
+			Port:           port,
+			Key:            b.key,
+			ChatgptBaseURL: chatgptBaseURL,
+			StartedAt:      time.Now().UTC().Format(time.RFC3339),
+		}, "", "  ")
+		if err != nil {
+			return err
+		}
+		if err := writeFileAtomic(serviceFile, append(desc, '\n'), 0o600); err != nil {
+			return err
+		}
+		defer func() {
+			raw, err := os.ReadFile(serviceFile)
+			if err != nil {
+				return
+			}
+			var current serviceDescriptor
+			if json.Unmarshal(raw, &current) == nil && current.ID == instanceID {
+				_ = os.Remove(serviceFile)
+			}
+		}()
+		b.logf("persistent service listening port=%d version=%s", port, bridgeVersion)
+	}
+
 	srv := &http.Server{Handler: b, ReadHeaderTimeout: 5 * time.Second, IdleTimeout: 90 * time.Second, ErrorLog: b.logger}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -559,9 +741,11 @@ func run() error {
 			srv.Close()
 		}
 	}()
-	if err = json.NewEncoder(os.Stdout).Encode(map[string]any{"port": listener.Addr().(*net.TCPAddr).Port, "key": b.key,
-		"chatgptBaseUrl": "http://" + listener.Addr().String() + b.prefix + "/backend-api/"}); err != nil {
-		return err
+	if *serviceDir == "" {
+		if err = json.NewEncoder(os.Stdout).Encode(map[string]any{"port": port, "key": b.key,
+			"chatgptBaseUrl": chatgptBaseURL}); err != nil {
+			return err
+		}
 	}
 	err = srv.Serve(listener)
 	stop()
@@ -570,7 +754,7 @@ func run() error {
 }
 func main() {
 	if err := run(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-		fmt.Fprintln(os.Stderr, "Cannot start Codex bridge")
+		fmt.Fprintf(os.Stderr, "Cannot start Codex bridge: %v\n", err)
 		os.Exit(1)
 	}
 }

@@ -12,7 +12,10 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	"path/filepath"
+	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -514,5 +517,103 @@ func TestAccountsCheckBackfillsUnconstrainedWorkspaceOrigin(t *testing.T) {
 	}
 	if mapDoc.Accounts["a2"].Account["workspace_backend_origin"] != "https://eu.example.com" {
 		t.Fatalf("explicit origin overwritten: %v", mapDoc.Accounts["a2"].Account["workspace_backend_origin"])
+	}
+}
+
+func TestHealthAndPersistentServiceDir(t *testing.T) {
+	// 1. /aa/health requires Bearer key and reports live connection state.
+	b := newBridge()
+	srv := httptest.NewServer(b)
+	defer srv.Close()
+
+	unauth, err := http.Get(srv.URL + "/aa/health")
+	if err != nil {
+		t.Fatal(err)
+	}
+	unauth.Body.Close()
+	if unauth.StatusCode != 403 {
+		t.Fatalf("expected 403 without auth, got %d", unauth.StatusCode)
+	}
+
+	req, _ := http.NewRequest("GET", srv.URL+"/aa/health", nil)
+	req.Header.Set("Authorization", "Bearer "+b.key)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var h struct {
+		OK              bool   `json:"ok"`
+		Version         string `json:"version"`
+		HostConnected   bool   `json:"host_connected"`
+		AdapterAttached bool   `json:"adapter_attached"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&h); err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if !h.OK || h.Version != bridgeVersion || h.HostConnected || h.AdapterAttached {
+		t.Fatalf("unexpected health payload: %+v", h)
+	}
+
+	// 2. --service-dir persists port/prefix/key across restarts and cleans up service.json on SIGTERM.
+	tmp := t.TempDir()
+	bin := filepath.Join(tmp, "codex-bridge")
+	build := exec.Command("go", "build", "-o", bin, ".")
+	if out, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("go build failed: %v\n%s", err, string(out))
+	}
+
+	verOut, err := exec.Command(bin, "--version").CombinedOutput()
+	if err != nil || strings.TrimSpace(string(verOut)) != bridgeVersion {
+		t.Fatalf("--version mismatch: %q (%v)", string(verOut), err)
+	}
+
+	serviceDir := filepath.Join(tmp, "svc")
+	startService := func() (*exec.Cmd, serviceDescriptor) {
+		cmd := exec.Command(bin, "--service-dir", serviceDir)
+		if err := cmd.Start(); err != nil {
+			t.Fatal(err)
+		}
+		var desc serviceDescriptor
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			if raw, err := os.ReadFile(filepath.Join(serviceDir, "service.json")); err == nil {
+				if json.Unmarshal(raw, &desc) == nil && desc.Port > 0 && desc.PID == cmd.Process.Pid {
+					return cmd, desc
+				}
+			}
+			time.Sleep(25 * time.Millisecond)
+		}
+		_ = cmd.Process.Kill()
+		t.Fatal("timed out waiting for service.json")
+		return nil, desc
+	}
+
+	cmd1, desc1 := startService()
+	// Verify /aa/health on the live daemon.
+	hReq, _ := http.NewRequest("GET", "http://127.0.0.1:"+strconv.Itoa(desc1.Port)+"/aa/health", nil)
+	hReq.Header.Set("Authorization", "Bearer "+desc1.Key)
+	hRes, err := http.DefaultClient.Do(hReq)
+	if err != nil || hRes.StatusCode != 200 {
+		t.Fatalf("daemon health check failed: %v %v", err, hRes)
+	}
+	hRes.Body.Close()
+
+	_ = cmd1.Process.Signal(syscall.SIGTERM)
+	if err := cmd1.Wait(); err != nil {
+		t.Fatalf("daemon1 exit error: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(serviceDir, "service.json")); !os.IsNotExist(err) {
+		t.Fatalf("expected service.json removed on clean SIGTERM, got %v", err)
+	}
+
+	// Second launch must keep the exact same port, key, and chatgptBaseUrl!
+	cmd2, desc2 := startService()
+	defer func() {
+		_ = cmd2.Process.Signal(syscall.SIGTERM)
+		_ = cmd2.Wait()
+	}()
+	if desc2.Port != desc1.Port || desc2.Key != desc1.Key || desc2.ChatgptBaseURL != desc1.ChatgptBaseURL {
+		t.Fatalf("persistent service rotated identity across restart: first=%+v second=%+v", desc1, desc2)
 	}
 }
