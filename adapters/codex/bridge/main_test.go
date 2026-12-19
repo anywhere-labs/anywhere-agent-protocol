@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"os/exec"
 	"strings"
@@ -349,5 +350,77 @@ func TestEnvironmentProxy(t *testing.T) {
 		}
 	default:
 		t.Fatal("HTTPS proxy was ignored")
+	}
+}
+
+func TestUpstreamWebSocketUpgradeOverHTTP2Server(t *testing.T) {
+	// Upstream TLS server advertising HTTP/2 (just like https://chatgpt.com).
+	upstreamSrv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/backend-api/codex/responses" && isWebSocketUpgrade(r.Header) {
+			c, err := websocket.Accept(w, r, nil)
+			if err != nil {
+				t.Errorf("upstream websocket accept failed: %v", err)
+				return
+			}
+			defer c.CloseNow()
+			typ, msg, err := c.Read(r.Context())
+			if err != nil {
+				return
+			}
+			_ = c.Write(r.Context(), typ, append([]byte("echo:"), msg...))
+			return
+		}
+		if r.URL.Path == "/backend-api/codex/models" {
+			w.Header().Set("X-Proto", r.Proto)
+			w.WriteHeader(200)
+			_, _ = w.Write([]byte(`{"ok":true}`))
+			return
+		}
+		w.WriteHeader(404)
+	}))
+	upstreamSrv.EnableHTTP2 = true
+	upstreamSrv.StartTLS()
+	defer upstreamSrv.Close()
+
+	targetURL, err := url.Parse(upstreamSrv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	baseTransport := upstreamSrv.Client().Transport.(*http.Transport).Clone()
+	b := newBridge()
+	b.logger = nil
+	b.upstream = newUpstreamProxy(targetURL, baseTransport, nil)
+
+	proxySrv := httptest.NewServer(b)
+	defer proxySrv.Close()
+
+	// 1. Regular HTTPS API request continues to work cleanly (over HTTP/2).
+	resp, err := http.Get(proxySrv.URL + b.prefix + "/backend-api/codex/models")
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != 200 {
+		t.Fatalf("expected 200 for HTTP request, got %d", resp.StatusCode)
+	}
+
+	// 2. WebSocket upgrade request forces HTTP/1.1 ALPN so 101 Switching Protocols succeeds.
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+	defer cancel()
+	wsURL := "ws" + strings.TrimPrefix(proxySrv.URL, "http") + b.prefix + "/backend-api/codex/responses"
+	conn, _, err := websocket.Dial(ctx, wsURL, nil)
+	if err != nil {
+		t.Fatalf("websocket upgrade through reverse proxy failed: %v", err)
+	}
+	defer conn.CloseNow()
+	if err := conn.Write(ctx, websocket.MessageText, []byte("hello")); err != nil {
+		t.Fatal(err)
+	}
+	_, got, err := conn.Read(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != "echo:hello" {
+		t.Fatalf("expected echo:hello, got %q", string(got))
 	}
 }

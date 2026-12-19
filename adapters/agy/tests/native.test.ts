@@ -1263,3 +1263,62 @@ test("legacy models without configOptions still create a model picker", async t 
   const { session } = await adapter.createSession({}, {});
   assert.equal(session.selections.find(s => s.id === "model")?.value, "m2");
 });
+
+test("CLEARED compacted steps are treated as terminal idle and gitFolder.folderUri matches existing projects", async () => {
+  const { readView } = await import("../src/native/handoff.js");
+  const { projectFor, projectSteps } = await import("../src/native/trajectory.js");
+  const fakeBackend = {
+    id: "fake",
+    kind: "managed" as const,
+    async call(method: string) {
+      if (method === "GetConversationMetadata") return { trajectoryId: "t1", metadata: { projectId: "p-git" } };
+      if (method === "GetCascadeTrajectory") {
+        return {
+          status: "CASCADE_RUN_STATUS_IDLE",
+          trajectory: {
+            trajectoryId: "t1",
+            cascadeId: "c1",
+            steps: [
+              { type: "CORTEX_STEP_TYPE_USER_INPUT", status: "CORTEX_STEP_STATUS_CLEARED", userInput: { items: [{ text: "hi" }] } },
+              { type: "CORTEX_STEP_TYPE_GENERIC", status: "CORTEX_STEP_STATUS_CLEARED" },
+              { type: "CORTEX_STEP_TYPE_CHECKPOINT", status: "CORTEX_STEP_STATUS_CLEARED", checkpoint: { sessionSummary: "compacted" } },
+              { type: "CORTEX_STEP_TYPE_PLANNER_RESPONSE", status: "CORTEX_STEP_STATUS_DONE", plannerResponse: { response: "ok" } },
+            ],
+          },
+        };
+      }
+      if (method === "ListProjects") return { projectIds: ["outside-of-project", "p-git"] };
+      if (method === "ReadProjects") {
+        return {
+          projects: [
+            {
+              id: "p-git",
+              archived: false,
+              projectResources: {
+                resources: [{ gitFolder: { folderUri: "file:///tmp/my-git-repo" } }],
+              },
+            },
+          ],
+          failedIds: [],
+        };
+      }
+      if (method === "CreateProject") throw new Error("should not create duplicate project for gitFolder");
+      return {};
+    },
+    async *stream() {},
+    async close() {},
+  };
+
+  const view = await readView(fakeBackend, "c1");
+  assert.equal(view.idle, true);
+
+  const emitted: Payload[] = [];
+  projectSteps("c1", view, { steps: [], approvals: new Map() }, fakeBackend, (u) => emitted.push(u), async () => ({}));
+  const toolUpdate = emitted.find((u) => u.sessionUpdate === "tool_call");
+  assert.equal(toolUpdate?.status, "completed");
+  const cpUpdate = emitted.find((u) => u.sessionUpdate === "checkpoint");
+  assert.equal(cpUpdate?.status, "completed");
+
+  const matched = await projectFor(fakeBackend, "/tmp/my-git-repo");
+  assert.equal(matched, "p-git");
+});

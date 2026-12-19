@@ -36,7 +36,7 @@ export async function* followSteps(server: Backend, id: string, initial: RecordV
         const patch = update.mainTrajectoryUpdate?.stepsUpdate;
         const indices = patch ? patchList(view.steps, patch, "steps") : [];
         const idle = (update.fullyIdle || update.status === "CASCADE_RUN_STATUS_IDLE") &&
-          view.steps.every(step => /_(DONE|ERROR|CANCELED|SKIPPED)$/.test(step.status));
+          view.steps.every(step => /_(DONE|ERROR|CANCELED|SKIPPED|CLEARED)$/.test(step.status));
         onEvent?.(update, first);
         first = false;
         delay = 200;

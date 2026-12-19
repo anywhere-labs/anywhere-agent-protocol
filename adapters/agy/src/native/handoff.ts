@@ -25,7 +25,7 @@ export async function readView(backend: Backend, id: string, signal?: AbortSigna
     project: meta.metadata?.projectId, track, steps,
     context: trajectory.generatorMetadata?.at(-1)?.chatModel?.chatStartMetadata?.contextWindowMetadata,
     idle: snapshot.status === "CASCADE_RUN_STATUS_IDLE" &&
-      steps.every(step => /_(DONE|ERROR|CANCELED|SKIPPED)$/.test(step.status)),
+      steps.every(step => /_(DONE|ERROR|CANCELED|SKIPPED|CLEARED)$/.test(step.status)),
   };
 }
 
@@ -39,7 +39,7 @@ function fingerprint(view: RecordView) {
     onlyText &&= /_(USER_INPUT|PLANNER_RESPONSE|SYSTEM_MESSAGE)$/.test(type);
     if (onlyText && type === "CORTEX_STEP_TYPE_SYSTEM_MESSAGE" && status === "CORTEX_STEP_STATUS_DONE" &&
         tool.systemMessage?.message?.includes("All your background tasks have been stopped due to server restart.")) continue;
-    const terminal = /_(DONE|ERROR|CANCELED|SKIPPED)$/.test(status);
+    const terminal = /_(DONE|ERROR|CANCELED|SKIPPED|CLEARED)$/.test(status);
     const digest = terminal ? createHash("sha256").update(JSON.stringify([
       type, status, userInput?.items, userInput?.userResponse, userInput?.images, userInput?.media,
       plannerResponse?.response, plannerResponse?.modifiedResponse, plannerResponse?.toolCalls, tool,

@@ -35,7 +35,7 @@ export async function projectFor(server: Backend, cwd: string, signal?: AbortSig
   const target = canonicalFolder(cwd);
   const matches = (projects as Payload[]).filter(project => !project.archived &&
     project.projectResources?.resources?.some((resource: Payload) => {
-      const folder = localFolder(resource.folderUri);
+      const folder = localFolder(resource.folderUri ?? resource.gitFolder?.folderUri);
       return folder && canonicalFolder(folder) === target;
     }));
   if (matches.length === 1) return matches[0]!.id;
@@ -144,7 +144,7 @@ export function projectSteps(id: string, view: RecordView, state: Projection, se
           if (tokensAfter) break;
         }
         emit({ sessionUpdate: "checkpoint", messageId,
-          status: step.status.endsWith("_DONE") ? "completed" : step.status.endsWith("_CANCELED") ? "cancelled" :
+          status: step.status.endsWith("_DONE") || step.status.endsWith("_CLEARED") ? "completed" : step.status.endsWith("_CANCELED") ? "cancelled" :
             step.status.endsWith("_ERROR") ? "failed" : "running",
           summary: step.checkpoint?.sessionSummary || step.checkpoint?.userIntent,
           tokensBefore: usage(view.steps.slice(0, index))?.used,
@@ -174,7 +174,7 @@ export function projectSteps(id: string, view: RecordView, state: Projection, se
       const waiting = step.status?.endsWith("_WAITING");
       const tool = {
         toolCallId: messageId, ...toolDetails(step, state.diffs?.get(index)),
-        status: waiting ? "pending" : /_(DONE|SKIPPED)$/.test(step.status) ? "completed" :
+        status: waiting ? "pending" : /_(DONE|SKIPPED|CLEARED)$/.test(step.status) ? "completed" :
           /_(ERROR|CANCELED)$/.test(step.status) ? "failed" : "in_progress",
       };
       if (!isDeepStrictEqual(prev, step)) {

@@ -23,7 +23,7 @@ export interface Backend {
   close(): Promise<void>;
 }
 export type Address = { port: number; hostname: string; csrf: string } | { socketPath: string; key: string };
-const limit = 64 << 20;
+const limit = 256 << 20;
 
 export function frame(body: Payload): Buffer {
   const data = Buffer.from(JSON.stringify(body));
