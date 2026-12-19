@@ -41,7 +41,7 @@ function fingerprint(view: RecordView) {
         tool.systemMessage?.message?.includes("All your background tasks have been stopped due to server restart.")) continue;
     const terminal = /_(DONE|ERROR|CANCELED|SKIPPED)$/.test(status);
     const digest = terminal ? createHash("sha256").update(JSON.stringify([
-      type, status, userInput?.items, userInput?.userResponse, userInput?.images,
+      type, status, userInput?.items, userInput?.userResponse, userInput?.images, userInput?.media,
       plannerResponse?.response, plannerResponse?.modifiedResponse, plannerResponse?.toolCalls, tool,
     ])).digest("hex") : undefined;
     steps.push({ type, digest });

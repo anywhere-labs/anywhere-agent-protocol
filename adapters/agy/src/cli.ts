@@ -14,6 +14,7 @@ Options:
   --app-data-dir <dir>     Primary data directory and target for new chats
   --agent-id <id>          Agent id advertised to clients (default: antigravity)
   --agent-title <title>    Agent title advertised to clients (default: Antigravity)
+  --transport <type>       native (default) or acp
   --server <path>          Path to Antigravity language_server
   --install-plugin         Install or update the local desktop Sidecar
   --init-timeout-ms <n>    Initialization timeout (default: 180000)
@@ -37,6 +38,12 @@ function parseArgs(argv: string[]): { options: AgyAdapterOptions; help: boolean 
     };
 
     switch (arg) {
+      case "--transport": {
+        const transport = takeValue();
+        if (transport !== "native" && transport !== "acp") throw new Error("Expected native or acp");
+        options.transport = transport;
+        break;
+      }
       case "--install-plugin":
         options.native.installPlugin = true;
         break;

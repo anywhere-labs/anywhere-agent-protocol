@@ -5,7 +5,7 @@ import type { NativeOptions } from "./native/server.js";
 import { AapError } from "@anywhere-labs/aap";
 
 import {
-  type AgyJsonRpcConnection,
+  AgyJsonRpcConnection,
   type AgyNotificationHandler,
   type AgyRequestHandler,
 } from "./jsonrpc.js";
@@ -34,6 +34,7 @@ export interface AgyWorkerSpawnParams {
 export type AgyWorkerSpawner = (params: AgyWorkerSpawnParams) => AgyJsonRpcConnection;
 
 export interface AgyWorkerPoolOptions {
+  transport?: "native" | "acp";
   agyCommand: string;
   native?: NativeOptions;
   /** Extra flags beyond `acp` (e.g. `--sandbox`, `--dangerously-skip-permissions`). */
@@ -174,7 +175,10 @@ export class AgyWorkerPool {
           cwd: this.options.defaultCwd,
           env: mergedEnv,
         })
-      : new NativeRuntime({
+      : this.options.transport === "acp"
+        ? AgyJsonRpcConnection.spawn(this.options.agyCommand, ["acp", ...args, ...(this.options.acpArgs ?? [])],
+          { cwd: this.options.defaultCwd, env: mergedEnv, onStderr: this.options.onStderr })
+        : new NativeRuntime({
           appDataDir,
           agyCommand: this.options.agyCommand,
           geminiDir: this.options.geminiDirFlag ?? join(homedir(), ".gemini"),

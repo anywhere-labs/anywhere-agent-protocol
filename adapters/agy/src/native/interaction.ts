@@ -28,20 +28,37 @@ export async function respond(
       ? { deployTarget, subdomain: reply.content.subdomain } : { cancel: true } };
   }
   if (permission || key || request.filePermission) {
+    const scopes: string[] = permission?.approvalScopeFilter ?? [];
+    const permits = (scope: string) => !scopes.length || scopes.includes("PERMISSION_SCOPE_" + scope);
+    const once = permits("ONCE");
+    const persist = permission && permits("CONVERSATION") &&
+      permission.persistSuggestionType !== "PERSIST_SUGGESTION_TYPE_BLOCKED";
     const reply = await ask("session/request_permission", {
-      sessionId, title: permission?.title ?? request.filePermission?.absolutePathUri ?? tool.title, toolCall: tool,
-      description: permission?.description ?? permission?.message ?? key,
-      options: [{ optionId: "allow", kind: "allow_once", name: "Allow once" },
-        { optionId: "deny", kind: "reject_once", name: "Deny" }],
+      sessionId, title: permission?.actionDescription || request.filePermission?.absolutePathUri || tool.title, toolCall: tool,
+      description: [permission?.reason, permission?.resource?.action, permission?.resource?.target,
+        permission?.shellName, persist && permission.suggestedPersistPattern, request.filePermission?.blockReason, key]
+        .filter(Boolean).join("\n"),
+      options: [
+        ...(once ? [{ optionId: "allow", kind: "allow_once", name: "Allow once" }] : []),
+        ...(persist ? [{ optionId: "conversation", kind: "allow_always", name: "Allow for this conversation" }] : []),
+        { optionId: "deny", kind: "reject_once", name: "Deny" },
+        ...(permission ? [{ optionId: "deny_instruction", kind: "reject_once", name: "Deny with instructions" }] : []),
+      ],
     }, ctx) as Payload;
     const selected = reply?.outcome;
     if (selected?.outcome !== "selected") return;
-    const allow = selected.optionId === "allow";
+    const conversation = !!persist && selected.optionId === "conversation";
+    const allow = conversation || (once && selected.optionId === "allow");
     if (key) return { [key]: { confirm: allow } };
     if (request.filePermission) return { filePermission: {
       allow, scope: "PERMISSION_SCOPE_ONCE", absolutePathUri: request.filePermission.absolutePathUri,
     } };
-    return { permission: { allow, scope: "PERMISSION_SCOPE_ONCE" } };
+    return { permission: {
+      allow, scope: conversation ? "PERMISSION_SCOPE_CONVERSATION" : "PERMISSION_SCOPE_ONCE",
+      sandboxOverride: false,
+      ...(selected.optionId === "deny_instruction" && selected.instruction?.trim()
+        ? { userDenyInstruction: selected.instruction.trim() } : {}),
+    } };
   }
   if (askQuestion?.questions?.length) {
     const questions: Payload[] = askQuestion.questions;

@@ -6,13 +6,14 @@ export const unary = [
   "GetSlashCommands", "ListProjects", "ReadProjects", "CreateProject", "GetCascadeModelConfigData",
   "GetAllCascadeTrajectories", "GetConversationMetadata", "GetCascadeTrajectory",
   "WaitForConversationFullyIdle", "StartCascade", "SendUserCascadeMessage",
-  "DeleteCascadeTrajectory", "ForkConversation", "UpdateConversationAnnotations", "HandleCascadeUserInteraction", "CancelCascadeInvocation",
+  "DeleteAgentMessage", "DeleteCascadeTrajectory", "ForkConversation", "UpdateConversationAnnotations", "HandleCascadeUserInteraction", "CancelCascadeInvocation",
 ] as const;
 export type Method = typeof unary[number];
 export type Feed = "StreamAgentStateUpdates" | "JetboxSubscribeToSummaries";
 export type Payload = Record<string, any>;
 export interface Backend {
   readonly id: string;
+  readonly supportsQueue?: boolean;
   readonly supportsRevert?: boolean;
   readonly exited?: boolean;
   readonly kind: "managed" | "desktop";

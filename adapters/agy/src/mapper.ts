@@ -232,7 +232,7 @@ export function mapAgyToolStatus(status?: string | null): ToolStatus {
 export async function aapPartsToAgyPrompt(
   parts: readonly ContentPart[],
   command: CommandInvocation | undefined,
-  options: { inlineImageBytes?: boolean; inlineAudioBytes?: boolean } = { inlineImageBytes: true },
+  options: { inlineImageBytes?: boolean; inlineAudioBytes?: boolean; native?: boolean } = { inlineImageBytes: true },
 ): Promise<AgyContentBlock[]> {
   const blocks: AgyContentBlock[] = [];
 
@@ -278,6 +278,9 @@ export async function aapPartsToAgyPrompt(
             data: buf.toString("base64"),
             uri: pathToFileURL(resolved).href,
           });
+        } else if (options.native && /^(audio\/|video\/|application\/pdf$)/.test(mime)) {
+          blocks.push({ type: "resource", resource: { uri: pathToFileURL(resolved).href,
+            mimeType: mime, blob: (await fs.readFile(resolved)).toString("base64") } });
         } else if (options.inlineAudioBytes && mime.startsWith("audio/")) {
           const buf = await fs.readFile(resolved);
           blocks.push({
@@ -1006,6 +1009,9 @@ export function mapPermissionRequestToInteraction(
   context: { slotId?: string; turnId?: string },
 ): Interaction {
   const actions: InteractionAction[] = params.options.map((opt) => {
+    if (opt.optionId === "deny_instruction") return {
+      id: opt.optionId, kind: "text_input", label: opt.name, submit_label: "Deny", multiline: true,
+    };
     let tone: Tone = "default";
     if (opt.kind === "allow_once") tone = "accent";
     else if (opt.kind === "allow_always") tone = "warning";

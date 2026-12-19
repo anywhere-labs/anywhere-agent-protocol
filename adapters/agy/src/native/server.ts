@@ -24,16 +24,20 @@ export interface NativeOptions {
   managed?: (appDataDir: string) => Promise<Backend>;
 }
 
+export function desktopProcess(line: string, platform = process.platform) {
+  if (platform === "win32") return /^"Antigravity\.exe"/i.test(line);
+  if (platform === "darwin") return /\/Antigravity\.app\/Contents\/MacOS\/Antigravity$/i.test(line.trim());
+  return /\/(?:antigravity|Antigravity)\/(?:antigravity|Antigravity)$/.test(line.trim());
+}
+
 export async function desktopRunning() {
   const win = process.platform === "win32";
   const { stdout } = await promisify(execFile)(win ? "tasklist" : "ps",
-    win ? ["/FO", "CSV", "/NH"] : ["-A", "-o", "comm="], { windowsHide: true, timeout: 5000, maxBuffer: 4 << 20 })
+    win ? ["/FO", "CSV", "/NH"] : ["-A", "-o", process.platform === "darwin" ? "comm=" : "exe="], { windowsHide: true, timeout: 5000, maxBuffer: 4 << 20 })
     .catch(() => ({ stdout: "" }));
   // If process inspection fails, never infer that shared data is safe to write.
   if (!stdout.trim()) return true;
-  return stdout.split(/\r?\n/).some(line => win
-    ? /^"Antigravity\.exe"/i.test(line)
-    : /(?:^|\/)antigravity$/i.test(line.trim()));
+  return stdout.split(/\r?\n/).some(line => desktopProcess(line));
 }
 
 export function serverPath() {

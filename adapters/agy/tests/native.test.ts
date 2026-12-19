@@ -85,7 +85,8 @@ class FakeBackend implements Backend {
         else {
           this.idle = false;
           this.steps.push({ type: "CORTEX_STEP_TYPE_GENERIC", status: "CORTEX_STEP_STATUS_WAITING",
-            requestedInteraction: { permission: { title: "Read the test file?" } } });
+            requestedInteraction: { permission: { actionDescription: "Analyzing locked.txt",
+              resource: { action: "read_file", target: "/test/locked.txt" }, triggerSource: { type: "TYPE_FORCE_ASK_HOOK" } } } });
         }
         return {};
       case "WaitForConversationFullyIdle": return { timedOut: !this.idle };
@@ -722,7 +723,10 @@ test("image-only prompts keep live attachments, replay one stable user item and 
       const replay = await until(adapter, "idle");
       const users = replay.turns.flatMap(t => t.items.filter(item => item.type === "user"));
       assert.deepEqual(users.map(item => item.stable_id), ["trajectory:0", "trajectory:2"]);
-      assert.deepEqual(users[0]?.parts, [{ type: "text", text: "[Image]" }]);
+      const replayed = users[0]?.parts[0];
+      assert.ok(replayed?.type === "attachment" && replayed.media_type === "image/png");
+      const { readFile } = await import("node:fs/promises");
+      assert.deepEqual(await readFile(replayed.path), await readFile(path));
       await adapter.rewindSession({ ...sid, after_turn_id: replay.turns[0]!.id }, {});
       assert.equal(first.reverted?.stepIndex, 1);
     });
@@ -787,4 +791,192 @@ test("compaction uses the first model usage past intervening system and user ste
   const notice = updates.find(u => u.sessionUpdate === "checkpoint");
   assert.equal(notice?.tokensBefore, 710);
   assert.equal(notice?.tokensAfter, 75);
+});
+
+test("permission spec uses the native resource, restricts persistence and passes denial instructions", async () => {
+  const { respond } = await import("../src/native/interaction.js");
+  const signal = new AbortController().signal;
+  const permission = { actionDescription: "Analyzing locked.txt", resource: { action: "read_file", target: "/tmp/locked.txt" },
+    triggerSource: { type: "TYPE_FORCE_ASK_HOOK" } };
+  const decision = async (optionId: string, fields: Payload = {}) => {
+    let request!: Payload;
+    const answer = await respond(async (_, params) => {
+      request = params as Payload;
+      return { outcome: { outcome: "selected", optionId, instruction: "Skip this file" } };
+    }, "first", { toolCallId: "read" }, { permission: { ...permission, ...fields } }, signal);
+    assert.equal(request.title, "Analyzing locked.txt");
+    assert.match(request.description, /read_file\n\/tmp\/locked.txt/);
+    return { response: answer?.permission, options: request.options.map((x: Payload) => x.optionId) };
+  };
+  assert.deepEqual((await decision("conversation")).response,
+    { allow: true, scope: "PERMISSION_SCOPE_CONVERSATION", sandboxOverride: false });
+  assert.deepEqual((await decision("deny_instruction")).response,
+    { allow: false, scope: "PERMISSION_SCOPE_ONCE", sandboxOverride: false, userDenyInstruction: "Skip this file" });
+  for (const fields of [{ approvalScopeFilter: ["PERMISSION_SCOPE_ONCE"] },
+    { persistSuggestionType: "PERSIST_SUGGESTION_TYPE_BLOCKED" }]) {
+    const { response, options } = await decision("conversation", fields);
+    assert.ok(!response.allow && !options.includes("conversation"));
+  }
+});
+
+test("StreamAgentStateUpdates applies same-index replacements and completes without polling", async () => {
+  await exercise(async ({ adapter, first }) => {
+    const start = first.calls.length;
+    first.stream = async function* () {
+      const base = { conversationId: "first", trajectoryId: first.track };
+      for (const text of ["w", "wo", "world"]) {
+        const step = { ...response, status: text === "world" ? done : "CORTEX_STEP_STATUS_RUNNING", plannerResponse: { response: text } };
+        const patch = text === "w" ? { indices: [0, 1], steps: [prompt, step] } : { indices: [1], steps: [step] };
+        yield { update: { ...base, status: "CASCADE_RUN_STATUS_RUNNING", mainTrajectoryUpdate: { stepsUpdate: { ...patch, totalLength: 2 } } } };
+      }
+      yield { update: { ...base, status: "CASCADE_RUN_STATUS_IDLE", fullyIdle: true } };
+    };
+    await adapter.send(request, {});
+    const snap = await until(adapter, "idle");
+    const messages = snap.turns[0]!.items.filter(item => item.type === "message");
+    assert.deepEqual(messages.map(item => item.parts), [[{ type: "text", text: "world" }]]);
+    assert.equal(first.calls.slice(start).filter(name => name === "GetCascadeTrajectory").length, 1);
+    assert.equal(first.sent?.clientMessageId, "a");
+    assert.equal(first.sent?.deliveryStrategy, "MESSAGE_DELIVERY_STRATEGY_NEXT_INVOCATION");
+  });
+});
+
+test("a gap in a native step patch cannot partially mutate the trajectory", async () => {
+  const { patchList } = await import("../src/native/feed.js");
+  const list = [prompt];
+  assert.throws(() => patchList(list, { totalLength: 3, indices: [0, 2], steps: [response, response] }, "steps"));
+  assert.deepEqual(list, [prompt]);
+});
+
+test("native queued input reads the real 2.40 Step envelope and retains server cancellation identifiers", async () => {
+  const { NativeQueue, queuedInput } = await import("../src/native/queue.js");
+  // Isolated fixture captured while a read_file approval was pending.
+  const stepPayload = Buffer.from("080e20032a0f0a0b08ce9698d90610c8a3fd3118049a016d12104f6e6c7920736179205155455545442e1a120a104f6e6c7920736179205155455545442e2200620d0a0b08fe0b6a06ca0103f001006a0d0a0b08fe0b6a06ca0103f001009a012464343566303532352d306436392d343639312d386161322d343233303562653938656361", "hex").toString("base64");
+  const client = "d45f0525-0d69-4691-8aa2-42305be98eca";
+  assert.deepEqual(queuedInput(stepPayload), { client, text: "Only say QUEUED." });
+  assert.deepEqual(queuedInput(stepPayload.slice(0, 28)), {});
+  const queue = new NativeQueue();
+  const message = { id: "upstream", recipient: "first", sender: "user", stepPayload,
+    deliveryStrategy: "MESSAGE_DELIVERY_STRATEGY_WHEN_IDLE" };
+  const rows = queue.update({ pendingAgentMessages: [message], indices: [0], totalLength: 1 }, true);
+  assert.equal(rows[0]?.id, "native:" + client);
+  assert.deepEqual(queue.target(rows[0]!.id), { messageId: "upstream", recipient: "first" });
+  assert.deepEqual(queue.update({}, false), []);
+  assert.equal(queue.target(rows[0]!.id), undefined);
+});
+
+test("native model groups select concrete plan models and preserve quota and legacy values", async () => {
+  const { modelEntries, setup, selectedModel } = await import("../src/native/models.js");
+  const availableModels = modelEntries({
+    groupedModels: { "gemini-4-neon": { displayName: "Gemini Neon", supportedThinkingLevels: [
+      { thinkingSuffix: "low", thinkingDisplayName: "Low" }, { thinkingSuffix: "high", thinkingDisplayName: "High" },
+    ] } },
+    clientModelConfigs: [
+      { modelId: "gemini-4-neon-low", modelOrAlias: { model: "MODEL_PLACEHOLDER_M534" }, quotaInfo: { remainingFraction: 0.5 } },
+      { modelId: "gemini-4-neon-high", modelOrAlias: { model: "MODEL_PLACEHOLDER_M532" } },
+    ],
+  });
+  const catalog = { availableModels, currentModelId: "MODEL_PLACEHOLDER_M534" };
+  const { configOptions } = setup("first", catalog);
+  assert.equal(configOptions?.[0]?.options?.length, 1);
+  assert.equal(configOptions?.[1]?.currentValue, "low");
+  assert.match(JSON.stringify(configOptions), /50% remaining/);
+  assert.equal(selectedModel(catalog, "thought_level", "high"), "MODEL_PLACEHOLDER_M532");
+  assert.equal(selectedModel(catalog, "model", "MODEL_PLACEHOLDER_M534"), catalog.currentModelId);
+  assert.equal(selectedModel(catalog, "thought_level", "unknown"), undefined);
+});
+
+test("native tools classify command, search, read, web and MCP fields", async () => {
+  const { toolDetails } = await import("../src/native/tools.js");
+  const uri = pathToFileURL(process.cwd()).href;
+  const cmd = toolDetails({ type: "CORTEX_STEP_TYPE_RUN_COMMAND",
+    runCommand: { commandLine: "printf hello", combinedOutput: { full: "hello" }, exitCode: 0, cwd: process.cwd() } });
+  assert.equal(cmd.kind, "execute");
+  assert.equal((cmd.rawOutput as Payload).output, "hello");
+  assert.equal((cmd.rawOutput as Payload).exitCode, 0);
+  assert.equal(cmd.locations?.[0]?.path, process.cwd());
+  for (const [type, body, kind, title] of [
+    ["VIEW_FILE", { viewFile: { absolutePathUri: uri, startLine: 1, endLine: 2 } }, "read", process.cwd()],
+    ["GREP_SEARCH", { grepSearch: { searchPathUri: uri, query: "hello" } }, "search", "hello"],
+    ["LIST_DIRECTORY", { listDirectory: { directoryPathUri: uri } }, "read", process.cwd()],
+    ["FIND", { find: { searchDirectory: process.cwd(), pattern: "*.ts" } }, "search", "*.ts"],
+    ["SEARCH_WEB", { searchWeb: { query: "hello" } }, "search", "hello"],
+    ["READ_URL_CONTENT", { readUrlContent: { url: "https://example.org" } }, "fetch", "https://example.org"],
+    ["MCP_TOOL", { mcpTool: { serverName: "example", toolCall: { name: "echo" } } }, "mcp", "example · echo"],
+  ] as const) {
+    const card = toolDetails({ type: "CORTEX_STEP_TYPE_" + type, ...body });
+    assert.equal(card.kind, kind);
+    assert.equal(card.title, title);
+  }
+});
+
+test("native input sends file and directory scopes, line ranges and media", async () => {
+  const { message } = await import("../src/native/trajectory.js");
+  const absoluteUri = pathToFileURL(join(process.cwd(), "package.json")).href;
+  const dir = pathToFileURL(process.cwd()).href;
+  const sent = message("first", [{ type: "resource_link", uri: absoluteUri + "#L1-2" },
+    { type: "resource_link", uri: dir }, { type: "resource", resource: { uri: absoluteUri, text: "selection" } },
+    { type: "resource", resource: { uri: dir + "/test.pdf", blob: "JVBERg==", mimeType: "application/pdf" } }]);
+  assert.deepEqual(sent.items, [{ item: { fileLineRange: { absoluteUri, startLine: 1, endLine: 2 } } },
+    { item: { directory: { absoluteUri: dir } } }, { item: { file: { absoluteUri } } }, { text: "selection" }]);
+  assert.deepEqual(sent.media, [{ mimeType: "application/pdf", displayName: "test.pdf", inlineData: "JVBERg==" }]);
+});
+
+test("desktop detection distinguishes a desktop bundle from CLI names", async () => {
+  const { desktopProcess } = await import("../src/native/server.js");
+  assert.ok(desktopProcess("/Applications/Antigravity.app/Contents/MacOS/Antigravity", "darwin"));
+  assert.ok(desktopProcess("/usr/share/antigravity/antigravity", "linux"));
+  assert.ok(desktopProcess('"Antigravity.exe","998"', "win32"));
+  for (const platform of ["linux", "darwin"] as const) {
+    assert.ok(!desktopProcess("/usr/local/bin/antigravity", platform));
+    assert.ok(!desktopProcess("agy", platform));
+  }
+});
+
+test("a queued second input in the same invocation settles its own AAP turn", async () => {
+  await exercise(async ({ adapter, first }) => {
+    const second = { ...prompt, userInput: { clientMessageId: "q2", userResponse: "queued" } };
+    first.stream = async function* () {
+      const base = { conversationId: "first", trajectoryId: first.track };
+      yield { update: { ...base, status: "CASCADE_RUN_STATUS_RUNNING", mainTrajectoryUpdate: {
+        stepsUpdate: { totalLength: 2, indices: [0, 1], steps: [prompt, response] },
+      } } };
+      yield { update: { ...base, status: "CASCADE_RUN_STATUS_IDLE", fullyIdle: true,
+        mainTrajectoryUpdate: { stepsUpdate: { totalLength: 4, indices: [2, 3], steps: [second, response] } } } };
+    };
+    await adapter.send(request, {});
+    const snap = await until(adapter, "idle");
+    assert.deepEqual(snap.turns.map(t => t.status), ["completed", "completed"]);
+    const user = snap.turns[1]?.items[0];
+    assert.ok(user?.type === "user" && user.client_msg_id === "q2");
+    assert.equal(first.calls.filter(c => c === "SendUserCascadeMessage").length, 1);
+  });
+});
+
+test("desktop summary watch consumes updates, archive, restore and delete after the first frame", async () => {
+  await exercise(async ({ adapter, desktop, show }) => {
+    show();
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    desktop.stream = async function* () {
+      yield { updates: {} };
+      await gate;
+      yield { updates: { external: { annotations: { title: "Created" } } } };
+      yield { updates: { external: { annotations: { title: "Renamed" } } } };
+      yield { updates: { external: { annotations: { archived: true } } } };
+      yield { updates: { external: { annotations: { title: "Restored", archived: false } } } };
+      yield { deletes: ["external"] };
+    };
+    const iter = adapter.watchSessions({}, { signal: AbortSignal.timeout(2000) })[Symbol.asyncIterator]();
+    await iter.next();
+    release();
+    const events = [];
+    for (let i = 0; i < 5; i++) events.push((await iter.next()).value);
+    await iter.return?.();
+    assert.match(JSON.stringify(events[0]), /Created/);
+    assert.match(JSON.stringify(events[1]), /Renamed/);
+    assert.match(JSON.stringify(events[2]), /deleted|removed|delete/);
+    assert.match(JSON.stringify(events[3]), /Restored/);
+    assert.match(JSON.stringify(events[4]), /deleted|removed|delete/);
+  });
 });

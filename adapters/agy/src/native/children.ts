@@ -1,4 +1,4 @@
-import { setTimeout as wait } from "node:timers/promises";
+import { followSteps } from "./feed.js";
 import { AapError } from "@anywhere-labs/aap";
 import type { AgyRequestHandler } from "../jsonrpc.js";
 import type { AgyContentBlock } from "../types.js";
@@ -42,13 +42,13 @@ export class ChildTimelines {
       const latest = await readView(server, id, AbortSignal.timeout(2000)).catch(() => undefined);
       if (!latest || this.following.has(id)) continue;
       this.project(parent, id, server, latest);
-      if (view.idle && !latest.idle) {
+      if (!latest.idle) {
         // The caller still holds a parent lease here. Do not let it release
         // until this child has its own hold on the very same backend.
         this.following.add(id);
         try {
           const lease = await this.handoff.acquire(parent, this.signal);
-          this.follow(parent, id, server, lease);
+          this.follow(parent, id, server, lease, latest);
         } catch {
           this.following.delete(id);
           const child = this.states.get(id);
@@ -65,14 +65,14 @@ export class ChildTimelines {
     } });
   }
 
-  private project(parent: string, id: string, server: Backend, view: RecordView) {
+  private project(parent: string, id: string, server: Backend, view: RecordView, indices?: number[]) {
     const state: Child = this.states.get(id) ?? { parent, steps: [], approvals: new Map(), running: false };
     this.states.set(id, state);
     projectSteps(id, view, state, server, update => {
       if (update.sessionUpdate !== "usage_update") this.emit({ sessionId: id, parentSessionId: parent, update });
-    }, this.ask);
+    }, this.ask, indices);
     state.running = !view.idle;
-    const last = view.steps.slice().reverse().find(s => !s.systemMessage);
+    const last = view.idle ? view.steps.slice().reverse().find(s => !s.systemMessage) : undefined;
     // Cancellation before the first token leaves only a DONE user input.
     const cancelled = last?.status?.endsWith("_CANCELED") || (state.cancelling && last?.userInput);
     this.status(parent, id, state.running ? "running" : cancelled ? "cancelled" :
@@ -80,20 +80,21 @@ export class ChildTimelines {
     if (!state.running) state.cancelling = false;
   }
 
-  private follow(parent: string, id: string, server: Backend, lease: Lease, previous = -1) {
+  private follow(parent: string, id: string, server: Backend, lease: Lease, initial: RecordView, sending = false) {
     void (async () => {
-      const start = Date.now();
+      const ctrl = new AbortController();
+      const timeout = sending ? setTimeout(() => ctrl.abort(), 15000) : undefined;
       try {
         if (server.id !== lease.backend.id) throw Error("Subagent backend changed");
-        for (;;) {
-          await wait(350, undefined, { signal: this.signal });
-          const view = await readView(server, id, this.signal);
-          if (view.steps.length > previous || !view.idle) {
-            this.project(parent, id, server, view);
-            if (view.idle) return;
-          } else if (Date.now() - start > 15000) throw Error("Child delivery unknown");
+        const signal = AbortSignal.any([this.signal, ctrl.signal]);
+        for await (const { view, indices } of followSteps(server, id, initial, signal)) {
+          if (sending && view.idle && view.steps.length <= initial.steps.length) continue;
+          sending = false;
+          clearTimeout(timeout);
+          this.project(parent, id, server, view, indices);
+          if (view.idle) return;
         }
-      } finally { lease.release(); }
+      } finally { clearTimeout(timeout); ctrl.abort(); lease.release(); }
     })().catch(() => {
       const state = this.states.get(id);
       if (state) state.running = false;
@@ -122,7 +123,7 @@ export class ChildTimelines {
       catch (err) { this.following.delete(id); throw err; }
       state.running = true;
       transferred = true;
-      this.follow(parent, id, server, lease, previous.steps.length);
+      this.follow(parent, id, server, lease, previous, true);
     } finally { if (!transferred) lease.release(); }
   }
 }

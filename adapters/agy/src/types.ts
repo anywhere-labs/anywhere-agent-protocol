@@ -188,6 +188,7 @@ export interface AgyInitializeResult {
 }
 
 export interface AgySessionListEntry {
+  archived?: boolean;
   sessionId: string;
   cwd?: string;
   title?: string | null;
@@ -197,12 +198,14 @@ export interface AgySessionListEntry {
 }
 
 export interface AgySessionSetupResult {
+  mimeTypes?: string[];
   supportsRevert?: boolean;
   sessionId?: string;
   cwd?: string;
   title?: string | null;
   models?: {
-    availableModels?: Array<{ modelId: string; name: string }>;
+    availableModels?: Array<{ modelId: string; name: string; family?: string; familyName?: string;
+      effort?: string; effortName?: string; description?: string; mimeTypes?: string[] }>;
     currentModelId?: string;
   } | null;
   modes?: AgySessionModeState | null;

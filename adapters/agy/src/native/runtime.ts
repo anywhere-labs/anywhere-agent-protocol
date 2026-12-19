@@ -1,3 +1,8 @@
+import { setTimeout as wait } from "node:timers/promises";
+import { MediaCache } from "./media.js";
+import { selectedModel, setup } from "./models.js";
+import { followSteps } from "./feed.js";
+import { NativeQueue } from "./queue.js";
 import { ChildTimelines } from "./children.js";
 import { boundary } from "./history.js";
 import type { Turn } from "@anywhere-labs/aap";
@@ -7,7 +12,7 @@ import { randomUUID } from "node:crypto";
 import { join, resolve } from "node:path";
 import { homedir } from "node:os";
 import { isDeepStrictEqual } from "node:util";
-import { setTimeout as wait } from "node:timers/promises";
+
 
 import { AapError, type CommandInvocation } from "@anywhere-labs/aap";
 import type { AgyNotificationHandler, AgyRequestHandler } from "../jsonrpc.js";
@@ -16,11 +21,12 @@ import type { Backend, Payload } from "./connect.js";
 import { Handoff, readView, type RecordView } from "./handoff.js";
 import { findSidecar } from "./plugin.js";
 import { desktopRunning, launch, serverPath, type NativeOptions } from "./server.js";
-import { localFolder, message, models, projectFor, projectSteps, setup, type Projection } from "./trajectory.js";
+import { localFolder, message, models, projectFor, projectSteps, type Projection } from "./trajectory.js";
 
 type Lease = Awaited<ReturnType<Handoff["acquire"]>>;
 type Catalog = NonNullable<AgySessionSetupResult["models"]>;
 interface Session extends Projection {
+  queue: NativeQueue;
   catalog: Catalog;
   active?: Promise<{ stopReason: string }>;
   wasRunning?: boolean;
@@ -54,6 +60,7 @@ function changed(state: Session, view: RecordView) {
 /** In-process port for the existing AAP timeline mapper. Only Connect requests cross the process boundary. */
 export class NativeRuntime {
   isClosed = false;
+  private readonly media = new MediaCache();
   private readonly stop = new AbortController();
   private readonly handoff: Handoff;
   private readonly sessions = new Map<string, Session>();
@@ -95,6 +102,7 @@ export class NativeRuntime {
     this.stop.abort();
     for (const id of this.sessions.keys()) this.forget(id);
     await this.handoff.close();
+    this.media.close();
     for (const fn of this.closing) fn();
   }
 
@@ -109,7 +117,7 @@ export class NativeRuntime {
   private session(id: string): Session {
     let session = this.sessions.get(id);
     if (!session) {
-      session = { steps: [], catalog: {}, approvals: new Map(), observers: 0 };
+      session = { media: this.media, queue: new NativeQueue(), steps: [], catalog: {}, approvals: new Map(), observers: 0 };
       this.sessions.set(id, session);
     }
     return session;
@@ -156,22 +164,44 @@ export class NativeRuntime {
     const backend = await this.handoff.current();
     if (!backend) return { sessions: [] };
     const { trajectorySummaries = {} } = await backend.call("GetAllCascadeTrajectories", {}, signal);
-    if (backend.kind === "desktop") {
-      const timeout = AbortSignal.timeout(2000);
-      const stop = signal ? AbortSignal.any([signal, timeout]) : timeout;
-      try {
-        for await (const reply of backend.stream("JetboxSubscribeToSummaries", {}, stop)) {
-          Object.assign(trajectorySummaries, reply.updates);
-          break;
-        }
-      } catch { signal?.throwIfAborted(); }
+    return { sessions: this.summaries(trajectorySummaries) };
+  }
+
+  private summaries(rows: Record<string, Payload>) {
+    return Object.entries(rows).map(([sessionId, row]) => ({
+      sessionId, title: row.annotations?.title || row.summary, archived: !!row.annotations?.archived,
+      cwd: localFolder(row.workspaces?.[0]?.workspaceFolderAbsoluteUri),
+      updatedAt: row.lastModifiedTime, createdAt: row.createdTime,
+    }));
+  }
+
+  private subscription?: AbortController;
+  private subscribers = 0;
+  watchSummaries() {
+    if (++this.subscribers === 1) {
+      const ctrl = this.subscription = new AbortController();
+      const signal = AbortSignal.any([ctrl.signal, this.stop.signal]);
+      void this.subscribe(signal).catch(() => {});
     }
-    return { sessions: Object.entries(trajectorySummaries as Record<string, Payload>).map(([sessionId, row]) => {
-      const uri = row.workspaces?.[0]?.workspaceFolderAbsoluteUri;
-      return { sessionId, title: row.annotations?.title ?? row.summary,
-        cwd: localFolder(uri),
-        updatedAt: row.lastModifiedTime, createdAt: row.createdTime };
-    }) };
+    return () => { if (--this.subscribers === 0) this.subscription?.abort(); };
+  }
+
+  private async subscribe(signal: AbortSignal) {
+    let delay = 500;
+    while (!signal.aborted) {
+      try {
+        const server = await this.handoff.current();
+        if (server?.kind === "desktop") {
+          for await (const reply of server.stream("JetboxSubscribeToSummaries", {}, signal)) {
+            signal.throwIfAborted();
+            this.emit("native/summaries", { sessions: this.summaries(reply.updates ?? {}), deletes: reply.deletes ?? [] });
+            delay = 500;
+          }
+        }
+      } catch { signal.throwIfAborted(); }
+      await wait(delay, undefined, { signal });
+      delay = Math.min(delay * 2, 10000);
+    }
   }
 
   private async create(cwd: string, signal?: AbortSignal) {
@@ -195,11 +225,11 @@ export class NativeRuntime {
     return { ...setup(id, catalog), availableCommands, supportsRevert: this.handoff.owner(id)?.supportsRevert !== false };
   }
 
-  private async update(id: string, state: Session, server: Backend, view: RecordView) {
+  private async update(id: string, state: Session, server: Backend, view: RecordView, indices?: number[]) {
     // GetTurnDiff aggregates a whole turn. Attach it once even when a model
     // uses several edit tools for the same file.
     let previousEdit: number | undefined;
-    for (const [index, step] of view.steps.entries()) {
+    for (const [index, step] of indices ? indices.map(i => [i, view.steps[i]!] as const) : view.steps.entries()) {
       if (step.userInput) previousEdit = undefined;
       if (step.codeAction && step.status?.endsWith("_DONE") && !isDeepStrictEqual(state.steps[index], step)) {
         const diff = await server.call("GetTurnDiff", { conversationId: id, stepIndex: index }, AbortSignal.timeout(3000))
@@ -215,10 +245,10 @@ export class NativeRuntime {
       if (state.diffs?.has(index)) previousEdit = index;
     }
     projectSteps(id, view, state, server, update => this.emit("session/update", { sessionId: id, update }),
-      this.ask);
+      this.ask, indices);
     state.wasRunning = !view.idle;
     if (server.supportsRevert !== false && view.idle) await this.checkpoints(id, state, server, view);
-    await this.children.update(id, server, view);
+    if (!indices || view.idle || indices.some(i => view.steps[i]?.invokeSubagent)) await this.children.update(id, server, view);
   }
 
   private async checkpoints(id: string, state: Session, server: Backend, view: RecordView) {
@@ -388,12 +418,14 @@ export class NativeRuntime {
     if (state.observers) this.watchExternal(id);
   }
 
-  private async send(id: string, blocks: AgyContentBlock[]) {
+  private async send(id: string, blocks: AgyContentBlock[], clientMessageId = randomUUID() as string) {
     const state = this.session(id);
-    const body = (() => {
+    const body: Payload = (() => {
       try { return message(id, blocks, state.catalog.currentModelId); }
       catch (err) { this.releasePrepared(id); throw err; }
     })();
+    body.clientMessageId = clientMessageId;
+    body.deliveryStrategy = "MESSAGE_DELIVERY_STRATEGY_NEXT_INVOCATION";
     if (state.command) {
       body.items.unshift(...state.command);
       state.command = undefined;
@@ -410,6 +442,7 @@ export class NativeRuntime {
     const run = (async () => {
       try {
         await lease.backend.call("SendUserCascadeMessage", body);
+        lease.observe({ ...lease.view, idle: false });
         const final = await this.monitor(id, state, lease, lease.view.steps.length);
         lease.release(final);
         return outcome(final);
@@ -425,51 +458,56 @@ export class NativeRuntime {
     return run;
   }
 
-  /** Stream changes wake a coalesced snapshot reader. A dropped feed switches to polling, never another send. */
+  async enqueue(id: string, blocks: AgyContentBlock[], client: string, signal?: AbortSignal) {
+    const state = this.session(id);
+    const backend = this.handoff.owner(id);
+    if (!backend || !state.active || backend.supportsQueue === false || blocks.some(part => part.type !== "text")) return false;
+    await backend.call("SendUserCascadeMessage", {
+      ...message(id, blocks, state.catalog.currentModelId), clientMessageId: client,
+      deliveryStrategy: "MESSAGE_DELIVERY_STRATEGY_WHEN_IDLE",
+    }, signal);
+    return true;
+  }
+
+  async dequeue(id: string, key: string, signal?: AbortSignal) {
+    const target = this.session(id).queue.target(key);
+    const server = this.handoff.owner(id);
+    if (!server || !target) throw new AapError("busy", "Refresh the Antigravity queue");
+    await server.call("DeleteAgentMessage", target, signal);
+  }
+
+  private receive(id: string, state: Session) {
+    return (update: Payload, first: boolean) => {
+      if (this.handoff.owner(id)?.supportsQueue !== false && (update.pendingAgentMessagesUpdate || first)) {
+        const queued = state.queue.update(update.pendingAgentMessagesUpdate ?? {}, first);
+        this.emit("native/queue", { sessionId: id, queued });
+      }
+      const window = update.contextWindowUsage;
+      if (window) this.emit("session/update", { sessionId: id, update: {
+        sessionUpdate: "usage_update", used: Number(window.estimatedTokensUsed) || undefined,
+        size: Number(window.maxContextTokens) || undefined,
+      } });
+    };
+  }
+
   private async monitor(id: string, state: Session, lease: Lease, previous: number) {
     const ctrl = new AbortController();
     const signal = AbortSignal.any([this.stop.signal, ctrl.signal]);
-    let wake: (() => void) | undefined;
-    const backend = lease.backend;
-    void (async () => {
-      for await (const event of backend.stream("StreamAgentStateUpdates",
-        { conversationId: id, subscriberId: randomUUID() }, signal)) {
-        const window = event.update?.contextWindowUsage;
-        if (window && !signal.aborted) this.emit("session/update", { sessionId: id, update: {
-          sessionUpdate: "usage_update", used: Number(window.estimatedTokensUsed) || undefined,
-          size: Number(window.maxContextTokens) || undefined,
-        } });
-        wake?.();
-      }
-    })().catch(() => wake?.());
-    const start = Date.now();
     let seen = previous < 0;
+    const timeout = setTimeout(() => ctrl.abort(Error("Antigravity delivery could not be confirmed")), 15000);
+    if (seen) clearTimeout(timeout);
     try {
-      let failures = 0;
-      while (true) {
-        signal.throwIfAborted();
-        let view: RecordView;
-        try {
-          view = await readView(backend, id, signal);
-          failures = 0;
-        } catch (err) {
-          if (++failures >= 3) throw err;
-          await wait(300, undefined, { signal });
-          continue;
+      for await (const { view, indices } of followSteps(lease.backend, id, lease.view, signal, this.receive(id, state))) {
+        if (!view.idle || view.steps.length > previous) {
+          seen = true;
+          clearTimeout(timeout);
         }
-        lease.observe(view);
-        await this.update(id, state, backend, view);
-        if (!view.idle || view.steps.length > previous) seen = true;
-        if (seen && view.idle) return view;
-        if (!seen && Date.now() - start > 15_000) throw new Error("Antigravity delivery could not be confirmed");
-        await new Promise<void>(resolve => {
-          const timer = setTimeout(resolve, 600);
-          wake = () => { clearTimeout(timer); resolve(); };
-        });
-        wake = undefined;
-        await wait(35, undefined, { signal });
+        if (!seen) continue;
+        await this.update(id, state, lease.backend, view, indices);
+        if (view.idle && !state.queue.pending) return view;
       }
-    } finally { ctrl.abort(); }
+      throw Error("Antigravity stream closed");
+    } finally { clearTimeout(timeout); ctrl.abort(); }
   }
 
   observe(id: string) {
@@ -485,40 +523,34 @@ export class NativeRuntime {
     const ctrl = new AbortController();
     state.watching = ctrl;
     void (async () => {
-      do {
-        let owner = this.handoff.owner(id);
-        const backend = await this.handoff.current();
-        if (backend?.kind === "desktop" && owner?.id !== backend.id && !state.active && !state.reserved) {
-          const next = await this.handoff.acquire(id, ctrl.signal);
-          owner = next.backend;
-          next.release(next.view);
+      const server = await this.handoff.current();
+      if (!server || ctrl.signal.aborted || state.active || state.reserved) return;
+      const initial = await this.handoff.acquire(id, ctrl.signal);
+      let current = initial.view;
+      initial.release(current);
+      if (!changed(state, current)) {
+        if (!state.observers) return;
+        for await (const { view, indices } of followSteps(initial.backend, id, current, ctrl.signal, this.receive(id, state))) {
+          if (!view.idle || (indices ? indices.some(i => !isDeepStrictEqual(state.steps[i], view.steps[i])) : changed(state, view))) break;
         }
-        if (owner && !state.active && (!backend || owner.id !== backend.id)) {
-          if (!state.observers) break;
-          await wait(1000, undefined, { signal: ctrl.signal });
-          continue;
-        }
-        if (backend && owner?.id === backend.id) {
-          const current = await readView(backend, id, ctrl.signal);
-          if (changed(state, current)) {
-            const lease = await this.handoff.acquire(id, ctrl.signal);
-            if (ctrl.signal.aborted || state.reserved || state.active) { lease.release(lease.view); return; }
-            this.emit("native/start", { sessionId: id });
-            await this.update(id, state, lease.backend, lease.view);
-            const work = this.monitor(id, state, lease, -1).then(final => {
-              lease.release(final);
-              return outcome(final);
-            });
-            state.active = work;
-            try {
-              const result = await work;
-              this.emit("native/end", { sessionId: id, ...result });
-            } catch (err) { lease.release(); throw err; }
-            finally { state.active = undefined; }
-          }
-        }
-        if (state.observers) await wait(1000, undefined, { signal: ctrl.signal });
-      } while (state.observers && !ctrl.signal.aborted);
+      }
+      if (ctrl.signal.aborted || state.active || state.reserved) return;
+      // Acquire a writer hold only when a turn actually starts. Idle readers
+      // must not keep a managed process alive or prevent desktop handoff.
+      const lease = await this.handoff.acquire(id, ctrl.signal);
+      if (ctrl.signal.aborted || state.active || state.reserved) { lease.release(lease.view); return; }
+      this.emit("native/start", { sessionId: id });
+      const work = (async () => {
+        try {
+          await this.update(id, state, lease.backend, lease.view);
+          const final = lease.view.idle ? lease.view : await this.monitor(id, state, lease, -1);
+          lease.release(final);
+          return outcome(final);
+        } finally { lease.release(); }
+      })();
+      state.active = work;
+      try { this.emit("native/end", { sessionId: id, ...await work }); }
+      finally { state.active = undefined; }
     })().catch(() => {
       if (!ctrl.signal.aborted && !this.isClosed) this.emit("native/disconnected", { sessionId: id });
     }).finally(() => {
@@ -543,7 +575,7 @@ export class NativeRuntime {
     const id: string = params.sessionId;
     switch (method) {
       case "initialize": return { protocolVersion: 1, agentCapabilities: {
-        loadSession: true, promptCapabilities: { image: true },
+        loadSession: true, promptCapabilities: { image: true, audio: true },
         sessionCapabilities: { load: {}, list: {}, resume: {}, close: {}, fork: {} },
       } } as T;
       case "session/fork": return await this.fork(id, signal, params.target) as T;
@@ -551,17 +583,18 @@ export class NativeRuntime {
       case "session/load":
       case "session/resume": return await this.load(id, method === "session/load", signal) as T;
       case "session/list": return await this.list(signal) as T;
-      case "session/prompt": return await this.send(id, params.prompt) as T;
+      case "session/prompt": return await this.send(id, params.prompt, params.clientMessageId) as T;
       case "session/close": this.forget(id); return {} as T;
       case "session/set_config_option": {
         const state = this.session(id);
-        if (params.configId !== "model" || !state.catalog.availableModels?.some(m => m.modelId === params.value)) {
+        const model = selectedModel(state.catalog, params.configId, params.value);
+        if (!model) {
           throw new AapError("invalid_argument", "Unknown native Antigravity selection");
         }
         const lease = await this.handoff.acquire(id, signal);
         try {
-          const availableCommands = commandList(await commands(lease.backend, id, lease.view.project, params.value, signal));
-          state.catalog.currentModelId = params.value;
+          const availableCommands = commandList(await commands(lease.backend, id, lease.view.project, model, signal));
+          state.catalog.currentModelId = model;
           this.emit("session/update", { sessionId: id, update: { sessionUpdate: "available_commands_update", availableCommands } });
           return { ...setup(id, state.catalog), availableCommands } as T;
         } finally { lease.release(lease.view); }
