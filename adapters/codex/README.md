@@ -4,6 +4,7 @@ First-party native AAP adapter for Codex, driven through the `codex app-server` 
 
 - Threads are sessions: the session id is the Codex thread id, so sessions started by the Codex CLI or app show up and their history replays
 - Send / queue / steer / interrupt, fork, rename, delete
+- After a stop, delayed tool results can update their original row without restarting the turn. If Codex explicitly rejects a steer because the turn ended, automatic delivery starts one new turn. Explicit steering returns an error. A disconnect or timeout never triggers an automatic resend.
 - On compatible servers, session actions edit plain text in the native queue and move submissions up. Rich inputs keep their original content. New desktop threads appear on the live connection. Attached subagent timelines follow item notifications directly.
 - The optional bridge forwards HTTPS traffic to ChatGPT using Go’s HTTPS_PROXY and NO_PROXY environment settings. A newly authenticated adapter replaces the prior client on the same host. OS proxy auto-configuration scripts are not evaluated.
 - Hosts can opt in with `shouldAutoTitle(sessionId)`. After a new unnamed session's first successful turn, `thread/sample` makes one extra request with the current model and context, without adding a turn. The adapter checks the host preference and existing name before saving with `thread/name/set`. Manual names take precedence. If sampling is unavailable or fails, the preview stays in place.

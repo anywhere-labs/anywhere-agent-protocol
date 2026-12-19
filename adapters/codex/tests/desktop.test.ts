@@ -97,7 +97,7 @@ test("watching a loaded desktop thread attaches to the active turn, disk history
       desktop.willRespond("thread/read", { thread: record });
       desktop.willRespond("thread/loaded/list", { data: ["first"] });
       if (id === "first") desktop.willRespond("thread/resume", {
-        thread: { ...record, turns: [{ id: "t", status: "inProgress", items: [] }] },
+        thread: { ...record, status: { type: "active", activeFlags: [] }, turns: [{ id: "t", status: "inProgress", items: [] }] },
       });
       const snap = await adapter.getSnapshot({ session_id: id }, {});
       assert.equal(snap.session.status, id === "first" ? "running" : "idle");
@@ -127,7 +127,7 @@ function prepareFollow(rpc: FakeRpc, prefix = "Hel") {
   rpc.willRespond("thread/list", { data: [record] });
   rpc.willRespond("thread/read", { thread: record });
   rpc.willRespond("thread/loaded/list", { data: ["first"] });
-  rpc.willRespond("thread/resume", { thread: { ...record, turns: [
+  rpc.willRespond("thread/resume", { thread: { ...record, status: { type: "active", activeFlags: [] }, turns: [
     { id: "history", status: "completed", items: [{ type: "userMessage", id: "img", content: [{ type: "localImage", path: "/a.png" }] }] },
     { id: "t", status: "inProgress", items: [{ type: "agentMessage", id: "reply", text: prefix }] },
   ] } });
@@ -294,4 +294,22 @@ test("managed idle release waits for the child and its approvals even when the p
   for (let i = 0; i < 50 && !managed.isClosed; i++) await delay(10);
   assert.equal(adapter.engine.getSlotSnapshot("first", "subagent:child").slot.status, "completed");
   assert.equal(managed.isClosed, true);
+});
+
+for (const type of ["idle", "notLoaded"]) test("resume does not revive stale inProgress on " + type, async () => {
+  const { rpc, desktop } = setup();
+  desktop.willRespond("model/list", { data: [] });
+  desktop.willRespond("permissionProfile/list", { data: [] });
+  desktop.willRespond("thread/list", { data: [record] });
+  desktop.willRespond("thread/read", { thread: record });
+  desktop.willRespond("thread/loaded/list", { data: ["first"] });
+  desktop.willRespond("thread/resume", { thread: { ...record, status: { type },
+    turns: [{ id: "stale", status: "inProgress", items: [{ type: "agentMessage", id: "msg", text: "retained" }] }] } });
+  const adapter = await CodexAdapter.connect({ rpc });
+  try {
+    const snap = await adapter.getSnapshot(sid, {});
+    assert.equal(snap.session.status, "idle");
+    assert.notEqual(snap.turns.at(-1)?.status, "running");
+    assert.match(JSON.stringify(snap.turns), /retained/);
+  } finally { await adapter.close(); }
 });

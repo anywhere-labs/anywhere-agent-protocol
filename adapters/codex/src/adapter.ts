@@ -1,3 +1,4 @@
+import { inactive, rejectedSteer, validTurnId } from "./turn-state.js";
 import { Children } from "./children.js";
 import { Features, extraItem } from "./native-features.js";
 import { collaboration, userMessage } from "./desktop-items.js";
@@ -170,7 +171,7 @@ interface SessionState {
   resuming: Promise<ThreadResumeResult | null> | null;
   syncing: Promise<{ unlocked: boolean; changed: boolean }> | null;
   hydration: Promise<void> | null;
-  turn: { id: ID; interrupted: boolean } | null;
+  turn: { id: ID; interrupted: boolean; rejected?: boolean } | null;
   /** True from `thread/compact/start` until the compaction turn finishes (or fails/closes). */
   compacting: boolean;
   /** Context token count captured just before manual compaction, for `aa/compaction` delta display. */
@@ -444,7 +445,8 @@ export class CodexAdapter implements AapHandler {
       busy: id => this.threadBusy(id),
     }, desktop.idleMs) : spawnManaged());
     this.children = new Children(this.rpc, this.engine, (raw, prev) => this.materializeRawTurns(raw, true, prev),
-      (raw, seq, done) => this.mapHistoryItem(raw, seq, done));
+      (raw, seq, done) => this.mapHistoryItem(raw, seq, done),
+      (parent, thread) => this.cancelPending(parent, "turn", thread));
     if (this.rpc instanceof DesktopRouter) this.rpc.onLost((id) => {
       const child = this.children.find(id);
       if (child) this.cancelPending(child.parent, "thread", id);
@@ -863,16 +865,7 @@ export class CodexAdapter implements AapHandler {
       await this.ensureHydrated(st);
       return st.questions.respond(params.interaction_id, params.action_id, params.input, async (client_msg_id, text) => {
         const reply = { session_id: st.id, client_msg_id, parts: [{ type: "text" as const, text }] };
-        const active = st.turn;
-        try {
-          return await this.send(reply, _ctx);
-        } catch (err) {
-          // A steer can lose the race with turn/completed. Only retry an explicit rejection, never an unknown outcome.
-          if (active && !st.turn && /no active turn|turn not found/i.test(rpcErrorMessage(err))) {
-            return this.send(reply, _ctx);
-          }
-          throw err;
-        }
+        return this.send(reply, _ctx);
       });
     }
     const pending = this.pending.get(params.interaction_id);
@@ -992,10 +985,13 @@ export class CodexAdapter implements AapHandler {
     }
   }
 
-  protected ensureTurnFor(st: SessionState, turnId: string): ID {
-    if (st.turn) return st.turn.id;
+  protected ensureTurnFor(st: SessionState, turnId: unknown): ID | undefined {
+    if (!validTurnId(turnId)) return;
+    const known = this.engine.getTurn(st.id, turnId);
+    if (known && known.status !== "running") return;
+    if (st.turn) return st.turn.id === turnId ? turnId : undefined;
     st.turn = { id: turnId, interrupted: false };
-    this.engine.upsertTurn(st.id, {
+    if (!known) this.engine.upsertTurn(st.id, {
       id: turnId,
       seq: this.engine.allocateTurnSeq(st.id),
       status: "running",
@@ -1044,7 +1040,8 @@ export class CodexAdapter implements AapHandler {
     const tid = p.threadId ?? p.turn?.threadId;
     const child = this.children.find(tid);
     if (child && method !== "serverRequest/resolved") {
-      if (method === "thread/closed" || method === "turn/completed") {
+      if (method === "thread/closed" || (method === "turn/completed" && child.active === p.turn?.id) ||
+          (method === "thread/status/changed" && (p.status?.type ?? p.status) === "notLoaded")) {
         this.cancelPending(child.parent, method === "thread/closed" ? "thread" : "turn", tid);
       }
       if (method === "thread/closed") this.children.invalidate(tid);
@@ -1061,6 +1058,23 @@ export class CodexAdapter implements AapHandler {
       st.startingTurn.push({ method, params });
       return;
     }
+    const turnId = p.turnId ?? st.turn?.id;
+    if (method.startsWith("item/") || method === "turn/plan/updated" || method === "turn/diff/updated" ||
+        method === "rawResponseItem/completed") {
+      if (!validTurnId(turnId)) return;
+      const prior = this.engine.getTurn(st.id, turnId);
+      if (prior && prior.status !== "running") {
+        // A tool can finish after an interrupt. Only patch its existing row,
+        // without allocating a turn or touching the new turn's accumulators.
+        if (method === "item/completed" && p.item?.id) {
+          const previous = this.engine.getItem(st.id, turnId, p.item.id);
+          const item = previous && this.mapHistoryItem(p.item, previous.seq, true);
+          if (item) this.engine.upsertItem(st.id, turnId, item);
+        }
+        return;
+      }
+      if (st.turn && st.turn.id !== turnId) return;
+    }
     switch (method) {
       case "serverRequest/resolved":
         for (const [id, request] of this.pending) {
@@ -1076,12 +1090,12 @@ export class CodexAdapter implements AapHandler {
         return;
       case "turn/diff/updated":
         if (typeof p.diff === "string") this.engine.upsertDocumentSlot(st.id, {
-          id: "diff:" + p.turnId, role: "diff", kind: "document", title: "Changes", parent_turn_id: p.turnId,
+          id: "diff:" + turnId, role: "diff", kind: "document", title: "Changes", parent_turn_id: turnId,
           status: "ready", updated_at: new Date().toISOString(),
         }, "text/x-diff", p.diff);
         return;
       case "item/fileChange/patchUpdated":
-        this.onItem(st, p.turnId, { type: "fileChange", id: p.itemId, changes: p.changes }, false);
+        this.onItem(st, turnId, { type: "fileChange", id: p.itemId, changes: p.changes }, false);
         return;
       case "item/mcpToolCall/progress":
         this.onOutputDelta(st, p.itemId, String(p.message ?? "") + "\n");
@@ -1090,8 +1104,9 @@ export class CodexAdapter implements AapHandler {
         this.onOutputDelta(st, p.itemId, String(p.delta ?? ""));
         return;
       case "turn/plan/updated": {
-        if (!p.turnId || !Array.isArray(p.plan)) return;
-        const turn = this.ensureTurnFor(st, String(p.turnId));
+        if (!Array.isArray(p.plan)) return;
+        const turn = this.ensureTurnFor(st, turnId);
+        if (!turn) return;
         const entries = p.plan.map((step: any, i: number) => ({
           id: String(i), text: String(step.step ?? ""),
           status: step.status === "completed" ? "completed" as const : step.status === "inProgress" ? "in_progress" as const : "pending" as const,
@@ -1104,7 +1119,7 @@ export class CodexAdapter implements AapHandler {
         return;
       }
       case "turn/started":
-        if (p.turn?.id) this.ensureTurnFor(st, String(p.turn.id));
+        this.ensureTurnFor(st, p.turn?.id);
         return;
       case "rawResponseItem/completed":
         if (p.item?.type === "function_call") st.questions.observe(p.item, p.turnId);
@@ -1114,15 +1129,15 @@ export class CodexAdapter implements AapHandler {
         if (p.item?.type === "agentMessage" || method === "item/completed") {
           st.questions.observe(p.item, p.turnId ?? st.turn?.id);
         }
-        this.onItem(st, String(p.turnId ?? st.turn?.id ?? ""), p.item, method === "item/completed");
+        this.onItem(st, turnId, p.item, method === "item/completed");
         return;
       case "item/plan/delta":
       case "item/agentMessage/delta":
-        this.onTextDelta(st, String(p.turnId), String(p.itemId), "message", String(p.delta ?? ""));
+        this.onTextDelta(st, turnId, String(p.itemId), "message", String(p.delta ?? ""));
         return;
       case "item/reasoning/summaryTextDelta":
       case "item/reasoning/textDelta":
-        this.onTextDelta(st, String(p.turnId), String(p.itemId), "thinking", String(p.delta ?? ""));
+        this.onTextDelta(st, turnId, String(p.itemId), "thinking", String(p.delta ?? ""));
         return;
       case "item/commandExecution/outputDelta":
         this.onOutputDelta(st, String(p.itemId), String(p.delta ?? ""));
@@ -1171,6 +1186,9 @@ export class CodexAdapter implements AapHandler {
         } else if (statusType === "idle" || statusType === "active") {
           st.resumed = true;
         }
+        if (inactive(statusType) && !st.startingTurn && st.turn) {
+          this.finishTurn(st, st.turn.interrupted || statusType === "notLoaded" ? "interrupted" : "completed");
+        }
         return;
       }
       case "thread/tokenUsage/updated":
@@ -1199,6 +1217,7 @@ export class CodexAdapter implements AapHandler {
   protected onTextDelta(st: SessionState, turnId: string, itemId: string, type: "message" | "thinking", delta: string): void {
     if (!delta) return;
     const turn = this.ensureTurnFor(st, turnId);
+    if (!turn) return;
     let acc = this.texts.get(itemId);
     if (!acc) {
       const previous = this.engine.getItem(st.id, turn, itemId);
@@ -1309,10 +1328,20 @@ export class CodexAdapter implements AapHandler {
   }
 
   protected onTurnCompleted(st: SessionState, turn: any): void {
+    if (!validTurnId(turn?.id)) return;
     this.flush();
-    for (const item of turn?.items ?? []) st.questions.observe(item, turn.id);
-    if (!st.turn) return;
-    const status = String(turn?.status ?? "completed");
+    for (const item of turn.items ?? []) st.questions.observe(item, turn.id);
+    const status = String(turn.status ?? "completed");
+    if (!st.turn || turn.id !== st.turn.id) {
+      // The idle notification may have settled this turn first.
+      const old = this.engine.getTurn(st.id, turn.id);
+      if (old?.status === "completed" && (status === "interrupted" || status === "failed")) {
+        this.engine.upsertTurn(st.id, status === "interrupted" ? { ...old, status } : {
+          ...old, status: "error", error: { code: "codex_error", message: turn.error?.message ?? "Codex stopped with an error", retryable: false },
+        });
+      }
+      return;
+    }
     if (status === "failed") {
       this.finishTurn(st, "error", { code: "codex_error", message: String(turn?.error?.message ?? "Codex stopped with an error"), retryable: false });
     } else if (status === "interrupted" || st.turn.interrupted) {
@@ -1327,6 +1356,7 @@ export class CodexAdapter implements AapHandler {
   protected onItem(st: SessionState, turnId: string, item: any, done: boolean): void {
     if (!item || typeof item.id !== "string") return;
     const turn = this.replay ?? this.ensureTurnFor(st, turnId);
+    if (!turn) return;
     const id = item.id as string;
     const upsert = (it: TimelineItem): void =>
       void this.engine.upsertItem(st.id, turn, it, this.replay ? { silent: true } : undefined);
@@ -2524,11 +2554,11 @@ export class CodexAdapter implements AapHandler {
       const last = turns.at(-1);
       st.questions.restore(turns);
       const current = this.engine.getTurns(st.id);
-      const next = this.materializeRawTurns(turns, true, current);
+      const active = !inactive(result.thread.status);
+      const next = this.materializeRawTurns(turns, active, current);
       if (!turnsContentEqual(current, next)) this.engine.resetTimelineEpoch(st.id, next);
-      if (last?.status === "inProgress" || last?.status === "running") {
-        st.turn = { id: String(last.id), interrupted: false };
-      }
+      st.turn = active && validTurnId(last?.id) && (last.status === "inProgress" || last.status === "running")
+        ? { id: last.id, interrupted: false } : null;
     }
     this.syncHeader(st);
   }
@@ -3136,7 +3166,13 @@ export class CodexAdapter implements AapHandler {
         }
         return this.enqueue(st, params);
       }
-      if (st.turn) return this.steer(st, params);
+      if (st.turn) {
+        try { return await this.steer(st, params); }
+        catch (err) {
+          if (delivery !== "auto" || st.turn || !(err instanceof AapError) || !rejectedSteer(err.cause)) throw err;
+          return this.startTurn(st, params);
+        }
+      }
       if (st.compacting) throw new AapError("busy", "Compaction is starting; wait or queue your message");
       if (delivery === "steer") throw new AapError("invalid_argument", "Cannot steer: no active turn");
       return this.startTurn(st, params);
@@ -3255,6 +3291,13 @@ export class CodexAdapter implements AapHandler {
     try {
       await this.rpc.request("turn/steer", { threadId: st.threadId, input: items, clientUserMessageId: input.client_msg_id, expectedTurnId: turn.id });
     } catch (err) {
+      if (rejectedSteer(err)) {
+        if (st.turn === turn) {
+          turn.rejected = true;
+          this.finishTurn(st, "interrupted", undefined, false);
+        }
+        throw new AapError("invalid_argument", "Cannot steer: no active turn", { cause: err });
+      }
       throw new AapError("invalid_argument", `Cannot steer: ${rpcErrorMessage(err)}`, { cause: err });
     } finally {
       st.steering.delete(input.client_msg_id);
@@ -3309,14 +3352,14 @@ export class CodexAdapter implements AapHandler {
     else this.engine.setQueued(st.id, queued.filter((q) => q.id !== params.queue_id));
     const input = { client_msg_id: message.client_msg_id ?? message.id, parts: message.parts, ...(message.command ? { command: message.command } : {}) };
     if (st.turn && params.mode === "steer") {
+      const active = st.turn;
       try { return await this.steer(st, input, nativeInput); }
       catch (err) {
         // The deleted submission was definitely rejected. An unknown delivery
         // (timeout or disconnect) must never trigger another write.
-        if (!(err instanceof AapError) ||
-            !/^(no active turn(?: to steer)?|turn not found)[.]?$/i.test(rpcErrorMessage(err.cause))) throw err;
-        if (!st.turn) return this.startTurn(st, input, nativeInput);
-        // Final notification is still in flight or another turn has begun.
+        if (!(err instanceof AapError) || !rejectedSteer(err.cause)) throw err;
+        if (!st.turn && !active.rejected) return this.startTurn(st, input, nativeInput);
+        // A final notification is still in flight or another turn has begun.
         if (nativeInput) return st.features.add(st.threadId, nativeInput, input.client_msg_id);
         return this.enqueue(st, input);
       }

@@ -318,3 +318,110 @@ test("external thread/started discovers a top-level thread without taking its lo
   assert.ok(!a.engine.hasSession("other-child"));
   assert.ok(!rpc.calls.some(c => c.method === "thread/resume"));
 });
+
+test("late terminal items update in place and missing turn IDs never create a turn", async t => {
+  const { a, start, rpc, snapshot } = await setup(t);
+  await start();
+  const item = { type: "commandExecution", id: "cmd", command: "ls", status: "inProgress" };
+  rpc.push("item/started", { ...turn, item });
+  rpc.push("turn/completed", { ...turn, turn: { id: "turn", status: "interrupted" } });
+  rpc.push("item/completed", { ...turn, item: { ...item, status: "declined", aggregatedOutput: "skipped" } });
+  for (const turnId of ["turn", undefined, null, "", "undefined", "  "]) {
+    const p = { threadId: "parent", turnId };
+    rpc.push("item/completed", { ...p, item: { type: "agentMessage", id: "extra", text: "late" } });
+    rpc.push("item/agentMessage/delta", { ...p, itemId: "late", delta: "late" });
+    rpc.push("turn/plan/updated", { ...p, plan: [] });
+    rpc.push("turn/started", { ...p, turn: { id: turnId } });
+  }
+  const snap = snapshot();
+  assert.equal(snap.session.status, "idle");
+  assert.deepEqual(snap.turns.map(row => [row.id, row.status, row.items.map(i => i.id)]),
+    [["turn", "interrupted", [snap.turns[0]!.items[0]!.id, "cmd"]]]);
+  assert.match(JSON.stringify(snap.turns[0]?.items[1]), /skipped/);
+  assert.ok(!snap.slots.some(s => s.id === "plan_turn"));
+  rpc.willRespond("turn/start", { turn: { id: "next" } });
+  await a.send({ ...sid, parts, client_msg_id: "next" }, {});
+  rpc.push("turn/completed", { ...turn, turn: { id: "turn", status: "interrupted" } });
+  rpc.push("item/agentMessage/delta", { ...turn, itemId: "old", delta: "late" });
+  assert.equal(snapshot().turns.at(-1)?.status, "running");
+  assert.ok(!rpc.calls.some(c => c.method === "turn/steer"));
+});
+
+for (const state of ["idle", "notLoaded"]) test("inactive thread clears stranded turn on " + state, async t => {
+  const { start, rpc, snapshot } = await setup(t);
+  await start();
+  rpc.push("thread/status/changed", { ...sid, threadId: "parent", status: { type: state } });
+  assert.equal(snapshot().session.status, "idle");
+  assert.notEqual(snapshot().turns[0]?.status, "running");
+  rpc.push("turn/completed", { threadId: "parent", turn: { id: "turn", status: "interrupted" } });
+  assert.equal(snapshot().turns[0]?.status, "interrupted");
+});
+
+for (const delivery of ["auto", "steer"] as const) test("stale steer recovers for " + delivery, async t => {
+  const { a, start, rpc, snapshot } = await setup(t);
+  await start();
+  rpc.willReject("turn/steer", new CodexRpcError({ code: -32602, message: "no active turn to steer" }));
+  rpc.willRespond("turn/start", { turn: { id: "next" } });
+  const input = { ...sid, parts, client_msg_id: "retry", delivery };
+  if (delivery === "steer") {
+    await assert.rejects(a.send(input, {}), { code: "invalid_argument", message: "Cannot steer: no active turn" });
+    assert.equal(snapshot().session.status, "idle");
+    assert.equal(rpc.calls.filter(c => c.method === "turn/start").length, 1);
+    await a.send({ ...input, delivery: "auto", client_msg_id: "fresh" }, {});
+  } else {
+    const result = await a.send(input, {});
+    assert.equal(result.outcome, "started");
+    assert.deepEqual(await a.send(input, {}), result);
+  }
+  assert.equal(rpc.calls.filter(c => c.method === "turn/start").length, 2);
+  assert.equal(snapshot().turns.at(-1)?.id, "next");
+  assert.notEqual(snapshot().turns[0]?.status, "running");
+});
+
+test("unknown steer delivery never starts another turn", async t => {
+  const { a, start, rpc, snapshot } = await setup(t);
+  await start();
+  rpc.willReject("turn/steer", "connection timed out");
+  await assert.rejects(a.send({ ...sid, parts, client_msg_id: "timeout" }, {}), /timed out/);
+  assert.equal(snapshot().session.status, "running");
+  assert.equal(rpc.calls.filter(c => c.method === "turn/start").length, 1);
+});
+
+test("child stale steer and idle notification release only that child", async t => {
+  const { a, rpc, start, snapshot } = await setup(t);
+  await start();
+  rpc.push("item/started", { ...turn, item: { id: "spawn", type: "collabAgentToolCall", receiverThreadIds: ["child"] } });
+  const target = { ...sid, slot_id: "subagent:child" };
+  const record = { thread: { turns: [{ id: "ct", status: "inProgress", items: [] }] } };
+  rpc.willRespond("thread/read", record);
+  rpc.willRespond("thread/resume", record);
+  await a.getSlot(target, {});
+  rpc.willReject("turn/steer", new CodexRpcError({ code: -32602, message: "turn not found" }));
+  rpc.willRespond("turn/start", { turn: { id: "ct2" } });
+  assert.equal((await a.send({ ...target, parts, client_msg_id: "child1" }, {})).outcome, "started");
+  rpc.push("thread/status/changed", { threadId: "child", status: { type: "idle" } });
+  const child = await a.getSlot(target, {});
+  assert.ok(child.kind === "timeline" && child.turns.every(row => row.status !== "running"));
+  assert.equal(child.slot.capabilities?.send?.available, true);
+  assert.equal(snapshot().session.status, "running");
+});
+
+test("explicit child steer refuses a stale target, clears its approval and never resends", async t => {
+  const { a, start, rpc, snapshot } = await setup(t);
+  await start();
+  rpc.push("item/started", { ...turn, item: { id: "spawn", type: "collabAgentToolCall", receiverThreadIds: ["child"] } });
+  const target = { ...sid, slot_id: "subagent:child" };
+  const record = { thread: { turns: [{ id: "ct", status: "inProgress", items: [] }] } };
+  rpc.willRespond("thread/read", record);
+  rpc.willRespond("thread/resume", record);
+  await a.getSlot(target, {});
+  const approval = rpc.serverRequest("item/commandExecution/requestApproval", { threadId: "child", turnId: "ct" });
+  assert.equal(snapshot().interactions.length, 1);
+  rpc.willReject("turn/steer", new CodexRpcError({ code: -32602, message: "no active turn" }));
+  await assert.rejects(a.send({ ...target, delivery: "steer", client_msg_id: "child2", parts }, {}),
+    { code: "invalid_argument", message: "Cannot steer: no active turn" });
+  await approval.catch(() => undefined);
+  assert.equal(snapshot().interactions.length, 0);
+  assert.equal(rpc.calls.filter(c => c.method === "turn/start").length, 1);
+  assert.equal((await a.getSlot(target, {})).slot.capabilities?.send?.available, true);
+});

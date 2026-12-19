@@ -1,3 +1,4 @@
+import { inactive, rejectedSteer, validTurnId } from "./turn-state.js";
 import { userMessage } from "./desktop-items.js";
 import { AapError, cap, type AapSessionEngine, type Turn, type TimelineItem, type SlotSummary, type SendResult } from "@anywhere-labs/aap";
 import type { CodexRpcLike } from "./rpc.js";
@@ -19,7 +20,8 @@ export class Children {
   private children = new Map<string, Child>();
   constructor(private rpc: CodexRpcLike, private engine: AapSessionEngine,
     private project: (raw: any[], previous: Turn[]) => Turn[],
-    private map: (raw: any, seq: number, done: boolean) => TimelineItem | null) {}
+    private map: (raw: any, seq: number, done: boolean) => TimelineItem | null,
+    private cancelPending: (parent: string, thread: string) => void) {}
 
   find(threadId: string) {
     const child = this.children.get(threadId);
@@ -78,10 +80,16 @@ export class Children {
 
   changed(child: Child, method: string, params: any) {
     if (child.buffered) { child.buffered.push({ method, params }); return; }
-    if (!child.attached || !/^(turn|item)\//.test(method)) return;
+    if (!child.attached) return;
+    if (method === "thread/status/changed" && inactive(params.status)) {
+      if ((params.status?.type ?? params.status) === "notLoaded") this.invalidate(child.threadId);
+      else this.settle(child, "completed");
+      return;
+    }
+    if (!/^(turn|item)\//.test(method)) return;
     const { parent, slot } = child;
     const id = params.turnId ?? params.turn?.id ?? child.active;
-    if (!id) return;
+    if (!validTurnId(id) || (child.active && child.active !== id)) return;
     const slotId = slot.id;
     let turn = this.engine.getTurn(parent, id, slotId);
     if (!turn) {
@@ -144,6 +152,18 @@ export class Children {
     }
   }
 
+  private settle(child: Child, status: "completed" | "interrupted") {
+    if (!child.active) return;
+    const slotId = child.slot.id;
+    this.cancelPending(child.parent, child.threadId);
+    const turn = this.engine.getTurn(child.parent, child.active, slotId);
+    child.active = undefined;
+    const last = turn?.status === "running" ? this.engine.upsertTurn(child.parent, {
+      ...turn, status, ended_at: new Date().toISOString(),
+    }, { slotId }) : turn;
+    this.status(child, last);
+  }
+
   private status(child: Child, last?: Turn, reset = false) {
     const writable = !child.readOnly;
     const slot = child.slot;
@@ -186,6 +206,11 @@ export class Children {
     const snap = this.engine.getSlotSnapshot(parent, slot.id, Number.MAX_SAFE_INTEGER);
     const previous = snap.kind === "timeline" ? snap.turns : [];
     const turns = this.project(raw, previous);
+    const tail = turns.at(-1);
+    if (tail?.status === "running" && inactive(result.thread.status)) {
+      tail.status = "interrupted";
+      tail.ended_at = new Date().toISOString();
+    }
     for (const prior of previous) {
       const turn = turns.find(t => t.id === prior.id);
       for (const user of prior.items) {
@@ -224,11 +249,22 @@ export class Children {
   async send(child: Child, input: unknown[], client: string, steerOnly: boolean): Promise<SendResult> {
     const user = userMessage({ id: "u_" + crypto.randomUUID(), clientId: client, content: input }, 0);
     if (!user) throw new AapError("invalid_argument", "Nothing to send");
-    const { threadId, active, slot, parent } = await this.control(child);
+    const { threadId, slot, parent } = await this.control(child);
+    let active = child.active;
     if (steerOnly && !active) throw new AapError("invalid_argument", "No child turn in progress");
     const params = { threadId, input, clientUserMessageId: client };
+    if (active) {
+      try { await this.rpc.request("turn/steer", { ...params, expectedTurnId: active }); }
+      catch (err) {
+        if (!rejectedSteer(err)) throw err;
+        if (child.active === active) this.settle(child, "interrupted");
+        if (steerOnly || child.active || !child.attached) {
+          throw new AapError("invalid_argument", "Cannot steer: no active turn", { cause: err });
+        }
+        active = undefined;
+      }
+    }
     const id = active ?? (await this.rpc.request<any>("turn/start", params)).turn.id;
-    if (active) await this.rpc.request("turn/steer", { ...params, expectedTurnId: active });
     const existing = this.engine.getTurn(parent, id, slot.id);
     const echo = existing?.items.find(it => it.type === "user" && it.client_msg_id === client);
     if (!existing) this.engine.upsertTurn(parent, {
