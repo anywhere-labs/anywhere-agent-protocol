@@ -46,7 +46,12 @@ type bridge struct {
 
 func newBridge() *bridge {
 	upstream, _ := url.Parse("https://chatgpt.com")
+	// Keep the HTTPS destination fixed. Go honors HTTPS_PROXY and NO_PROXY
+	// on outbound requests while the two local websocket routes stay direct.
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.Proxy = http.ProxyFromEnvironment
 	proxy := &httputil.ReverseProxy{
+		Transport: transport,
 		Rewrite: func(p *httputil.ProxyRequest) {
 			p.SetURL(upstream)
 			p.Out.Host = upstream.Host
@@ -170,8 +175,7 @@ func (b *bridge) detach(host *websocket.Conn, s *stream) {
 	}
 	b.client = nil
 	b.mu.Unlock()
-	s.conn.CloseNow()
-	if send(host, envelope{Type: "client_closed", Client: s.id, Stream: s.id}) != nil {
+	if s.stop(host) != nil {
 		host.CloseNow()
 	}
 }
@@ -234,7 +238,7 @@ func (b *bridge) attach(w http.ResponseWriter, r *http.Request) {
 	// Mutual proof keeps the adapter secret and messages off a rebound port.
 	b.mu.Lock()
 	host := b.host
-	if b.stopping || host == nil || b.client != nil {
+	if b.stopping || host == nil {
 		b.mu.Unlock()
 		w.WriteHeader(503)
 		return
@@ -258,13 +262,20 @@ func (b *bridge) attach(w http.ResponseWriter, r *http.Request) {
 	}
 	s := &stream{id: secret(), conn: c}
 	b.mu.Lock()
-	if b.stopping || b.host != host || b.client != nil {
+	if b.stopping || b.host != host {
 		b.mu.Unlock()
 		return
 	}
+	previous := b.client
 	b.client = s
 	b.mu.Unlock()
 	defer b.detach(host, s)
+	if previous != nil {
+		if previous.stop(host) != nil {
+			host.CloseNow()
+			return
+		}
+	}
 	if send(c, map[string]string{"proof": proof(b.key, "server:"+nonce)}) != nil {
 		return
 	}

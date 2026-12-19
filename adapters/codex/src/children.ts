@@ -1,5 +1,5 @@
 import { userMessage } from "./desktop-items.js";
-import { AapError, cap, type AapSessionEngine, type Turn, type SlotSummary, type SendResult } from "@anywhere-labs/aap";
+import { AapError, cap, type AapSessionEngine, type Turn, type TimelineItem, type SlotSummary, type SendResult } from "@anywhere-labs/aap";
 import type { CodexRpcLike } from "./rpc.js";
 
 interface Child {
@@ -7,7 +7,7 @@ interface Child {
   threadId: string;
   slot: SlotSummary & { kind: "timeline" };
   reading?: Promise<void>;
-  timer?: NodeJS.Timeout;
+  buffered?: { method: string; params: any }[];
   attached?: boolean;
   active?: string;
   readOnly?: boolean;
@@ -18,7 +18,8 @@ interface Child {
 export class Children {
   private children = new Map<string, Child>();
   constructor(private rpc: CodexRpcLike, private engine: AapSessionEngine,
-    private project: (raw: any[], previous: Turn[]) => Turn[]) {}
+    private project: (raw: any[], previous: Turn[]) => Turn[],
+    private map: (raw: any, seq: number, done: boolean) => TimelineItem | null) {}
 
   find(threadId: string) {
     const child = this.children.get(threadId);
@@ -62,20 +63,107 @@ export class Children {
     if (!child) return;
     child.attached = false;
     child.readOnly = true;
+    if (child.active) {
+      const slotId = child.slot.id;
+      const turn = this.engine.getTurn(child.parent, child.active, slotId);
+      if (turn?.status === "running") this.engine.upsertTurn(child.parent, {
+        ...turn, status: "interrupted", ended_at: new Date().toISOString(),
+      }, { slotId });
+      child.active = undefined;
+      child.slot.status = "cancelled";
+    }
     child.slot.capabilities = { send: cap(true, false), steer: cap(true, false), interrupt: cap(true, false) };
     this.engine.upsertTimelineSlot(child.parent, child.slot);
   }
 
-  changed(child: Child) {
-    if (!child.attached || child.timer) return;
-    child.timer = setTimeout(() => {
-      child.timer = undefined;
-      if (this.find(child.threadId) === child && !this.rpc.isClosed) void this.read(child).catch(() => this.invalidate(child.threadId));
-    }, 100).unref();
+  changed(child: Child, method: string, params: any) {
+    if (child.buffered) { child.buffered.push({ method, params }); return; }
+    if (!child.attached || !/^(turn|item)\//.test(method)) return;
+    const { parent, slot } = child;
+    const id = params.turnId ?? params.turn?.id ?? child.active;
+    if (!id) return;
+    const slotId = slot.id;
+    let turn = this.engine.getTurn(parent, id, slotId);
+    if (!turn) {
+      turn = this.engine.upsertTurn(parent, { id, seq: this.engine.allocateTurnSeq(parent, slotId),
+        status: "running", started_at: new Date().toISOString(), items: [] }, { slotId });
+    }
+    if (turn.status !== "running") return;
+    if (child.active !== id) {
+      child.active = id;
+      this.status(child, turn);
+    }
+    const apply = (raw: any, done: boolean) => {
+      if (!raw?.id) return;
+      const client = raw.type === "userMessage" && raw.clientId;
+      const prior = client && this.engine.getTurn(parent, id, slotId)?.items.find(i => i.type === "user" && i.client_msg_id === client);
+      if (prior && prior.id !== raw.id) {
+        this.engine.upsertItem(parent, id, { ...prior, stable_id: raw.id }, { slotId });
+        child.pending?.delete(client);
+        return;
+      }
+      const previous = this.engine.getItem(parent, id, raw.id, slotId);
+      const item = this.map(raw, previous?.seq ?? 0, done);
+      if (!item) return;
+      item.seq = previous?.seq ?? this.engine.allocateItemSeq(parent, id, slotId);
+      if (item.type === "tool" && !done) item.status = "in_progress";
+      this.engine.upsertItem(parent, id, item, { slotId });
+    };
+    if (method === "turn/started" || method === "turn/completed") {
+      for (const item of params.turn?.items ?? []) apply(item, method === "turn/completed");
+      if (method === "turn/completed") {
+        const status = params.turn.status;
+        const final = this.engine.upsertTurn(parent, {
+          ...this.engine.getTurn(parent, id, slotId)!, ended_at: new Date().toISOString(),
+          status: status === "failed" ? "error" : status === "interrupted" ? "interrupted" : "completed",
+          ...(status === "failed" ? { error: { code: "codex_error", message: params.turn.error?.message || "Child task failed", retryable: false } } : {}),
+        }, { slotId });
+        child.active = undefined;
+        this.status(child, final);
+      }
+      return;
+    }
+    if (method === "item/started" || method === "item/completed") return apply(params.item, method === "item/completed");
+    const itemId = params.itemId;
+    if (!itemId) return;
+    const existing = this.engine.getItem(parent, id, itemId, slotId);
+    const seq = existing?.seq ?? this.engine.allocateItemSeq(parent, id, slotId);
+    const base = { id: itemId, seq };
+    if (method === "item/agentMessage/delta" || method === "item/plan/delta") {
+      const part = existing?.type === "message" && existing.parts[0];
+      const text = (part && part.type === "text" ? part.text : "") + params.delta;
+      this.engine.upsertItem(parent, id, { ...base, type: "message", parts: [{ type: "text", text }] }, { slotId });
+    } else if (method === "item/reasoning/textDelta" || method === "item/reasoning/summaryTextDelta") {
+      const text = (existing?.type === "thinking" ? existing.text : "") + params.delta;
+      this.engine.upsertItem(parent, id, { ...base, type: "thinking", text }, { slotId });
+    } else if (method === "item/fileChange/patchUpdated") {
+      apply({ type: "fileChange", id: itemId, changes: params.changes }, false);
+    } else if (existing?.type === "tool" && (method.endsWith("/outputDelta") || method === "item/mcpToolCall/progress")) {
+      this.engine.upsertItem(parent, id, { ...existing,
+        output: (typeof existing.output === "string" ? existing.output : "") + (params.delta ?? params.message) }, { slotId });
+    }
   }
 
-  read(child: Child, attach = false) {
-    return child.reading ??= this.refresh(child, attach).finally(() => { child.reading = undefined; });
+  private status(child: Child, last?: Turn, reset = false) {
+    const writable = !child.readOnly;
+    const slot = child.slot;
+    slot.status = child.active ? "running" : last?.status === "error" ? "failed" : last?.status === "interrupted" ? "cancelled" : "completed";
+    slot.capabilities = { send: cap(true, writable && !child.active), steer: cap(true, writable && !!child.active),
+      interrupt: cap(true, writable && !!child.active) };
+    slot.updated_at = new Date().toISOString();
+    this.engine.upsertTimelineSlot(child.parent, slot, reset ? { epoch: crypto.randomUUID() } : undefined);
+  }
+
+  async read(child: Child, attach = false) {
+    if (child.reading) return child.reading;
+    if (child.attached) return;
+    child.buffered = [];
+    return child.reading = this.refresh(child, attach).finally(() => {
+      const events = child.buffered ?? [];
+      child.reading = undefined;
+      child.buffered = undefined;
+      for (const { method, params } of events) this.changed(child, method, params);
+    });
   }
 
   private async refresh(child: Child, attach: boolean) {
@@ -91,7 +179,10 @@ export class Children {
       } catch { child.attached = false; child.readOnly = true; }
     }
     const raw = result.thread?.turns;
-    if (!Array.isArray(raw) || this.find(threadId) !== child) return;
+    if (!Array.isArray(raw) || this.find(threadId) !== child) {
+      child.attached = false;
+      return;
+    }
     const snap = this.engine.getSlotSnapshot(parent, slot.id, Number.MAX_SAFE_INTEGER);
     const previous = snap.kind === "timeline" ? snap.turns : [];
     const turns = this.project(raw, previous);
@@ -118,13 +209,8 @@ export class Children {
     });
     const last = turns.at(-1);
     child.active = last?.status === "running" ? last.id : undefined;
-    const writable = !child.readOnly;
-    slot.status = child.active ? "running" : last?.status === "error" ? "failed" : last?.status === "interrupted" ? "cancelled" : "completed";
-    slot.capabilities = { send: cap(true, writable && !child.active), steer: cap(true, writable && !!child.active),
-      interrupt: cap(true, writable && !!child.active) };
-    slot.updated_at = new Date().toISOString();
     const reset = previous.some((t, i) => turns[i]?.id !== t.id || t.items.some((it, j) => turns[i]?.items[j]?.id !== it.id));
-    this.engine.upsertTimelineSlot(parent, slot, reset ? { epoch: crypto.randomUUID() } : undefined);
+    this.status(child, last, reset);
     for (const turn of turns) this.engine.upsertTurn(parent, turn, { slotId: slot.id });
   }
 
@@ -159,7 +245,6 @@ export class Children {
       slot.capabilities = { send: cap(true, false), steer: cap(true), interrupt: cap(true) };
       this.engine.upsertTimelineSlot(parent, slot);
     }
-    this.changed(child);
     return { outcome: active ? "steered" : "started", turn_id: id, item_id: echo?.id ?? user.id };
   }
 }

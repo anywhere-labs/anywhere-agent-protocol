@@ -443,7 +443,8 @@ export class CodexAdapter implements AapHandler {
       locked: isThreadLockedError,
       busy: id => this.threadBusy(id),
     }, desktop.idleMs) : spawnManaged());
-    this.children = new Children(this.rpc, this.engine, (raw, prev) => this.materializeRawTurns(raw, true, prev));
+    this.children = new Children(this.rpc, this.engine, (raw, prev) => this.materializeRawTurns(raw, true, prev),
+      (raw, seq, done) => this.mapHistoryItem(raw, seq, done));
     if (this.rpc instanceof DesktopRouter) this.rpc.onLost((id) => {
       const child = this.children.find(id);
       if (child) this.cancelPending(child.parent, "thread", id);
@@ -938,7 +939,7 @@ export class CodexAdapter implements AapHandler {
 
   private threadBusy(id: string): boolean {
     const child = this.children.find(id);
-    if (child && (child.active || child.reading || child.timer)) return true;
+    if (child && (child.active || child.reading)) return true;
     const st = this.stateByThread(id);
     for (const request of this.pending.values()) {
       if (request.params.threadId === id || request.sessionId === st?.id) return true;
@@ -1029,6 +1030,17 @@ export class CodexAdapter implements AapHandler {
       }
       return;
     }
+    if (method === "thread/started" && p.thread?.id) {
+      const t = p.thread;
+      // The originator may still be awaiting its own start/fork response.
+      setImmediate(() => {
+        if (this.closed || this.states.has(t.id) || t.source?.subAgent || this.children.find(t.id)) return;
+        const state = this.newState(t.id, t.cwd ? canonicalCwd(t.cwd) : this.defaultCwd, true);
+        state.model = t.model ?? undefined;
+        this.engine.registerSession(this.sessionFromThread(t, state));
+      });
+      return;
+    }
     const tid = p.threadId ?? p.turn?.threadId;
     const child = this.children.find(tid);
     if (child && method !== "serverRequest/resolved") {
@@ -1036,7 +1048,7 @@ export class CodexAdapter implements AapHandler {
         this.cancelPending(child.parent, method === "thread/closed" ? "thread" : "turn", tid);
       }
       if (method === "thread/closed") this.children.invalidate(tid);
-      else this.children.changed(child);
+      else this.children.changed(child, method, p);
       return;
     }
     const st = this.stateByThread(child?.parent ?? tid);
@@ -1060,7 +1072,7 @@ export class CodexAdapter implements AapHandler {
         }
         return;
       case "thread/queue/changed":
-        if (st.resumed) void st.features.refreshQueue(st.threadId).catch(() => undefined);
+        if (st.resumed) void st.features.refreshQueue(st.threadId).then(() => this.syncHeader(st)).catch(() => undefined);
         return;
       case "turn/diff/updated":
         if (typeof p.diff === "string") this.engine.upsertDocumentSlot(st.id, {
@@ -1723,6 +1735,7 @@ export class CodexAdapter implements AapHandler {
     await this.discover(st);
     if (st.resumed && !st.lockedByOtherWriter && !st.providerUnavailable && st.features.queue === undefined) {
       await st.features.refreshQueue(st.threadId).catch(() => undefined);
+      this.syncHeader(st);
     }
   }
 
@@ -1797,6 +1810,7 @@ export class CodexAdapter implements AapHandler {
       kind: "button",
       ...(disabledReason ? { disabled: true, disabled_reason: disabledReason } : {}),
     });
+    if (st.resumed && !st.lockedByOtherWriter && !st.providerUnavailable) actions.push(...st.features.queueActions());
     if (st.resumed && st.features.backgroundTerminals && !st.lockedByOtherWriter && !st.providerUnavailable) {
       actions.push({ id: "terminals", kind: "button", label: "Show background terminals" });
       for (const terminal of st.features.terminals ?? []) actions.push({
@@ -2336,6 +2350,12 @@ export class CodexAdapter implements AapHandler {
       return { session: this.engine.getSession(params.session_id) };
     }
     const st = await this.resolveState(params.session_id);
+    if (params.action_id.startsWith("queue:")) {
+      if (!this.sessionActions(st).some(a => a.id === params.action_id)) throw new AapError("invalid_argument", "Unknown queue action");
+      try { await st.features.changeQueue(st.threadId, params.action_id, params.input); }
+      catch (err) { this.syncHeader(st); throw err; }
+      return { session: this.syncHeader(st) };
+    }
     if (params.action_id === "terminals" || params.action_id.startsWith("terminate:")) {
       if (!this.sessionActions(st).some(a => a.id === params.action_id)) throw new AapError("invalid_argument", "Unknown terminal action");
       if (params.action_id !== "terminals") {
@@ -3110,7 +3130,9 @@ export class CodexAdapter implements AapHandler {
         if (st.features.queue === undefined) await st.features.refreshQueue(st.threadId);
         if (st.features.queue) {
           const input = this.toInput(params.parts, params.command, st.features);
-          return st.features.add(st.threadId, input, params.client_msg_id);
+          const result = await st.features.add(st.threadId, input, params.client_msg_id);
+          this.syncHeader(st);
+          return result;
         }
         return this.enqueue(st, params);
       }
@@ -3254,6 +3276,7 @@ export class CodexAdapter implements AapHandler {
     const queued = this.engine.getQueued(st.id);
     if (st.features.queue) {
       await st.features.remove(st.threadId, params.queue_id);
+      this.syncHeader(st);
       return { ok: true };
     }
     const next = queued.filter((q) => q.id !== params.queue_id);

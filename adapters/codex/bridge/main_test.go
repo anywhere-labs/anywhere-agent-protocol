@@ -7,6 +7,8 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"os/exec"
 	"strings"
 	"testing"
 	"time"
@@ -277,4 +279,75 @@ func TestSilentHostEvicted(t *testing.T) {
 	b.mu.Unlock()
 	host := dialPeer(t, ctx, srv, b.prefix+control, reg["remote_control_token"])
 	adapterPeer(t, ctx, srv, b, host)
+}
+
+func TestAuthenticatedReplacement(t *testing.T) {
+	b := newBridge()
+	srv := httptest.NewServer(b)
+	defer srv.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	reg := register(t, srv, b, "enroll", "", "test", 200)
+	host := dialPeer(t, ctx, srv, b.prefix+control, reg["remote_control_token"])
+	first := adapterPeer(t, ctx, srv, b, host)
+	next := dialPeer(t, ctx, srv, "/aa/app-server", "")
+	var auth map[string]string
+	if read(next, &auth) != nil {
+		t.Fatal("missing challenge")
+	}
+	b.mu.Lock()
+	same := b.client.id == first.Client
+	b.mu.Unlock()
+	if !same {
+		t.Fatal("unauthenticated replacement")
+	}
+	nonce := auth["nonce"]
+	if next.Write(ctx, websocket.MessageText, []byte(proof(b.key, "client:"+nonce))) != nil || read(next, &auth) != nil {
+		t.Fatal("reconnect")
+	}
+	var event envelope
+	if read(host, &event) != nil || event.Type != "client_closed" || event.Client != first.Client {
+		t.Fatal("stale stream not detached")
+	}
+	if send(next, map[string]any{"id": 1, "method": "initialize"}) != nil || read(host, &event) != nil || event.Client == first.Client || event.Type != "client_message" {
+		t.Fatal("replacement unavailable")
+	}
+}
+
+func TestEnvironmentProxy(t *testing.T) {
+	if os.Getenv("AAP_PROXY_TEST") == "1" {
+		b := newBridge()
+		srv := httptest.NewServer(b)
+		defer srv.Close()
+		resp, err := http.Get(srv.URL + b.prefix + "/backend-api/test")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != 502 {
+			t.Fatal(resp.StatusCode)
+		}
+		return
+	}
+	requests := make(chan string, 1)
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests <- r.Method + " " + r.Host
+		w.WriteHeader(502)
+	}))
+	defer proxy.Close()
+	// ProxyFromEnvironment caches the first environment in the process.
+	// Run the actual bridge transport in a fresh process.
+	cmd := exec.Command(os.Args[0], "-test.run=^TestEnvironmentProxy$")
+	cmd.Env = append(os.Environ(), "AAP_PROXY_TEST=1", "HTTPS_PROXY="+proxy.URL, "NO_PROXY=", "no_proxy=")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("%v: %s", err, out)
+	}
+	select {
+	case got := <-requests:
+		if got != "CONNECT chatgpt.com:443" {
+			t.Fatal(got)
+		}
+	default:
+		t.Fatal("HTTPS proxy was ignored")
+	}
 }

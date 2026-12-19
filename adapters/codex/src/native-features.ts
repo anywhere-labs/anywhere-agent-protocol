@@ -1,4 +1,4 @@
-import { AapError, type AapSessionEngine, type Command, type QueuedMessage, type Selection, type TimelineItem } from "@anywhere-labs/aap";
+import { AapError, type AapSessionEngine, type Command, type QueuedMessage, type SessionAction, type Selection, type TimelineItem } from "@anywhere-labs/aap";
 import { CodexRpcError, type CodexRpcLike } from "./rpc.js";
 import { userMessage } from "./desktop-items.js";
 
@@ -13,6 +13,7 @@ export class Features {
   review = true;
   backgroundTerminals = true;
   queue?: boolean;
+  private unavailable = new Set<string>();
   queuedInput = new Map<string, unknown[]>();
   queueVersion = 0;
   terminals?: Array<{ processId: string; command: string; cwd: string }>;
@@ -117,6 +118,42 @@ export class Features {
     this.engine.setQueued(this.id, this.engine.getQueued(this.id).filter(q => q.id !== queuedSubmissionId));
   }
 
+  queueActions() {
+    const actions: SessionAction[] = [];
+    if (!this.queue) return actions;
+    [...this.queuedInput].forEach(([id, input], i) => {
+      const text = input[0] as { type?: string; text?: string; text_elements?: unknown[] } | undefined;
+      if (!this.unavailable.has("edit") && input.length === 1 && text?.type === "text" && !text.text_elements?.length) {
+        actions.push({ id: "queue:edit:" + id, kind: "text_input", label: "Edit queued message " + (i + 1), initial_value: text.text });
+      }
+      if (i && !this.unavailable.has("up")) actions.push({ id: "queue:up:" + id, kind: "button", label: "Move queued message " + (i + 1) + " up" });
+    });
+    return actions;
+  }
+
+  async changeQueue(threadId: string, action: string, text?: string) {
+    const ids = [...this.queuedInput.keys()];
+    const edit = action.startsWith("queue:edit:");
+    const id = action.slice(edit ? "queue:edit:".length : "queue:up:".length);
+    const i = ids.indexOf(id);
+    if (i < 0 || (!edit && !i)) throw new AapError("not_found", "Queued message unavailable");
+    try {
+      if (edit) {
+        if (!text?.trim()) throw new AapError("invalid_argument", "Enter a message");
+        await this.rpc.request("thread/queue/update", { threadId, queuedSubmissionId: id, input: [{ type: "text", text, text_elements: [] }] });
+      } else {
+        ids.splice(i, 1);
+        ids.splice(i - 1, 0, id);
+        await this.rpc.request("thread/queue/reorder", { threadId, queuedSubmissionIds: ids });
+      }
+    } catch (err) {
+      if (!(err instanceof CodexRpcError && err.code === -32601)) throw err;
+      this.unavailable.add(edit ? "edit" : "up");
+      throw new AapError("unsupported_capability", "This Codex server cannot modify the queue");
+    }
+    await this.refreshQueue(threadId);
+  }
+
   async listTerminals(threadId: string) {
     const terminals: NonNullable<Features["terminals"]> = [];
     let cursor: string | undefined;
@@ -139,15 +176,26 @@ export function extraItem(item: any, seq: number, done: boolean): TimelineItem |
     case "exitedReviewMode":
       return { ...base, type: "notice", kind: "review", title: item.type === "enteredReviewMode" ? "Review started" : "Review finished", detail: item.review };
     case "sleep":
+      return { ...base, type: "notice", kind: "sleep", title: "Wait " + item.durationMs / 1000 + " s",
+        ext: { "codex/duration_ms": item.durationMs, "aap/status": done ? "completed" : "running" } };
     case "subAgentActivity":
+      return { ...base, type: "notice", kind: "subagent", title: [item.agentPath, item.kind].join(" "),
+        detail: [item.model, item.reasoningEffort].filter(Boolean).join(" · "),
+        ext: { "codex/children": [item.agentThreadId], "codex/activity": item.kind } };
     case "imageGeneration":
-    case "functionCallOutput":
-    case "hookPrompt":
-      return { ...base, type: "tool", kind: "other", title: String(item.name ?? item.kind ?? item.type),
+      return { ...base, type: "tool", kind: "write", title: "Generate image",
         status: item.failure || item.status === "failed" ? "failed" : done ? "completed" : "in_progress",
-        input: { prompt: item.revisedPrompt, duration_ms: item.durationMs, thread: item.agentThreadId, path: item.agentPath },
+        input: { prompt: item.revisedPrompt, images: item.inputImages, transparentBackground: item.transparentBackground },
         ...(item.savedPath ? { locations: [{ path: item.savedPath }] } : {}),
-        ...(item.agentThreadId ? { ext: { "codex/children": [item.agentThreadId] } } : {}),
-        output: item.failure ?? item.savedPath ?? item.output ?? item.fragments };
+        output: item.failure ?? { path: item.savedPath, fileId: item.fileId, generationId: item.generationId,
+          metadata: item.imageMetadata, inline: Boolean(item.result) } };
+    case "functionCallOutput":
+      return { ...base, type: "tool", kind: "other", title: [item.namespace, item.name].filter(Boolean).join("."),
+        status: "completed", output: Array.isArray(item.output) ? item.output.map((part: any) =>
+          part.type === "input_text" ? part.text : { type: part.type, file_id: part.file_id }) : item.output };
+    case "hookPrompt":
+      return { ...base, type: "notice", kind: "hook", title: "Hook instructions",
+        detail: item.fragments.map((part: any) => part.text).join("\n"),
+        ext: { "codex/hook_runs": item.fragments.map((part: any) => part.hookRunId) } };
   }
 }

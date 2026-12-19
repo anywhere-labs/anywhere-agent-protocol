@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"strconv"
+	"sync"
 	"time"
 
 	"github.com/coder/websocket"
@@ -28,6 +29,8 @@ type envelope struct {
 	Chunk   []byte          `json:"message_chunk_base64,omitempty"`
 }
 type stream struct {
+	sendMu            sync.Mutex
+	closed            bool
 	id                string
 	conn              *websocket.Conn
 	partial           []byte
@@ -51,7 +54,21 @@ func send(c *websocket.Conn, v any) error {
 	defer cancel()
 	return c.Write(ctx, websocket.MessageText, data)
 }
+
+// Finish any in-flight chunk sequence before closing the old stream.
+func (s *stream) stop(host *websocket.Conn) error {
+	s.conn.CloseNow()
+	s.sendMu.Lock()
+	defer s.sendMu.Unlock()
+	s.closed = true
+	return send(host, envelope{Type: "client_closed", Client: s.id, Stream: s.id})
+}
 func (s *stream) forward(host *websocket.Conn, seq uint64, data []byte) error {
+	s.sendMu.Lock()
+	defer s.sendMu.Unlock()
+	if s.closed {
+		return invalid
+	}
 	e := envelope{Type: "client_message", Client: s.id, Stream: s.id, Seq: seq, Cursor: s.id + "-" + strconv.FormatUint(seq, 10)}
 	if len(data) <= chunkSize {
 		e.Message = data

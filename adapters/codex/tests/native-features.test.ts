@@ -3,6 +3,7 @@ import { test, type TestContext } from "node:test";
 import { setImmediate as tick } from "node:timers/promises";
 import { CodexAdapter } from "../src/adapter.js";
 import { buildCodexCapabilities } from "../src/mapper.js";
+import { CodexRpcError } from "../src/rpc.js";
 import { FakeRpc } from "./fake-rpc.js";
 
 const sid = { session_id: "parent" };
@@ -117,12 +118,15 @@ test("review, live file and MCP progress, generated files, terminal actions and 
   rpc.push("item/fileChange/outputDelta", { ...turn, itemId: "file", delta: "writing" });
   rpc.push("item/started", { ...turn, item: { type: "mcpToolCall", id: "mcp" } });
   rpc.push("item/mcpToolCall/progress", { ...turn, itemId: "mcp", message: "searching" });
-  for (const type of ["enteredReviewMode", "exitedReviewMode", "imageGeneration", "sleep"]) {
-    rpc.push("item/completed", { ...turn, item: { type, id: type, savedPath: "/image.png" } });
-  }
+  for (const item of [
+    { type: "enteredReviewMode", review: "Review" }, { type: "exitedReviewMode", review: "Done" },
+    { type: "imageGeneration", status: "completed", savedPath: "/image.png", fileId: "file1", revisedPrompt: "sky", failure: null, generationId: "gen" },
+    { type: "sleep", durationMs: 500 }, { type: "hookPrompt", fragments: [{ text: "hook instructions", hookRunId: "hook" }] },
+    { type: "functionCallOutput", name: "example", namespace: "tools", output: [{ type: "input_text", text: "function result" }] },
+  ]) rpc.push("item/completed", { ...turn, item: { ...item, id: item.type } });
   await a.getSnapshot(sid, {});
   const timeline = JSON.stringify(snapshot().turns);
-  for (const text of ["start here", "writing", "searching", "Review finished", "/image.png", "sleep"]) assert.ok(timeline.includes(text), text);
+  for (const text of ["start here", "writing", "searching", "Review finished", "/image.png", "Wait 0.5 s", "hook instructions", "function result"]) assert.ok(timeline.includes(text), text);
   assert.match(JSON.stringify(await a.getSlot({ ...sid, slot_id: "diff:turn" }, {})), /edit/);
   rpc.willRespond("thread/backgroundTerminals/list", { data: [{ processId: "p", command: "test" }] });
   await a.runSessionAction({ ...sid, action_id: "terminals" }, {});
@@ -148,12 +152,15 @@ test("a passive child read keeps disk history unlocked and accepted input surviv
   assert.ok(sent.outcome === "started");
   const initial = a.engine.getTurn("parent", "ct", q.slot_id)!;
   assert.equal(initial.items[0]!.id, sent.item_id);
-  rpc.willRespond("thread/read", { thread: { turns: [{ id: "ct", status: "completed", items: [
-    { id: "remote-user", type: "userMessage", clientId: "child-client", content: parts },
-    { id: "reply", type: "agentMessage", text: "hello" },
-  ] }] } });
+  const p = {threadId:"child", turnId:"ct"};
+  rpc.push("item/started", { ...p, item: { id: "remote-user", type: "userMessage", clientId: "child-client", content: parts } });
+  for (const delta of ["he", "llo"]) rpc.push("item/agentMessage/delta", { ...p, itemId: "reply", delta });
+  assert.match(JSON.stringify(a.engine.getTurn("parent", "ct", q.slot_id)), /hello/);
+  rpc.push("turn/completed", { ...p, turn: { id: "ct", status: "completed", items: [] } });
+  const reads = rpc.calls.filter(c => c.method === "thread/read").length;
   const end = await a.getSlot(q, {});
   assert.ok(end.kind === "timeline");
+  assert.equal(rpc.calls.filter(c => c.method === "thread/read").length, reads);
   const items = end.turns[0]!.items;
   assert.deepEqual(items.map(it => it.type), ["user", "message"]);
   assert.equal(items[0]?.id, sent.item_id);
@@ -277,3 +284,37 @@ for (const timing of ["completed", "late completion", "unknown delivery"] as con
     assert.equal(rpc.calls.filter(c => c.method === "thread/queue/add").length, timing === "late completion" ? 1 : 0);
   });
 }
+
+test("native editing keeps queued ids and moves messages in the current order", async t => {
+  const { a, rpc, start } = await setup(t);
+  await start();
+  const one = { id: "1", input: parts, clientUserMessageId: "q1" };
+  const two = { ...one, id: "2", clientUserMessageId: "q2" };
+  const edited = { ...one, input: [{ type: "text", text: "updated", text_elements: [] }] };
+  rpc.willRespond("thread/queue/list", { data: [one, two] });
+  rpc.push("thread/queue/changed", turn);
+  await tick();
+  rpc.willRespond("thread/queue/update", { queuedSubmission: edited });
+  rpc.willRespond("thread/queue/list", { data: [edited, two] });
+  await a.runSessionAction({ ...sid, action_id: "queue:edit:1", input: "updated" }, {});
+  rpc.willRespond("thread/queue/reorder", {});
+  rpc.willRespond("thread/queue/list", { data: [two, edited] });
+  await a.runSessionAction({ ...sid, action_id: "queue:up:2" }, {});
+  assert.deepEqual(rpc.calls.find(c => c.method === "thread/queue/reorder")?.params, { threadId: "parent", queuedSubmissionIds: ["2","1"] });
+  assert.deepEqual(a.engine.getQueued("parent").map(q => q.client_msg_id), ["q2", "q1"]);
+  rpc.willReject("thread/queue/update", new CodexRpcError({ code: -32601, message: "Method not found" }));
+  await assert.rejects(a.runSessionAction({ ...sid, action_id: "queue:edit:1", input: "retry" }, {}), /cannot modify/);
+  const actions = a.engine.getSession("parent").actions ?? [];
+  assert.ok(actions.every(action => !action.id.startsWith("queue:edit:")));
+  assert.ok(actions.some(action => action.id === "queue:up:1"));
+});
+
+test("external thread/started discovers a top-level thread without taking its lock", async t => {
+  const { a, rpc } = await setup(t);
+  rpc.push("thread/started", { thread: { id: "external", cwd: process.cwd(), name: "Desktop" } });
+  rpc.push("thread/started", { thread: { id: "other-child", source: { subAgent: { thread_spawn: { parent_thread_id: "external" } } } } });
+  await tick();
+  assert.equal(a.engine.getSession("external").title, "Desktop");
+  assert.ok(!a.engine.hasSession("other-child"));
+  assert.ok(!rpc.calls.some(c => c.method === "thread/resume"));
+});
