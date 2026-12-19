@@ -18,15 +18,17 @@ export function nativePreset(value?: string): AgyPermissionPreset | undefined {
 
 export function allowedModes(policy: Payload): AgyPermissionPreset[] {
   const controls = policy.agentControls;
-  if (controls?.permissionPresetLocked) return [];
+  if (controls?.permissionPresetLocked || controls?.permissionPresetFrozen) return [];
   if (!policy.adminControlsApplicable && !controls?.maxPermissionPreset) return keys;
   const max = nativePreset(controls?.maxPermissionPreset);
   return max && max !== "default" ? keys.slice(0, keys.indexOf(max) + 1) : ["default", "request-review"];
 }
 
 export function modeSelection(value: AgyPermissionPreset, allowed: AgyPermissionPreset[]): Selection {
+  if (!allowed.includes(value)) value = allowed.includes("default") ? "default" : allowed[0] ?? "default";
   return { id: "mode", kind: "single", label: "Conversation permissions", placement: "primary", role: "mode",
-    value, options: [
+    value, ...(value === "auto" ? { tone: "warning" as const } : value === "turbo" ? { tone: "danger" as const } : {}),
+    options: [
       { value: "default", label: "Use host settings" },
       { value: "request-review", label: "Request Review", description: "Ask before operations outside the sandbox." },
       { value: "auto", label: "Auto", tone: "warning" as const },

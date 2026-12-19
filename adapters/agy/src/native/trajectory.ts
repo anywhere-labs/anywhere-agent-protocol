@@ -55,7 +55,7 @@ export async function models(server: Backend, signal?: AbortSignal, requireReady
     if (availableModels.length || !requireReady) {
       const preferred = data.defaultOverrideModelConfig?.modelOrAlias?.model;
       const currentModelId = availableModels.find(m => m.modelId === preferred)?.modelId ?? availableModels[0]?.modelId;
-      return { availableModels, currentModelId };
+      return { availableModels, currentModelId, defaultModelId: currentModelId };
     }
     if (attempt >= 24) throw new AapError("unauthenticated", "No native Antigravity models available. Check the desktop login.");
     await wait(300, undefined, { signal });

@@ -713,7 +713,7 @@ export function buildPreSessionSelections(
 
   if (families.length > 0) {
     const requestedModel = typeof draftSelections.model === "string" ? draftSelections.model : undefined;
-    const selectedFamily = families.find((f) => f.id === requestedModel) ?? families[0]!;
+    const selectedFamily = families.find((f) => f.id === requestedModel) ?? families.find(f => f.defaultModelId) ?? families[0]!;
 
     selections.push({
       id: "model",

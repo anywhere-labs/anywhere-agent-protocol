@@ -210,6 +210,7 @@ export interface AgySessionSetupResult {
     availableModels?: Array<{ modelId: string; name: string; family?: string; familyName?: string;
       effort?: string; effortName?: string; description?: string; mimeTypes?: string[] }>;
     currentModelId?: string;
+    defaultModelId?: string;
   } | null;
   modes?: AgySessionModeState | null;
   configOptions?: AgySessionConfigOption[] | null;
@@ -331,6 +332,8 @@ export interface AgyModelFamily {
   name: string;
   thoughtLevels: string[];
   defaultThoughtLevel?: string;
+  /** Native default variant in this family, cached independently of the open conversation. */
+  defaultModelId?: string;
 }
 
 export interface AgyCustomAgentEntry {

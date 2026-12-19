@@ -1,8 +1,8 @@
 import { setTimeout as wait } from "node:timers/promises";
 import { changeMode, nativePreset, policyFor, readMode } from "./mode.js";
-import type { AgyPermissionPreset } from "../store.js";
+import { isAgyPermissionPreset, type AgyPermissionPreset } from "../store.js";
 import { MediaCache } from "./media.js";
-import { selectedModel, setup } from "./models.js";
+import { selectCreationModel, selectedModel, setup } from "./models.js";
 import { followSteps } from "./feed.js";
 import { NativeQueue } from "./queue.js";
 import { ChildTimelines } from "./children.js";
@@ -65,6 +65,9 @@ export class NativeRuntime {
   private readonly media = new MediaCache();
   private readonly stop = new AbortController();
   private readonly handoff: Handoff;
+  // Drafts survive a session/close + load cycle, but cease to override history after send.
+  private readonly draftModels = new Map<string, string>();
+  private lastPolicy?: AgyPermissionPreset[];
   private readonly sessions = new Map<string, Session>();
   private readonly children: ChildTimelines;
   private readonly listeners = new Set<AgyNotificationHandler>();
@@ -158,9 +161,20 @@ export class NativeRuntime {
     return { authenticated: true, label: typeof label === "string" ? label : undefined };
   }
 
+  private async permissionPolicy(backend: Backend, signal?: AbortSignal) {
+    const allowed = await policyFor(backend, signal);
+    // Only a managed backend can be retired and reused without a Sidecar.
+    this.lastPolicy = backend.kind === "managed" && allowed.length ? allowed : undefined;
+    return allowed;
+  }
+
   async permissionOptions(signal?: AbortSignal) {
+    if (!await this.handoff.canCreate()) return [];
     const backend = await this.handoff.current();
-    return backend && !backend.exited ? policyFor(backend, signal) : [];
+    if ((!backend || backend.exited) && this.lastPolicy) return this.lastPolicy;
+    // Unlike passive agent discovery, opening the composer may probe a cold backend.
+    try { return await this.handoff.inspect(server => this.permissionPolicy(server, signal)); }
+    catch { signal?.throwIfAborted(); return []; }
   }
 
   async catalog(signal?: AbortSignal) {
@@ -174,9 +188,9 @@ export class NativeRuntime {
     return { sessions: this.summaries(trajectorySummaries) };
   }
 
-  private summaries(rows: Record<string, Payload>) {
+  private summaries(rows: Record<string, Payload>, partial = false) {
     return Object.entries(rows).map(([sessionId, row]) => ({
-      sessionId, nativeMode: nativePreset(row.annotations?.permissionPreset), title: row.annotations?.title || row.summary, archived: !!row.annotations?.archived,
+      sessionId, nativeMode: partial && row.annotations === undefined ? undefined : nativePreset(row.annotations?.permissionPreset), title: row.annotations?.title || row.summary, archived: !!row.annotations?.archived,
       cwd: localFolder(row.workspaces?.[0]?.workspaceFolderAbsoluteUri),
       updatedAt: row.lastModifiedTime, createdAt: row.createdTime,
     }));
@@ -201,7 +215,7 @@ export class NativeRuntime {
         if (server?.kind === "desktop") {
           for await (const reply of server.stream("JetboxSubscribeToSummaries", {}, signal)) {
             signal.throwIfAborted();
-            this.emit("native/summaries", { sessions: this.summaries(reply.updates ?? {}), deletes: reply.deletes ?? [] });
+            this.emit("native/summaries", { sessions: this.summaries(reply.updates ?? {}, true), deletes: reply.deletes ?? [] });
             delay = 500;
           }
         }
@@ -211,13 +225,18 @@ export class NativeRuntime {
     }
   }
 
-  private async create(cwd: string, signal?: AbortSignal) {
+  private async create(cwd: string, draft: Payload = {}, signal?: AbortSignal) {
     let allowedModes: AgyPermissionPreset[] = [];
     let catalog: Catalog = {};
     let availableCommands: ReturnType<typeof commandList> = [];
     const id = await this.handoff.create(async server => {
       catalog = await models(server, signal, true);
-      allowedModes = await policyFor(server, signal);
+      allowedModes = await this.permissionPolicy(server, signal);
+      if (draft.mode !== undefined && !isAgyPermissionPreset(draft.mode))
+        throw new AapError("invalid_argument", "Unknown Antigravity permission preset");
+      if (draft.mode && draft.mode !== "default" && !allowedModes.includes(draft.mode))
+        throw new AapError("unsupported_capability", "Permission preset unavailable under host policy");
+      selectCreationModel(catalog, draft);
       const projectId = await projectFor(server, cwd, signal);
       if (!projectId) throw new AapError("invalid_argument", "Antigravity project unavailable");
       const { cascadeId } = await server.call("StartCascade", {
@@ -231,6 +250,7 @@ export class NativeRuntime {
       return cascadeId as string;
     });
     this.session(id).catalog = catalog;
+    if ((draft.model || draft.thought_level) && catalog.currentModelId) this.draftModels.set(id, catalog.currentModelId);
     return { ...setup(id, catalog), nativeMode: "default" as const, allowedModes, availableCommands, supportsRevert: this.handoff.owner(id)?.supportsRevert !== false };
   }
 
@@ -297,7 +317,13 @@ export class NativeRuntime {
     try {
       state.catalog = await models(lease.backend, signal);
       const selected = lease.view.steps.slice().reverse().find(step => step.userInput)?.userInput?.userConfig?.plannerConfig?.planModel;
-      if (selected) state.catalog.currentModelId = selected;
+      const draft = this.draftModels.get(id);
+      const available = (model: string | undefined) => state.catalog.availableModels?.some(e => e.modelId === model);
+      if (draft && available(draft)) state.catalog.currentModelId = draft;
+      else {
+        this.draftModels.delete(id);
+        if (selected && available(selected)) state.catalog.currentModelId = selected;
+      }
       const availableCommands = commandList(await commands(lease.backend, id, lease.view.project, state.catalog.currentModelId, signal));
       if (replay) {
         state.steps = [];
@@ -309,17 +335,19 @@ export class NativeRuntime {
       if (!lease.view.idle && !state.active) {
         setImmediate(() => this.watchExternal(id));
       }
-      const allowedModes = await policyFor(lease.backend, signal);
+      const allowedModes = await this.permissionPolicy(lease.backend, signal);
       const nativeMode = allowedModes.length ? await readMode(lease.backend, id, signal).catch(() => undefined) : undefined;
       return { ...setup(id, state.catalog), nativeMode, allowedModes, availableCommands, supportsRevert: lease.backend.supportsRevert !== false, active: !lease.view.idle, ...outcome(lease.view) };
     } finally { lease.release(lease.view); }
   }
 
-  async remove(id: string, signal?: AbortSignal) {
+  async remove(id: string, signal?: AbortSignal, onlyEmpty = false) {
     const lease = await this.handoff.acquire(id, signal);
     try {
       if (!lease.view.idle) throw new AapError("busy", "Cannot remove a running conversation");
+      if (onlyEmpty && lease.view.steps.length) throw new AapError("busy", "The conversation already has content");
       await lease.backend.call("DeleteCascadeTrajectory", { cascadeId: id }, signal);
+      this.draftModels.delete(id);
       this.handoff.forget(id);
       this.forget(id);
     } finally { lease.release(lease.view); }
@@ -373,7 +401,10 @@ export class NativeRuntime {
     const lease = await this.handoff.acquire(id, signal);
     try {
       if (!lease.view.idle) throw new AapError("busy", "Wait until the conversation is idle");
-      return await changeMode(lease.backend, id, value, signal);
+      this.lastPolicy = undefined;
+      const allowed = await changeMode(lease.backend, id, value, signal);
+      if (lease.backend.kind === "managed") this.lastPolicy = allowed;
+      return allowed;
     } finally { lease.release(lease.view); }
   }
 
@@ -443,6 +474,7 @@ export class NativeRuntime {
 
   private async send(id: string, blocks: AgyContentBlock[], clientMessageId = randomUUID() as string) {
     const state = this.session(id);
+    const draft = this.draftModels.get(id);
     const body: Payload = (() => {
       try { return message(id, blocks, state.catalog.currentModelId); }
       catch (err) { this.releasePrepared(id); throw err; }
@@ -458,6 +490,7 @@ export class NativeRuntime {
       const backend = this.handoff.owner(id);
       if (!backend) throw new AapError("busy", "Reconnect to the original conversation");
       await backend.call("SendUserCascadeMessage", body);
+      if (draft === this.draftModels.get(id)) this.draftModels.delete(id);
       return active;
     }
     const lease = state.reserved ?? await this.handoff.acquire(id);
@@ -465,6 +498,7 @@ export class NativeRuntime {
     const run = (async () => {
       try {
         await lease.backend.call("SendUserCascadeMessage", body);
+        if (draft === this.draftModels.get(id)) this.draftModels.delete(id);
         lease.observe({ ...lease.view, idle: false });
         const final = await this.monitor(id, state, lease, lease.view.steps.length);
         lease.release(final);
@@ -485,10 +519,12 @@ export class NativeRuntime {
     const state = this.session(id);
     const backend = this.handoff.owner(id);
     if (!backend || !state.active || backend.supportsQueue === false || blocks.some(part => part.type !== "text")) return false;
+    const draft = this.draftModels.get(id);
     await backend.call("SendUserCascadeMessage", {
       ...message(id, blocks, state.catalog.currentModelId), clientMessageId: client,
       deliveryStrategy: "MESSAGE_DELIVERY_STRATEGY_WHEN_IDLE",
     }, signal);
+    if (draft === this.draftModels.get(id)) this.draftModels.delete(id);
     return true;
   }
 
@@ -602,7 +638,7 @@ export class NativeRuntime {
         sessionCapabilities: { load: {}, list: {}, resume: {}, close: {}, fork: {} },
       } } as T;
       case "session/fork": return await this.fork(id, signal, params.target) as T;
-      case "session/new": return await this.create(params.cwd, signal) as T;
+      case "session/new": return await this.create(params.cwd, params.selections, signal) as T;
       case "session/load":
       case "session/resume": return await this.load(id, method === "session/load", signal) as T;
       case "session/list": return await this.list(signal) as T;
@@ -618,6 +654,7 @@ export class NativeRuntime {
         try {
           const availableCommands = commandList(await commands(lease.backend, id, lease.view.project, model, signal));
           state.catalog.currentModelId = model;
+          this.draftModels.set(id, model);
           this.emit("session/update", { sessionId: id, update: { sessionUpdate: "available_commands_update", availableCommands } });
           return { ...setup(id, state.catalog), availableCommands } as T;
         } finally { lease.release(lease.view); }

@@ -1095,3 +1095,171 @@ test("native mode updates only the session annotation, verifies it, and respects
     maxPermissionPreset: "AGENT_PERMISSION_PRESET_REQUEST_REVIEW",
   } }), ["default", "request-review"]);
 });
+
+test("creation defaults survive disk cache, managed retirement and a cold permission probe", async t => {
+  const dir = await mkdtemp(join(tmpdir(), "aap-presets-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  let blocked = false, starts = 0, requestedModel: string | undefined;
+  const backend = () => {
+    const server = new FakeBackend("managed");
+    const call = server.call.bind(server);
+    server.call = async (method, body = {}) => {
+      if (method === "GetCascadeModelConfigData") return {
+        defaultOverrideModelConfig: { modelOrAlias: { model: "MODEL_PLACEHOLDER_M532" } },
+        groupedModels: { "gemini-4-neon": { displayName: "Gemini Neon", supportedThinkingLevels: [
+          { thinkingSuffix: "low" }, { thinkingSuffix: "high" },
+        ] } },
+        clientModelConfigs: [
+          { modelId: "other", modelOrAlias: { model: "MODEL_A" } },
+          { modelId: "gemini-4-neon-low", modelOrAlias: { model: "MODEL_PLACEHOLDER_M534" } },
+          { modelId: "gemini-4-neon-high", modelOrAlias: { model: "MODEL_PLACEHOLDER_M532" } },
+        ],
+      };
+      if (method === "GetSlashCommands") return {};
+      if (method === "StartCascade") requestedModel = body.requestedModel;
+      return call(method, body);
+    };
+    return server;
+  };
+  let latest = backend();
+  const connect = () => AgyAgentAdapter.connect({
+    geminiDir: dir, native: { managed: async () => { starts++; return latest = backend(); },
+      desktop: async () => undefined, desktopRunning: async () => blocked, idleMs: 30 },
+  });
+  const adapter = await connect();
+  t.after(() => adapter.close());
+  const choices = (s: { selections: { id: string; value?: unknown }[] }) => Object.fromEntries(s.selections.map(x => [x.id, x.value]));
+  const expected = { model: "gemini-4-neon", thought_level: "high", mode: "default" };
+  assert.deepEqual(choices(await adapter.inspectContext({}, {})), expected);
+  const { session } = await adapter.createSession({}, {});
+  assert.deepEqual(choices(session), expected);
+  assert.equal(requestedModel, "MODEL_PLACEHOLDER_M532");
+  assert.deepEqual(choices(await adapter.inspectContext({}, {})), expected);
+  for (let i = 0; !latest.exited && i < 100; i++) await wait(10);
+  assert.ok(latest.exited);
+  const initialStarts = starts;
+  assert.deepEqual(choices(await adapter.inspectContext({}, {})), expected);
+  assert.equal(starts, initialStarts);
+  blocked = true;
+  assert.equal(choices(await adapter.inspectContext({}, {})).mode, undefined);
+  assert.equal(starts, initialStarts);
+  blocked = false;
+  const cold = await connect();
+  t.after(() => cold.close());
+  assert.deepEqual(choices(await cold.inspectContext({}, {})), expected);
+  assert.equal(starts, initialStarts + 1);
+  assert.ok(latest.calls.includes("FetchAdminControls"));
+  assert.ok(!latest.calls.includes("StartCascade"));
+});
+
+test("creation rejects bad selections and frozen presets before start and removes only empty failed drafts", async t => {
+  const dir = await mkdtemp(join(tmpdir(), "aap-create-"));
+  const first = new FakeBackend("managed");
+  let frozen = true;
+  const call = first.call.bind(first);
+  first.call = async (method, body) => {
+    if (method === "FetchAdminControls") return { agentControls: { permissionPresetFrozen: frozen } };
+    if (method === "UpdateConversationAnnotations") throw new Error("annotation rejected");
+    return call(method, body);
+  };
+  const a = await AgyAgentAdapter.connect({ geminiDir: dir, native: { managed: async () => first,
+    desktop: async () => undefined, desktopRunning: async () => false, idleMs: 0 } });
+  t.after(async () => { await a.close(); await rm(dir, { recursive: true, force: true }); });
+  const create = (selections: Record<string, string>) => a.createSession({ selections }, {});
+  for (const invalid of ["mode", "model", "thought_level", "unknown"]) {
+    await assert.rejects(create({ [invalid]: "invalid" }), { code: "invalid_argument" });
+  }
+  await assert.rejects(create({ mode: "turbo" }), { code: "unsupported_capability" });
+  assert.ok(!first.calls.includes("StartCascade"));
+  frozen = false;
+  await assert.rejects(create({ mode: "request-review" }), /annotation rejected/);
+  assert.equal(first.calls.filter(m => m === "DeleteCascadeTrajectory").length, 1);
+  assert.equal(a["engine"].hasSession("first"), false);
+  assert.equal(a["listedIds"].has("first"), false);
+  first.steps = [prompt, response];
+  await assert.rejects(create({ mode: "request-review" }), /annotation rejected/);
+  assert.equal(first.calls.filter(m => m === "DeleteCascadeTrajectory").length, 1);
+});
+
+test("native rewind uses retained planModel, preserves unsent choices and never imports transcript model", async () => {
+  await exercise(async ({ adapter, first }) => {
+    const sid = { session_id: "first" };
+    const user = (planModel: string) => ({ ...prompt,
+      userInput: { ...prompt.userInput, userConfig: { plannerConfig: { planModel } } } });
+    const view = () => adapter.getSnapshot(sid, {});
+    const current = async () => (await view()).session.selections.find(s => s.id === "model")?.value;
+    const reload = () => adapter.runSessionAction({ ...sid, action_id: "reload" }, {});
+    let restores = 0;
+    adapter["restoreModelFromTranscript"] = async () => { restores++; };
+    assert.equal((await view()).session.capabilities.rewind.available, false);
+    first.steps = [user("MODEL_A"), response, user("MODEL_B"), response];
+    await reload();
+    const snap = await view();
+    assert.equal(await current(), "MODEL_B");
+    assert.equal(snap.session.capabilities.rewind.available, true);
+    await adapter.rewindSession({ ...sid, after_turn_id: snap.turns[0]!.id }, {});
+    assert.equal(await current(), "MODEL_A");
+    assert.equal((await view()).session.capabilities.rewind.available, false);
+    await adapter.setSelections({ ...sid, values: { model: "MODEL_B" } }, {});
+    await adapter.rewindSession({ ...sid, after_turn_id: (await view()).turns[0]!.id }, {});
+    assert.equal(await current(), "MODEL_B");
+    await reload();
+    assert.equal(await current(), "MODEL_B");
+    assert.equal(restores, 0);
+  });
+});
+
+test("full and partial summaries distinguish missing, unknown and reset permission presets", async () => {
+  await exercise(async ({ adapter, first }) => {
+    const call = first.call.bind(first);
+    first.call = async (method, body) => method === "GetAllCascadeTrajectories" ? {
+      trajectorySummaries: { first: { annotations: { permissionPreset: "AGENT_PERMISSION_PRESET_TURBO" } } },
+    } : call(method, body);
+    await adapter.refreshSessionIndex();
+    const mode = () => adapter["engine"].getSession("first").selections.find(s => s.id === "mode");
+    assert.equal(mode()?.value, "turbo");
+    assert.equal(mode()?.tone, "danger");
+    const worker = await adapter["pool"].ensureWorker(adapter.createAppDataDir);
+    const { NativeRuntime } = await import("../src/native/runtime.js");
+    const rpc = worker.rpc;
+    assert.ok(rpc instanceof NativeRuntime);
+    const frame = (row: Payload) => adapter["handleWorkerNotification"](worker, "native/summaries", {
+      sessions: rpc["summaries"]({ first: row }, true),
+    });
+    frame({ summary: "updated" });
+    assert.equal(mode()?.value, "turbo");
+    frame({ annotations: { permissionPreset: "FUTURE_PRESET" } });
+    assert.equal(mode()?.value, "turbo");
+    frame({ annotations: { permissionPreset: "AGENT_PERMISSION_PRESET_AUTO" } });
+    assert.equal(mode()?.tone, "warning");
+    frame({ annotations: {} });
+    assert.equal(mode()?.value, "default");
+    assert.equal(mode()?.tone, undefined);
+  });
+});
+
+test("unavailable presets and retired models cannot leave invalid selections", async () => {
+  const { modeSelection, allowedModes } = await import("../src/native/mode.js");
+  const { setup } = await import("../src/native/models.js");
+  assert.deepEqual(allowedModes({ agentControls: { permissionPresetFrozen: true } }), []);
+  const mode = modeSelection("turbo", ["default", "request-review"]);
+  assert.equal(mode.value, "default");
+  assert.equal(mode.tone, undefined);
+  const result = setup("history", { currentModelId: "retired", defaultModelId: "high", availableModels: [
+    { modelId: "plain", name: "Plain" },
+    { modelId: "high", name: "Neon", family: "neon", effort: "high" },
+  ] });
+  assert.deepEqual(result.configOptions?.map(o => o.currentValue), ["neon", "high"]);
+});
+
+test("legacy models without configOptions still create a model picker", async t => {
+  const { FakeAgy } = await import("./fake-agy.js");
+  const fake = new FakeAgy();
+  const dir = await mkdtemp(join(tmpdir(), "aap-models-"));
+  const adapter = await AgyAgentAdapter.connect({ geminiDir: dir, spawner: fake.spawner });
+  t.after(async () => { await adapter.close(); await rm(dir, { recursive: true, force: true }); });
+  fake.primary().on("session/new", () => ({ sessionId: "legacy", models: { currentModelId: "m2",
+    availableModels: [{ modelId: "m1", name: "One" }, { modelId: "m2", name: "Two" }] } }));
+  const { session } = await adapter.createSession({}, {});
+  assert.equal(session.selections.find(s => s.id === "model")?.value, "m2");
+});

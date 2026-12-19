@@ -1,3 +1,4 @@
+import { AapError } from "@anywhere-labs/aap";
 import type { AgyModelFamily, AgySessionSetupResult } from "../types.js";
 import type { Payload } from "./connect.js";
 
@@ -30,6 +31,7 @@ export function families(entries: readonly Entry[], preferred?: string): AgyMode
   for (const entry of entries) {
     const id = entry.family || entry.modelId;
     const group = groups.get(id) ?? { id, name: entry.familyName || entry.name, thoughtLevels: [] as string[] };
+    if (preferred === entry.modelId) group.defaultModelId = preferred;
     if (entry.effort) {
       if (!group.thoughtLevels.includes(entry.effort)) group.thoughtLevels.push(entry.effort);
       if (preferred === entry.modelId) group.defaultThoughtLevel = entry.effort;
@@ -51,9 +53,24 @@ export function selectedModel(catalog: Catalog, key: string, value: string) {
     entries.find(e => e.family === value)?.modelId;
 }
 
+export function selectCreationModel(catalog: Catalog, draft: Payload) {
+  for (const key of Object.keys(draft)) {
+    if (!["model", "thought_level", "mode"].includes(key) || typeof draft[key] !== "string")
+      throw new AapError("invalid_argument", "Invalid Antigravity selection: " + key);
+  }
+  for (const key of ["model", "thought_level"]) {
+    if (draft[key] === undefined) continue;
+    const selected = selectedModel(catalog, key, draft[key]);
+    if (!selected) throw new AapError("invalid_argument", "Invalid Antigravity selection: " + key);
+    catalog.currentModelId = selected;
+  }
+}
+
 export function setup(id: string, catalog: Catalog): AgySessionSetupResult {
   const entries = catalog.availableModels ?? [];
-  const current = entries.find(e => e.modelId === catalog.currentModelId);
+  const current = entries.find(e => e.modelId === catalog.currentModelId)
+    ?? entries.find(e => e.modelId === catalog.defaultModelId) ?? entries[0];
+  if (current) catalog = { ...catalog, currentModelId: current.modelId };
   const groups = families(entries, catalog.currentModelId);
   const configOptions: AgySessionSetupResult["configOptions"] = [];
   if (entries.length) configOptions.push({

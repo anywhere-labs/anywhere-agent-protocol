@@ -899,11 +899,11 @@ export class AgyAgentAdapter implements AapHandler {
   }
 
   /** A real session reports the account's full model catalog for free; reuse it for the pre-session pickers. */
-  protected rememberModelCatalog(models: readonly { modelId: string; name: string }[]): void {
+  protected rememberModelCatalog(models: readonly { modelId: string; name: string }[], preferred?: string): void {
     if (models.length === 0) return;
     this.catalogModels = {
       at: Date.now(),
-      families: this.acp ? groupAgyModelFamilies(models.map((m) => ({ modelId: m.modelId, displayName: m.name }))) : families(models),
+      families: this.acp ? groupAgyModelFamilies(models.map((m) => ({ modelId: m.modelId, displayName: m.name }))) : families(models, preferred),
     };
     this.persistCatalogCache();
   }
@@ -927,7 +927,8 @@ export class AgyAgentAdapter implements AapHandler {
         return Number.isFinite(at) && Date.now() - at <= 7 * 24 * 60 * 60_000 ? at : undefined;
       };
       const modelsAt = fresh(raw.at);
-      if (modelsAt !== undefined && Array.isArray(raw.families) && raw.families.length > 0) {
+      if (modelsAt !== undefined && Array.isArray(raw.families) && raw.families.length > 0 &&
+          (this.acp || raw.families.some(f => typeof f?.defaultModelId === "string"))) {
         this.catalogModels = { at: modelsAt, families: raw.families as AgyModelFamily[] };
       }
       const agentsAt = fresh(raw.agentsAt);
@@ -1026,7 +1027,7 @@ export class AgyAgentAdapter implements AapHandler {
       throw mapped;
     }
   }
-  protected buildSessionCapabilities(st: { running: boolean; mimeTypes?: string[]; commands?: Command[]; supportsRevert?: boolean; transcriptFallback?: boolean }) {
+  protected buildSessionCapabilities(st: { sessionId?: ID; running: boolean; mimeTypes?: string[]; commands?: Command[]; supportsRevert?: boolean; transcriptFallback?: boolean }) {
     const prompt = this.init.agentCapabilities?.promptCapabilities;
     const result = buildAgyCapabilities({
       running: st.running,
@@ -1035,7 +1036,9 @@ export class AgyAgentAdapter implements AapHandler {
       supportsFork: this.init.agentCapabilities?.sessionCapabilities?.fork != null,
     });
     if (!this.acp && st.supportsRevert && !st.transcriptFallback) {
-      result.rewind = st.running ? cap(true, false, "turn_running") : cap(true);
+      const enoughTurns = st.sessionId && this.engine.hasSession(st.sessionId) && this.engine.getTurns(st.sessionId).length >= 2;
+      result.rewind = st.running ? cap(true, false, "turn_running")
+        : enoughTurns ? cap(true) : cap(true, false, "requires_two_turns");
     }
     if (!this.acp && !st.commands?.length) {
       result.run_command = cap(false);
@@ -1319,12 +1322,13 @@ export class AgyAgentAdapter implements AapHandler {
               const title = this.listTitleFor(id, (!this.acp && serverTitle) || summary?.title?.trim() || serverTitle, summary?.preview);
               const updatedAt = entry.updatedAt ?? summary?.updatedAt;
               const diskDir = findConversationFileAppDataDir(this.geminiDir, id, [listDir, ...this.appDataDirs()]);
-              this.ensureManagedSession(id, {
+              const session = this.ensureManagedSession(id, {
                 appDataDir: summary?.appDataDir ?? diskDir ?? listDir,
                 ...(entry.cwd ?? summary?.cwd ? { cwd: entry.cwd ?? summary?.cwd } : {}),
                 ...(title ? { title } : {}),
                 ...(updatedAt ? { updatedAt } : {}),
               });
+              this.syncNativeMode(session, entry.nativeMode);
               this.listedIds.add(id);
             }
             if (!res?.nextCursor) break;
@@ -1350,6 +1354,12 @@ export class AgyAgentAdapter implements AapHandler {
       if (st?.running) continue;
       this.removeManagedSession(id);
     }
+  }
+
+  private syncNativeMode(st: ManagedSessionState, mode?: AgyPermissionPreset) {
+    if (this.acp || !mode || st.nativeMode === mode) return;
+    st.nativeMode = mode;
+    if (st.allowedModes?.length) this.persistSessionHeader(st);
   }
 
   protected removeManagedSession(sessionId: ID): void {
@@ -2420,8 +2430,10 @@ export class AgyAgentAdapter implements AapHandler {
       }
       this.applySetup(st, loaded);
       const transcriptMeta = await this.readTranscriptMetadataFallback(st).catch(() => null);
-      if (this.acp) this.reconcileCompactionsFromTranscript(st, transcriptMeta, preservedUpdatedAt);
-      await this.restoreModelFromTranscript(st, transcriptMeta?.lastModel);
+      if (this.acp) {
+        this.reconcileCompactionsFromTranscript(st, transcriptMeta, preservedUpdatedAt);
+        await this.restoreModelFromTranscript(st, transcriptMeta?.lastModel);
+      }
       this.engine.updateSession(sessionId, (cur) => ({
         ...cur,
         updated_at: cur.updated_at > preservedUpdatedAt ? cur.updated_at : preservedUpdatedAt,
@@ -2546,7 +2558,7 @@ export class AgyAgentAdapter implements AapHandler {
   protected applySetup(st: ManagedSessionState, res: AgySessionSetupResult): void {
     st.supportsRevert = res.supportsRevert;
     st.mimeTypes = res.mimeTypes;
-    st.nativeMode = res.nativeMode;
+    if (res.nativeMode) st.nativeMode = res.nativeMode;
     st.allowedModes = res.allowedModes;
     if (typeof res.cwd === "string" && res.cwd.trim()) st.cwd = tryCanonicalizeCwd(res.cwd);
 
@@ -2565,7 +2577,7 @@ export class AgyAgentAdapter implements AapHandler {
     // Older builds expose `models` without `configOptions`; synthesize the model picker.
     const hasModelOption = st.configOptions.some((opt) => (opt.configId ?? opt.id) === "model");
     const models = res.models?.availableModels ?? [];
-    this.rememberModelCatalog(models);
+    this.rememberModelCatalog(models, res.models?.defaultModelId ?? res.models?.currentModelId);
     if (!hasModelOption && models.length > 0) {
       st.configOptions = [
         {
@@ -3020,7 +3032,7 @@ export class AgyAgentAdapter implements AapHandler {
     const setup = await this.rpcRequest<AgySessionSetupResult>(
       worker,
       "session/new",
-      { cwd, mcpServers: [] },
+      { cwd, mcpServers: [], ...(!this.acp ? { selections } : {}) },
       ctx.signal,
     );
     const sessionId = typeof setup?.sessionId === "string" && setup.sessionId.trim() ? setup.sessionId.trim() : undefined;
@@ -3035,16 +3047,7 @@ export class AgyAgentAdapter implements AapHandler {
       ...(agentPersona ? { agentPersona } : {}),
       hydrated: true,
     });
-    st.supportsRevert = setup.supportsRevert;
-    st.mimeTypes = setup.mimeTypes;
-    st.nativeMode = setup.nativeMode;
-    st.allowedModes = setup.allowedModes;
-    if (setup.configOptions && setup.configOptions.length > 0) st.configOptions = [...setup.configOptions];
-    if (setup.modes) st.legacyModes = setup.modes;
-    this.rememberModelCatalog(setup.models?.availableModels ?? []);
-    if (setup.availableCommands && setup.availableCommands.length > 0) {
-      st.commands = mapAgyCommands(setup.availableCommands);
-    }
+    this.applySetup(st, setup);
     this.listedIds.add(sessionId);
 
     if (this.acp && (requestedModePreset !== undefined || this.permissionPreset !== "default")) {
@@ -3054,15 +3057,30 @@ export class AgyAgentAdapter implements AapHandler {
     const selectionValues: Record<string, SelectionValue> = {};
     for (const [id, value] of Object.entries(selections)) {
       if (id === "agent" || (id === "mode" && (this.acp || value === "default"))) continue;
+      // The native backend already started on the validated concrete variant.
+      if (!this.acp && (id === "model" || id === "thought_level")) continue;
       selectionValues[id] = value;
     }
-    if (Object.keys(selectionValues).length > 0) {
-      await this.applySelectionMap(st, selectionValues, ctx.signal);
-    }
-
-    if (params.title?.trim()) {
-      if (worker.rpc instanceof NativeRuntime) await worker.rpc.annotate(sessionId, { title: params.title.trim() });
-      else await writeAnnotationPatch(this.geminiDir, appDataDir, sessionId, { title: params.title.trim() });
+    try {
+      if (Object.keys(selectionValues).length > 0) await this.applySelectionMap(st, selectionValues, ctx.signal);
+      if (params.title?.trim()) {
+        if (worker.rpc instanceof NativeRuntime) await worker.rpc.annotate(sessionId, { title: params.title.trim() });
+        else await writeAnnotationPatch(this.geminiDir, appDataDir, sessionId, { title: params.title.trim() });
+      }
+    } catch (error) {
+      if (worker.rpc instanceof NativeRuntime) {
+        // Never remove a conversation another client has already used. An
+        // aborted creation request must not cancel the cleanup itself.
+        try {
+          await worker.rpc.remove(sessionId, AbortSignal.timeout(5000), true);
+          this.deletedIds.add(sessionId);
+        } catch (cleanup) {
+          this.options.onStderr?.("Could not remove empty Antigravity conversation: " + String(cleanup));
+        }
+        worker.openSessions.delete(sessionId);
+        this.removeManagedSession(sessionId);
+      }
+      throw error;
     }
     this.persistSessionHeader(st);
 
@@ -4576,10 +4594,7 @@ export class AgyAgentAdapter implements AapHandler {
         this.archivedIds.delete(id);
         const session = this.ensureManagedSession(id, { appDataDir: _worker.appDataDir, cwd: row.cwd, title: row.title ?? undefined,
           updatedAt: row.updatedAt, createdAt: row.createdAt });
-        if (session.allowedModes?.length && session.nativeMode !== row.nativeMode) {
-          session.nativeMode = row.nativeMode;
-          this.persistSessionHeader(session);
-        }
+        this.syncNativeMode(session, row.nativeMode);
         this.listedIds.add(id);
       }
       return;
