@@ -289,18 +289,30 @@ export interface Sources {
   idleMs?: number;
 }
 
-/** Serialize changes of owner, without serializing running turns across conversations. */
+/** Serialize backend lifecycle transitions without serializing concurrent reads or unrelated sessions. */
 export class Handoff {
   private managed?: Backend;
   private readonly sessions = new Map<string, Owner>();
+  private readonly sessionBarriers = new Map<string, Promise<unknown>>();
   private barrier: Promise<unknown> = Promise.resolve();
+  private readers = 0;
   private timer?: NodeJS.Timeout;
   private closed = false;
   constructor(private readonly sources: Sources) {}
 
   private exclusive<T>(run: () => Promise<T>): Promise<T> {
     const next = this.barrier.then(run, run);
-    this.barrier = next;
+    this.barrier = next.catch(() => {});
+    return next;
+  }
+
+  private perSession<T>(id: string, run: () => Promise<T>): Promise<T> {
+    const prev = this.sessionBarriers.get(id) ?? Promise.resolve();
+    const next = prev.then(run, run);
+    const cleanup = next.catch(() => {}).finally(() => {
+      if (this.sessionBarriers.get(id) === cleanup) this.sessionBarriers.delete(id);
+    });
+    this.sessionBarriers.set(id, cleanup);
     return next;
   }
 
@@ -317,6 +329,7 @@ export class Handoff {
     const server = this.managed;
     if (!server) return true;
     if (server.exited) { this.managed = undefined; return true; }
+    if (this.readers > 0) return false;
     const ours = [...this.sessions].filter(([, state]) => state.backend === server);
     if (ours.some(([, state]) => state.busy || !state.saved?.idle)) return false;
     for (const [id, state] of ours) {
@@ -365,11 +378,18 @@ export class Handoff {
     return this.managed ??= await this.sources.managed();
   }
 
-  inspect<T>(read: (backend: Backend) => Promise<T>) {
-    return this.exclusive(async () => {
-      try { return await read(await this.select()); }
-      finally { this.schedule(); }
+  async inspect<T>(read: (backend: Backend) => Promise<T>): Promise<T> {
+    const backend = await this.exclusive(async () => {
+      const selected = await this.select();
+      this.readers++;
+      this.schedule();
+      return selected;
     });
+    try { return await read(backend); }
+    finally {
+      this.readers--;
+      this.schedule();
+    }
   }
 
   create(start: (backend: Backend) => Promise<string>) {
@@ -386,44 +406,62 @@ export class Handoff {
 
   /** A lease pins active output, approvals and cancellation to the original process. */
   acquire(id: string, signal?: AbortSignal, openHistory = false) {
-    return this.exclusive(async () => {
-      const previous = this.sessions.get(id);
-      const backend = await this.select(id);
-      this.schedule();
-      // Keep the originally projected user boundary stable across appends,
-      // resumption, and writer changes. A fresh load starts a new AAP epoch.
-      const checkOwner = previous && previous.backend.id !== backend.id;
-      const anchor = !openHistory || checkOwner ? previous?.saved.start : undefined;
+    return this.perSession(id, async () => {
+      signal?.throwIfAborted();
+      const { backend, previous, anchor } = await this.exclusive(async () => {
+        signal?.throwIfAborted();
+        const prev = this.sessions.get(id);
+        const selected = await this.select(id);
+        this.readers++;
+        this.schedule();
+        // Keep the originally projected user boundary stable across appends,
+        // resumption, and writer changes. A fresh load starts a new AAP epoch.
+        const checkOwner = prev && prev.backend.id !== selected.id;
+        return {
+          backend: selected,
+          previous: prev,
+          anchor: !openHistory || checkOwner ? prev?.saved.start : undefined,
+        };
+      });
       let reader: StepWindow | undefined;
-      const view = await readView(backend, id, signal, anchor, openHistory ? stream => { reader = stream; } : undefined);
-      const saved = fingerprint(view);
-      if (previous && previous.backend.id !== backend.id) {
-        // A new Sidecar can observe the same live desktop. A different writer
-        // may take over only after the previous backend confirmed idle.
-        const reconnect = previous.backend.kind === "desktop" && backend.kind === "desktop";
-        if ((!reconnect && !previous.saved.idle) || !extendsHistory(previous.saved, saved)) {
-          reader?.close();
-          throw new AapError("busy", "Antigravity histories disagree. Check the original conversation before sending.");
+      try {
+        const view = await readView(backend, id, signal, anchor, openHistory ? stream => { reader = stream; } : undefined);
+        if (this.closed) throw new Error("Antigravity adapter closed");
+        const saved = fingerprint(view);
+        if (previous && previous.backend.id !== backend.id) {
+          // A new Sidecar can observe the same live desktop. A different writer
+          // may take over only after the previous backend confirmed idle.
+          const reconnect = previous.backend.kind === "desktop" && backend.kind === "desktop";
+          if ((!reconnect && !previous.saved.idle) || !extendsHistory(previous.saved, saved)) {
+            throw new AapError("busy", "Antigravity histories disagree. Check the original conversation before sending.");
+          }
         }
+        const current = this.sessions.get(id);
+        const state = current?.backend.id === backend.id ? current : { backend, busy: 0, saved };
+        if (!state.busy) state.saved = saved;
+        this.sessions.set(id, state);
+        state.busy++;
+        let held = true;
+        const observe = (last: RecordView) => {
+          if (held) state.saved = fingerprint(last);
+        };
+        return {
+          backend, view, observe, reader,
+          release: (last?: RecordView) => {
+            if (!held) return;
+            if (last && state.busy === 1) observe(last);
+            held = false;
+            state.busy--;
+            this.schedule();
+          },
+        };
+      } catch (err) {
+        reader?.close();
+        throw err;
+      } finally {
+        this.readers--;
+        this.schedule();
       }
-      const state = previous?.backend.id === backend.id ? previous : { backend, busy: 0, saved };
-      if (!state.busy) state.saved = saved;
-      this.sessions.set(id, state);
-      state.busy++;
-      let held = true;
-      const observe = (last: RecordView) => {
-        if (held) state.saved = fingerprint(last);
-      };
-      return {
-        backend, view, observe, reader,
-        release: (last?: RecordView) => {
-          if (!held) return;
-          if (last && state.busy === 1) observe(last);
-          held = false;
-          state.busy--;
-          this.schedule();
-        },
-      };
     });
   }
 

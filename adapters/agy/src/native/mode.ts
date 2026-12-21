@@ -53,6 +53,16 @@ export async function policyFor(server: Backend, signal?: AbortSignal) {
   catch { signal?.throwIfAborted(); return []; }
 }
 
+export async function readModes(server: Backend, signal?: AbortSignal): Promise<Map<string, AgyPermissionPreset>> {
+  const rows = await server.call("GetAllCascadeTrajectories", {}, signal);
+  const out = new Map<string, AgyPermissionPreset>();
+  for (const [id, row] of Object.entries<Payload>(rows.trajectorySummaries ?? {})) {
+    const mode = nativePreset(row?.annotations?.permissionPreset);
+    if (mode) out.set(id, mode);
+  }
+  return out;
+}
+
 export async function readMode(server: Backend, id: string, signal?: AbortSignal) {
   const rows = await server.call("GetAllCascadeTrajectories", {}, signal);
   const row = rows.trajectorySummaries?.[id];

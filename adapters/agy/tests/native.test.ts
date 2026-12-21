@@ -1866,3 +1866,136 @@ test("native list and child routing come from the agent with an empty local prof
   assert.deepEqual(list.sessions.map(s => [s.id, s.title]), [["parent", "Parent"]]);
   assert.equal(adapter["subagentParentMap"].get("child"), "parent");
 });
+
+test("native load reuses cached models, policy, commands and summary-known modes without rescanning all trajectories", async t => {
+  const dir = await mkdtemp(join(tmpdir(), "aap-perf-cache-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const server = new FakeBackend("managed");
+  server.commands = [{ info: { name: "plan", type: "SLASH_COMMAND_TYPE_SYSTEM" } }];
+  const call = server.call.bind(server);
+  server.call = async (method, body = {}) => {
+    if (method === "GetAllCascadeTrajectories") {
+      server.calls.push(method);
+      return {
+        trajectorySummaries: {
+          s1: { summary: "One", stepCount: 2, annotations: { permissionPreset: "AGENT_PERMISSION_PRESET_AUTO" } },
+          s2: { summary: "Two", stepCount: 2, annotations: { permissionPreset: "AGENT_PERMISSION_PRESET_TURBO" } },
+        },
+      };
+    }
+    if (method === "GetCascadeTrajectory") {
+      server.calls.push(method);
+      const model = body.cascadeId === "s1" ? "MODEL_B" : "MODEL_A";
+      return {
+        trajectory: {
+          trajectoryId: server.track,
+          steps: [
+            { ...prompt, userInput: { ...prompt.userInput, userConfig: { plannerConfig: { planModel: model } } } },
+            response,
+          ],
+        },
+        status: "CASCADE_RUN_STATUS_IDLE",
+      };
+    }
+    return call(method, body);
+  };
+  const adapter = await AgyAgentAdapter.connect({
+    geminiDir: dir,
+    primaryAppDataDir: "antigravity",
+    native: { managed: async () => server, desktop: async () => undefined, desktopRunning: async () => false, idleMs: 0 },
+  });
+  t.after(() => adapter.close());
+
+  await adapter.getSessions({}, {});
+  assert.equal(server.calls.filter(c => c === "GetAllCascadeTrajectories").length, 1);
+
+  const snap1 = await adapter.getSnapshot({ session_id: "s1" }, {});
+  const snap2 = await adapter.getSnapshot({ session_id: "s2" }, {});
+
+  assert.equal(snap1.session.selections.find(s => s.id === "mode")?.value, "auto");
+  assert.equal(snap2.session.selections.find(s => s.id === "mode")?.value, "turbo");
+  assert.equal(snap1.session.selections.find(s => s.id === "model")?.value, "MODEL_B");
+  assert.equal(snap2.session.selections.find(s => s.id === "model")?.value, "MODEL_A");
+  // Opening both sessions must not re-run GetAllCascadeTrajectories or duplicate models/policy probes.
+  assert.equal(server.calls.filter(c => c === "GetAllCascadeTrajectories").length, 1);
+  assert.equal(server.calls.filter(c => c === "GetCascadeModelConfigData").length, 1);
+  assert.equal(server.calls.filter(c => c === "FetchAdminControls").length, 1);
+  // Reloading s2 reuses cached commands for (project, MODEL_A).
+  await adapter.runSessionAction({ session_id: "s2", action_id: "reload" }, {});
+  assert.equal(server.calls.filter(c => c === "GetSlashCommands").length, 2); // once for MODEL_B (s1), once for MODEL_A (s2)
+});
+
+test("Handoff runs concurrent reads and unrelated session acquires in parallel while pinning managed against retirement", async () => {
+  const server = new FakeBackend("managed");
+  server.steps = [prompt, response];
+  const call = server.call.bind(server);
+  let releaseA!: () => void;
+  const gateA = new Promise<void>(resolve => { releaseA = resolve; });
+  let enteredA = false;
+  server.call = async (method, body = {}) => {
+    if (method === "GetCascadeTrajectory" && body.cascadeId === "a") {
+      enteredA = true;
+      await gateA;
+    }
+    return call(method, body);
+  };
+  const handoff = new Handoff({
+    managed: async () => server,
+    desktop: async () => undefined,
+    running: async () => false,
+    idleMs: 15,
+  });
+  try {
+    // 1. A slow inspect() must not block another session's acquire() or let idle retirement close managed.
+    let releaseInspect!: () => void;
+    const inspectGate = new Promise<void>(resolve => { releaseInspect = resolve; });
+    const slowInspect = handoff.inspect(async () => { await inspectGate; return "done"; });
+    await wait(5);
+    const leaseB = await handoff.acquire("b");
+    assert.equal(leaseB.backend, server);
+    leaseB.release(leaseB.view);
+    // Idle timer fires while slowInspect is still running; managed must stay open.
+    await wait(45);
+    assert.equal(server.closed, false);
+
+    // 2. A slow acquire("a") in readView must not block a concurrent acquire("c").
+    const slowAcquireA = handoff.acquire("a");
+    for (let i = 0; i < 50 && !enteredA; i++) await wait(5);
+    assert.equal(enteredA, true);
+    const leaseC = await handoff.acquire("c");
+    assert.equal(leaseC.backend, server);
+    leaseC.release(leaseC.view);
+
+    releaseInspect();
+    assert.equal(await slowInspect, "done");
+    releaseA();
+    const leaseA = await slowAcquireA;
+    leaseA.release(leaseA.view);
+
+    // Once all readers and leases finish, managed retires cleanly.
+    for (let i = 0; i < 100 && !server.closed; i++) await wait(10);
+    assert.equal(server.closed, true);
+  } finally {
+    releaseA?.();
+    await handoff.close();
+  }
+});
+
+test("MediaCache evicts least-recently-used temp files when entry or byte budget is exceeded", async () => {
+  const { existsSync } = await import("node:fs");
+  const { fileURLToPath } = await import("node:url");
+  const { MediaCache } = await import("../src/native/media.js");
+  const cache = new MediaCache(2, 1024);
+  try {
+    const a = cache.store({ mimeType: "image/png", base64Data: Buffer.from("aaaa").toString("base64") })!;
+    const b = cache.store({ mimeType: "image/png", base64Data: Buffer.from("bbbb").toString("base64") })!;
+    // Touch 'a' so 'b' becomes the least-recently-used entry.
+    assert.equal(cache.store({ mimeType: "image/png", base64Data: Buffer.from("aaaa").toString("base64") }), a);
+    const c = cache.store({ mimeType: "image/png", base64Data: Buffer.from("cccc").toString("base64") })!;
+    assert.equal(existsSync(fileURLToPath(a)), true);
+    assert.equal(existsSync(fileURLToPath(b)), false);
+    assert.equal(existsSync(fileURLToPath(c)), true);
+  } finally {
+    cache.close();
+  }
+});

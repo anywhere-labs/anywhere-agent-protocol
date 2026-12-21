@@ -1,7 +1,7 @@
 import { slice, type StepWindow } from "./window.js";
 import { historyPage, type HistoryWindow } from "./pages.js";
 import { setTimeout as wait } from "node:timers/promises";
-import { changeMode, nativePreset, policyFor, readMode } from "./mode.js";
+import { changeMode, nativePreset, policyFor, readModes } from "./mode.js";
 import { isAgyPermissionPreset, type AgyPermissionPreset } from "../store.js";
 import { MediaCache } from "./media.js";
 import { selectCreationModel, selectedModel, setup } from "./models.js";
@@ -31,6 +31,30 @@ import { toolDetails } from "./tools.js";
 const SYNC_DIFF_LIMIT = 4;
 const DIFF_CONCURRENCY = 8;
 const SYNC_CHECKPOINT_LIMIT = 4;
+const MODELS_CACHE_MS = 30_000;
+const POLICY_CACHE_MS = 15_000;
+const COMMANDS_CACHE_MS = 30_000;
+const MODE_CACHE_MS = 10_000;
+
+function awaitSignal<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return promise;
+  if (signal.aborted) return Promise.reject(signal.reason);
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(signal.reason);
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      value => { signal.removeEventListener("abort", onAbort); resolve(value); },
+      err => { signal.removeEventListener("abort", onAbort); reject(err); },
+    );
+  });
+}
+
+function cloneCatalog(catalog: Catalog): Catalog {
+  return {
+    ...catalog,
+    ...(catalog.availableModels ? { availableModels: catalog.availableModels.slice() } : {}),
+  };
+}
 
 async function mapConcurrent<T, R>(
   items: readonly T[],
@@ -242,11 +266,148 @@ export class NativeRuntime {
     return { authenticated: true, label: typeof label === "string" ? label : undefined };
   }
 
-  private async permissionPolicy(backend: Backend, signal?: AbortSignal) {
+  private modelsCache = new WeakMap<Backend, { expires: number; catalog: Catalog }>();
+  private modelsInFlight = new WeakMap<Backend, Promise<Catalog>>();
+  private policyCache = new WeakMap<Backend, { expires: number; allowed: AgyPermissionPreset[] }>();
+  private policyInFlight = new WeakMap<Backend, Promise<AgyPermissionPreset[]>>();
+  private commandsCache = new WeakMap<Backend, Map<string, { expires: number; entries: Map<string, Payload> }>>();
+  private commandsInFlight = new WeakMap<Backend, Map<string, Promise<Map<string, Payload>>>>();
+  private knownModes = new WeakMap<Backend, Map<string, { mode: AgyPermissionPreset; expires: number }>>();
+  private modesInFlight = new WeakMap<Backend, Promise<Map<string, AgyPermissionPreset>>>();
+  private liveSummariesBackend?: Backend;
+
+  private async getModels(server: Backend, signal?: AbortSignal, requireReady = false): Promise<Catalog> {
+    const cached = this.modelsCache.get(server);
+    if (cached && cached.expires > Date.now() && (!requireReady || (cached.catalog.availableModels?.length ?? 0) > 0)) {
+      return cloneCatalog(cached.catalog);
+    }
+    let pending = this.modelsInFlight.get(server);
+    if (!pending) {
+      pending = models(server, this.stop.signal, requireReady).then(catalog => {
+        if ((catalog.availableModels?.length ?? 0) > 0) {
+          this.modelsCache.set(server, { catalog, expires: Date.now() + MODELS_CACHE_MS });
+        }
+        return catalog;
+      }).finally(() => {
+        if (this.modelsInFlight.get(server) === pending) this.modelsInFlight.delete(server);
+      });
+      this.modelsInFlight.set(server, pending);
+    }
+    const resolved = await awaitSignal(pending, signal);
+    if (requireReady && !(resolved.availableModels?.length ?? 0)) {
+      const retry = await models(server, signal, true);
+      if ((retry.availableModels?.length ?? 0) > 0) {
+        this.modelsCache.set(server, { catalog: retry, expires: Date.now() + MODELS_CACHE_MS });
+      }
+      return cloneCatalog(retry);
+    }
+    return cloneCatalog(resolved);
+  }
+
+  private async permissionPolicy(backend: Backend, signal?: AbortSignal, fresh = false) {
+    if (!fresh) {
+      const cached = this.policyCache.get(backend);
+      if (cached && cached.expires > Date.now()) {
+        return cached.allowed.slice();
+      }
+      let pending = this.policyInFlight.get(backend);
+      if (!pending) {
+        pending = policyFor(backend, this.stop.signal).then(allowed => {
+          this.policyCache.set(backend, { allowed, expires: Date.now() + POLICY_CACHE_MS });
+          this.lastPolicy = backend.kind === "managed" && allowed.length ? allowed : undefined;
+          return allowed;
+        }).finally(() => {
+          if (this.policyInFlight.get(backend) === pending) this.policyInFlight.delete(backend);
+        });
+        this.policyInFlight.set(backend, pending);
+      }
+      return (await awaitSignal(pending, signal)).slice();
+    }
     const allowed = await policyFor(backend, signal);
+    this.policyCache.set(backend, { allowed, expires: Date.now() + POLICY_CACHE_MS });
     // Only a managed backend can be retired and reused without a Sidecar.
     this.lastPolicy = backend.kind === "managed" && allowed.length ? allowed : undefined;
     return allowed;
+  }
+
+  private async getCommands(server: Backend, id: string, projectId: string, model?: string, signal?: AbortSignal, fresh = false) {
+    if (!model) return new Map<string, Payload>();
+    const key = `${projectId}\0${model}`;
+    let cache = this.commandsCache.get(server);
+    if (!cache) {
+      cache = new Map();
+      this.commandsCache.set(server, cache);
+    }
+    if (!fresh) {
+      const hit = cache.get(key);
+      if (hit && hit.expires > Date.now()) return hit.entries;
+      let inFlight = this.commandsInFlight.get(server);
+      if (!inFlight) {
+        inFlight = new Map();
+        this.commandsInFlight.set(server, inFlight);
+      }
+      let pending = inFlight.get(key);
+      if (!pending) {
+        const map = inFlight;
+        pending = commands(server, id, projectId, model, this.stop.signal).then(entries => {
+          cache!.set(key, { entries, expires: Date.now() + COMMANDS_CACHE_MS });
+          return entries;
+        }).finally(() => {
+          if (map.get(key) === pending) map.delete(key);
+        });
+        map.set(key, pending);
+      }
+      return awaitSignal(pending, signal);
+    }
+    const entries = await commands(server, id, projectId, model, signal);
+    cache.set(key, { entries, expires: Date.now() + COMMANDS_CACHE_MS });
+    return entries;
+  }
+
+  private setKnownMode(server: Backend | undefined, id: string, mode: AgyPermissionPreset) {
+    if (!server) return;
+    let map = this.knownModes.get(server);
+    if (!map) {
+      map = new Map();
+      this.knownModes.set(server, map);
+    }
+    map.set(id, { mode, expires: Date.now() + MODE_CACHE_MS });
+  }
+
+  private recordModes(server: Backend, items: ReadonlyArray<{ sessionId: string; nativeMode?: AgyPermissionPreset }>) {
+    let map = this.knownModes.get(server);
+    if (!map) {
+      map = new Map();
+      this.knownModes.set(server, map);
+    }
+    const expires = Date.now() + MODE_CACHE_MS;
+    for (const item of items) {
+      if (item.nativeMode) map.set(item.sessionId, { mode: item.nativeMode, expires });
+    }
+  }
+
+  private async resolveMode(server: Backend, id: string, signal?: AbortSignal): Promise<AgyPermissionPreset | undefined> {
+    const hit = this.knownModes.get(server)?.get(id);
+    if (hit && (this.liveSummariesBackend === server || hit.expires > Date.now())) {
+      return hit.mode;
+    }
+    let pending = this.modesInFlight.get(server);
+    if (!pending) {
+      pending = readModes(server, this.stop.signal).then(all => {
+        let map = this.knownModes.get(server);
+        if (!map) {
+          map = new Map();
+          this.knownModes.set(server, map);
+        }
+        const expires = Date.now() + MODE_CACHE_MS;
+        for (const [sid, mode] of all) map.set(sid, { mode, expires });
+        return all;
+      }).finally(() => {
+        if (this.modesInFlight.get(server) === pending) this.modesInFlight.delete(server);
+      });
+      this.modesInFlight.set(server, pending);
+    }
+    return (await awaitSignal(pending, signal)).get(id);
   }
 
   async permissionOptions(signal?: AbortSignal) {
@@ -259,13 +420,16 @@ export class NativeRuntime {
   }
 
   async catalog(signal?: AbortSignal) {
-    return this.handoff.inspect(server => models(server, signal, true));
+    return this.handoff.inspect(server => this.getModels(server, signal, true));
   }
 
   private async list(signal?: AbortSignal) {
-    const { trajectorySummaries = {} } = await this.handoff.inspect(backend =>
-      backend.call("GetAllCascadeTrajectories", {}, signal));
-    return { sessions: this.summaries(trajectorySummaries) };
+    return this.handoff.inspect(async backend => {
+      const { trajectorySummaries = {} } = await backend.call("GetAllCascadeTrajectories", {}, signal);
+      const sessions = this.summaries(trajectorySummaries);
+      this.recordModes(backend, sessions);
+      return { sessions };
+    });
   }
 
   private summaries(rows: Record<string, Payload>, partial = false) {
@@ -307,16 +471,29 @@ export class NativeRuntime {
   private async subscribe(signal: AbortSignal) {
     let delay = 500;
     while (!signal.aborted) {
+      let activeServer: Backend | undefined;
       try {
         const server = await this.handoff.current();
         if (server?.kind === "desktop") {
           for await (const reply of server.stream("JetboxSubscribeToSummaries", {}, signal)) {
             signal.throwIfAborted();
-            this.emit("native/summaries", { sessions: this.summaries(reply.updates ?? {}, true), deletes: reply.deletes ?? [] });
+            activeServer = server;
+            this.liveSummariesBackend = server;
+            const sessions = this.summaries(reply.updates ?? {}, true);
+            this.recordModes(server, sessions);
+            const deletes: string[] = reply.deletes ?? [];
+            if (deletes.length) {
+              const modeMap = this.knownModes.get(server);
+              if (modeMap) for (const deletedId of deletes) modeMap.delete(deletedId);
+            }
+            this.emit("native/summaries", { sessions, deletes });
             delay = 500;
           }
         }
       } catch { signal.throwIfAborted(); }
+      finally {
+        if (activeServer && this.liveSummariesBackend === activeServer) this.liveSummariesBackend = undefined;
+      }
       await wait(delay, undefined, { signal });
       delay = Math.min(delay * 2, 10000);
     }
@@ -326,9 +503,11 @@ export class NativeRuntime {
     let allowedModes: AgyPermissionPreset[] = [];
     let catalog: Catalog = {};
     let availableCommands: ReturnType<typeof commandList> = [];
+    let createdOn: Backend | undefined;
     const id = await this.handoff.create(async server => {
-      catalog = await models(server, signal, true);
-      allowedModes = await this.permissionPolicy(server, signal);
+      createdOn = server;
+      catalog = await this.getModels(server, signal, true);
+      allowedModes = await this.permissionPolicy(server, signal, true);
       if (draft.mode !== undefined && !isAgyPermissionPreset(draft.mode))
         throw new AapError("invalid_argument", "Unknown Antigravity permission preset");
       if (draft.mode && draft.mode !== "default" && !allowedModes.includes(draft.mode))
@@ -343,10 +522,11 @@ export class NativeRuntime {
       if (!cascadeId) throw new Error("Antigravity did not return a conversation ID");
       const meta = await server.call("GetConversationMetadata", { conversationId: cascadeId }, signal);
       if (meta.metadata?.projectId !== projectId) throw new AapError("busy", "Antigravity selected a different project");
-      availableCommands = commandList(await commands(server, cascadeId, projectId, catalog.currentModelId, signal));
+      availableCommands = commandList(await this.getCommands(server, cascadeId, projectId, catalog.currentModelId, signal));
       return cascadeId as string;
     });
     this.session(id).catalog = catalog;
+    this.setKnownMode(createdOn ?? this.handoff.owner(id), id, "default");
     if ((draft.model || draft.thought_level) && catalog.currentModelId) this.draftModels.set(id, catalog.currentModelId);
     return { ...setup(id, catalog), nativeMode: "default" as const, allowedModes, availableCommands, supportsRevert: this.handoff.owner(id)?.supportsRevert !== false };
   }
@@ -551,7 +731,7 @@ export class NativeRuntime {
     state.reader = lease.reader;
     try {
       const [catalog, allowedModes] = await Promise.all([
-        models(lease.backend, signal),
+        this.getModels(lease.backend, signal),
         this.permissionPolicy(lease.backend, signal),
       ]);
       state.catalog = catalog;
@@ -570,8 +750,8 @@ export class NativeRuntime {
         this.draftModels.delete(id);
         if (selected && available(selected)) state.catalog.currentModelId = selected;
       }
-      const commandsTask = commands(lease.backend, id, lease.view.project, state.catalog.currentModelId, signal);
-      const modeTask = allowedModes.length ? readMode(lease.backend, id, signal).catch(() => undefined) : Promise.resolve(undefined);
+      const commandsTask = this.getCommands(lease.backend, id, lease.view.project, state.catalog.currentModelId, signal);
+      const modeTask = allowedModes.length ? this.resolveMode(lease.backend, id, signal).catch(() => undefined) : Promise.resolve(undefined);
       if (replay) {
         state.backfill?.abort();
         state.steps = [];
@@ -607,6 +787,7 @@ export class NativeRuntime {
       if (!lease.view.idle) throw new AapError("busy", "Cannot remove a running conversation");
       if (onlyEmpty && lease.view.steps.length) throw new AapError("busy", "The conversation already has content");
       await lease.backend.call("DeleteCascadeTrajectory", { cascadeId: id }, signal);
+      this.knownModes.get(lease.backend)?.delete(id);
       this.draftModels.delete(id);
       this.handoff.forget(id);
       this.forget(id);
@@ -663,7 +844,10 @@ export class NativeRuntime {
     try {
       if (!lease.view.idle) throw new AapError("busy", "Wait until the conversation is idle");
       this.lastPolicy = undefined;
+      this.policyCache.delete(lease.backend);
       const allowed = await changeMode(lease.backend, id, value, signal);
+      this.policyCache.set(lease.backend, { allowed, expires: Date.now() + POLICY_CACHE_MS });
+      this.setKnownMode(lease.backend, id, value);
       if (lease.backend.kind === "managed") this.lastPolicy = allowed;
       return allowed;
     } finally { lease.release(lease.view); }
@@ -919,7 +1103,7 @@ export class NativeRuntime {
         }
         const lease = await this.handoff.acquire(id, signal);
         try {
-          const availableCommands = commandList(await commands(lease.backend, id, lease.view.project, model, signal));
+          const availableCommands = commandList(await this.getCommands(lease.backend, id, lease.view.project, model, signal, true));
           state.catalog.currentModelId = model;
           this.draftModels.set(id, model);
           this.emit("session/update", { sessionId: id, update: { sessionUpdate: "available_commands_update", availableCommands } });

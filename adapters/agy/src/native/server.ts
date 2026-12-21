@@ -35,7 +35,11 @@ async function processes(name: string, args: string[]) {
   return stdout;
 }
 
-export async function desktopRunning(platform = process.platform, list = processes) {
+const DESKTOP_RUNNING_CACHE_MS = 1500;
+const desktopRunningCache = new Map<NodeJS.Platform, { expires: number; value: boolean }>();
+const desktopRunningInFlight = new Map<NodeJS.Platform, Promise<boolean>>();
+
+async function probeDesktopRunning(platform: NodeJS.Platform, list: typeof processes): Promise<boolean> {
   const win = platform === "win32";
   const columns = platform === "linux" ? ["exe=", "args="] : ["comm="];
   for (const column of columns) {
@@ -50,6 +54,23 @@ export async function desktopRunning(platform = process.platform, list = process
   }
   // Without a process list it is unsafe to open the shared data directory.
   return true;
+}
+
+export async function desktopRunning(platform = process.platform, list = processes) {
+  if (list !== processes) return probeDesktopRunning(platform, list);
+  const cached = desktopRunningCache.get(platform);
+  if (cached && cached.expires > Date.now()) return cached.value;
+  let pending = desktopRunningInFlight.get(platform);
+  if (!pending) {
+    pending = probeDesktopRunning(platform, list).then(value => {
+      desktopRunningCache.set(platform, { value, expires: Date.now() + DESKTOP_RUNNING_CACHE_MS });
+      return value;
+    }).finally(() => {
+      if (desktopRunningInFlight.get(platform) === pending) desktopRunningInFlight.delete(platform);
+    });
+    desktopRunningInFlight.set(platform, pending);
+  }
+  return pending;
 }
 
 export function serverPath() {
