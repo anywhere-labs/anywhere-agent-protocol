@@ -6,6 +6,7 @@ import (
 	"errors"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/coder/websocket"
@@ -17,6 +18,7 @@ const (
 )
 
 type envelope struct {
+	Status  string          `json:"status,omitempty"`
 	Type    string          `json:"type"`
 	Client  string          `json:"client_id"`
 	Stream  string          `json:"stream_id"`
@@ -31,6 +33,9 @@ type envelope struct {
 type stream struct {
 	sendMu            sync.Mutex
 	closed            bool
+	started           bool
+	unanswered        atomic.Int32
+	confirmed         bool // accessed only by the host reader
 	id                string
 	conn              *websocket.Conn
 	partial           []byte
@@ -69,6 +74,7 @@ func (s *stream) forward(host *websocket.Conn, seq uint64, data []byte) error {
 	if s.closed {
 		return invalid
 	}
+	s.started = true
 	e := envelope{Type: "client_message", Client: s.id, Stream: s.id, Seq: seq, Cursor: s.id + "-" + strconv.FormatUint(seq, 10)}
 	if len(data) <= chunkSize {
 		e.Message = data
@@ -85,6 +91,23 @@ func (s *stream) forward(host *websocket.Conn, seq uint64, data []byte) error {
 		}
 	}
 	return nil
+}
+
+// Serialize with forward and stop. Never send a probe before the first
+// client message, during a chunked write or after client_closed.
+func (s *stream) ping(host *websocket.Conn) error {
+	// Keep the host heartbeat responsive even during a large write.
+	if !s.sendMu.TryLock() {
+		return nil
+	}
+	defer s.sendMu.Unlock()
+	if !s.started || s.closed {
+		return nil
+	}
+	if s.unanswered.Add(1) > 3 {
+		return errors.New("three unanswered client pings")
+	}
+	return send(host, envelope{Type: "ping", Client: s.id, Stream: s.id})
 }
 
 var invalid = errors.New("invalid remote control message")

@@ -2,6 +2,7 @@
 
 ## 未发布
 
+- 修复 Codex 桌面桥接空闲约 10 分钟后会话停止刷新、后台服务重启后无法自动重新注册的问题。
 - Codex 分叉对话保留原有消息，子代理的审批和提问只发给所属对话，已跳过的问题不会在分叉中再次弹出。（[#29](https://github.com/anywhere-labs/anywhere-agent-protocol/pull/29)）
 
 - Claude Code 新对话会沿用本机和项目的模型与思考设置，同时更改多项设置时会先检查所有选项。回退对话需要至少保留一轮，无法回退时不会先改动文件。（[#27](https://github.com/anywhere-labs/anywhere-agent-protocol/pull/27)）

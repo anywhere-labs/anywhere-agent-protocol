@@ -36,7 +36,7 @@ import (
 	"github.com/coder/websocket"
 )
 
-const bridgeVersion = "0.2.0"
+const bridgeVersion = "0.2.1"
 
 func secret() string { return rand.Text() + rand.Text() }
 
@@ -373,7 +373,13 @@ func (b *bridge) register(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if r.URL.Path == control+"/refresh" {
-		if b.installation == "" || body.Server != b.serverID || hmac.Equal([]byte(bearer), []byte(b.token)) {
+		// Only the service identity survives a restart. A missing enrollment
+		// tells Codex to enroll again instead of retrying a forbidden refresh.
+		if b.installation == "" && body.Server == b.serverID {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		if body.Server != b.serverID || hmac.Equal([]byte(bearer), []byte(b.token)) {
 			w.WriteHeader(403)
 			return
 		}
@@ -406,6 +412,17 @@ func (b *bridge) heartbeat(ctx context.Context, c *websocket.Conn) {
 			if err != nil {
 				c.CloseNow()
 				return
+			}
+			// WebSocket pongs only confirm the host. Codex expires each
+			// logical client separately after ten minutes of inactivity.
+			b.mu.Lock()
+			client, host := b.client, b.host
+			b.mu.Unlock()
+			if host == c && client != nil {
+				if err := client.ping(c); err != nil {
+					b.logf("stream keepalive failed: %v", err)
+					b.detach(c, client)
+				}
 			}
 		}
 	}
@@ -465,6 +482,19 @@ func (b *bridge) serveHost(w http.ResponseWriter, r *http.Request) {
 		client := b.client
 		b.mu.Unlock()
 		if client != nil && e.Client == client.id && e.Stream == client.id {
+			if e.Type == "pong" {
+				if e.Status == "unknown" {
+					b.logf("Codex client expired; resetting adapter")
+					b.detach(c, client)
+				} else if e.Status == "active" {
+					client.unanswered.Store(0)
+					if !client.confirmed {
+						client.confirmed = true
+						b.logf("remote_control client keepalive confirmed")
+					}
+				}
+				continue
+			}
 			if err := client.deliver(e); err != nil {
 				b.detach(c, client)
 			}
