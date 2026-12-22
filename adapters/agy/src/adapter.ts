@@ -91,6 +91,7 @@ import {
   hasTranscriptFileSync,
   inferSessionAppDataDir,
   isAgyPermissionPreset,
+  isSubagentTrajectorySync,
   readAgySettingsPresetSync,
   readAnnotationSync,
   readBrainDocumentSlot,
@@ -1326,6 +1327,11 @@ export class AgyAgentAdapter implements AapHandler {
       if (summary.archived) this.archivedIds.add(id);
       if (this.archivedIds.has(id)) continue;
       if (!summary.title && !hasSessionContentSync(this.geminiDir, [summary.appDataDir], id)) continue;
+      // A listing that answers for this directory leaves subagent runs out instead of flagging them as children.
+      if (!summary.title && isSubagentTrajectorySync(this.geminiDir, [summary.appDataDir], id)) {
+        this.childIds.add(id);
+        continue;
+      }
       if (!this.acp && listed.has(summary.appDataDir)) continue;
       seen.add(id);
       this.listedIds.add(id);
