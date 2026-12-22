@@ -215,6 +215,7 @@ export interface AcpSessionListEntry {
   summary?: string | null;
   createdAt?: string;
   updatedAt?: string;
+  _meta?: Record<string, unknown> | null;
 }
 
 export interface AcpSessionSetupResult {
