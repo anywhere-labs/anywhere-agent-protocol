@@ -758,6 +758,106 @@ describe("AgyAgentAdapter — untitled conversations and placeholders", () => {
       "a conversation file with nothing to replay opens empty, so it is not listed",
     );
   });
+
+  it("keeps a subagent run the listing left out of the sidebar, while an untitled conversation is still discovered", async () => {
+    const { adapter, geminiDir, fake } = await setup();
+    const appDir = "antigravity-cli";
+    const parent = "cccccccc-dddd-eeee-ffff-000000000000";
+    const subagent = "dddddddd-eeee-ffff-0000-111111111111";
+    const untitled = "eeeeeeee-ffff-0000-1111-222222222222";
+    const convDir = path.join(geminiDir, appDir, "conversations");
+    mkdirSync(convDir, { recursive: true });
+    for (const id of [parent, subagent, untitled]) writeFileSync(path.join(convDir, `${id}.db`), "");
+    const writeTranscript = (id: string, steps: Array<Record<string, unknown>>): void => {
+      const logs = path.join(geminiDir, appDir, "brain", id, ".system_generated", "logs");
+      mkdirSync(logs, { recursive: true });
+      writeFileSync(path.join(logs, "transcript.jsonl"), `${steps.map((step) => JSON.stringify(step)).join("\n")}\n`);
+    };
+    // A subagent run opens with the task its parent injected and never hears from the user.
+    writeTranscript(subagent, [
+      {
+        step_index: 0,
+        source: "SYSTEM",
+        type: "SYSTEM_MESSAGE",
+        status: "DONE",
+        created_at: "2026-12-15T08:58:37Z",
+        content: "The following is a <SYSTEM_MESSAGE> not actually sent by the user.",
+      },
+      {
+        step_index: 1,
+        source: "MODEL",
+        type: "PLANNER_RESPONSE",
+        status: "DONE",
+        created_at: "2026-12-15T08:58:37Z",
+        model: "gemini-4-hydrogen-tiered-high",
+      },
+    ]);
+    // The listing omitted this conversation as well, but the user started it.
+    writeTranscript(untitled, [
+      {
+        step_index: 0,
+        source: "USER_EXPLICIT",
+        type: "USER_INPUT",
+        status: "DONE",
+        created_at: "2026-12-15T09:00:00Z",
+        content: "<USER_REQUEST>\n看看 code 里有什么\n</USER_REQUEST>",
+      },
+      {
+        step_index: 1,
+        source: "MODEL",
+        type: "PLANNER_RESPONSE",
+        status: "DONE",
+        created_at: "2026-12-15T09:00:01Z",
+        model: "gemini-4-hydrogen-tiered-high",
+      },
+    ]);
+    fake.primary().sessionListEntries = [{ sessionId: parent, title: "Parent conversation" }];
+
+    const listed = await adapter.getSessions({}, ctx);
+    const ids = listed.sessions.map((item) => item.id);
+    assert.equal(ids.includes(subagent), false, "a subagent run belongs to its parent, it is not a top-level session");
+    assert.equal(ids.includes(untitled), true, "an untitled conversation the user started is still discovered");
+    assert.equal(listed.sessions.find((item) => item.id === parent)?.title, "Parent conversation");
+  });
+
+  it("keeps listing a conversation that opens with a system step and later carries a user message", async () => {
+    const { adapter, geminiDir } = await setup();
+    const id = "ffffffff-0000-1111-2222-333333333333";
+    const convDir = path.join(geminiDir, "antigravity", "conversations");
+    mkdirSync(convDir, { recursive: true });
+    writeFileSync(path.join(convDir, `${id}.db`), "");
+    const logs = path.join(geminiDir, "antigravity", "brain", id, ".system_generated", "logs");
+    mkdirSync(logs, { recursive: true });
+    writeFileSync(
+      path.join(logs, "transcript.jsonl"),
+      `${[
+        { step_index: 0, source: "SYSTEM", type: "SYSTEM_MESSAGE", status: "DONE", content: "Resumed from an earlier checkpoint." },
+        { step_index: 1, source: "USER_EXPLICIT", type: "USER_INPUT", status: "DONE", content: "<USER_REQUEST>\n继续\n</USER_REQUEST>" },
+      ]
+        .map((step) => JSON.stringify(step))
+        .join("\n")}\n`,
+    );
+
+    const listed = await adapter.getSessions({}, ctx);
+    assert.equal(listed.sessions.some((item) => item.id === id), true);
+  });
+
+  it("lists a conversation whose first step is too long to inspect instead of guessing that it is a subagent run", async () => {
+    const { adapter, geminiDir } = await setup();
+    const id = "01234567-89ab-cdef-0123-456789abcdef";
+    const convDir = path.join(geminiDir, "antigravity-cli", "conversations");
+    mkdirSync(convDir, { recursive: true });
+    writeFileSync(path.join(convDir, `${id}.db`), "");
+    const logs = path.join(geminiDir, "antigravity-cli", "brain", id, ".system_generated", "logs");
+    mkdirSync(logs, { recursive: true });
+    writeFileSync(
+      path.join(logs, "transcript.jsonl"),
+      `${JSON.stringify({ step_index: 0, source: "SYSTEM", type: "SYSTEM_MESSAGE", status: "DONE", content: "x".repeat(300_000) })}\n`,
+    );
+
+    const listed = await adapter.getSessions({}, ctx);
+    assert.equal(listed.sessions.some((item) => item.id === id), true);
+  });
 });
 
 describe("AgyAgentAdapter — conversations with no summary time", () => {

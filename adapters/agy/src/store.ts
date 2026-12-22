@@ -1,4 +1,4 @@
-import { existsSync, readdirSync, readFileSync, statSync, watch, type FSWatcher } from "node:fs";
+import { closeSync, existsSync, openSync, readdirSync, readFileSync, readSync, statSync, watch, type FSWatcher } from "node:fs";
 import * as fs from "node:fs/promises";
 import os from "node:os";
 import * as path from "node:path";
@@ -328,6 +328,47 @@ export function hasSessionContentSync(
       if (readdirSync(path.join(brain, ".system_generated", "tasks")).length > 0) return true;
     } catch {
       // no tasks
+    }
+  }
+  return false;
+}
+
+/** How much of `transcript.jsonl` is read to tell a subagent run from a conversation. */
+const SUBAGENT_PROBE_BYTES = 256 * 1024;
+
+/**
+ * Whether an untitled conversation file is a subagent run rather than a conversation of the user's.
+ * Antigravity stores every subagent a conversation spawns as a conversation file of its own, without a title
+ * annotation or a workspace, and its `session/list` leaves these out instead of reporting them as children.
+ * Such a trajectory opens with the task the parent injected as a `SYSTEM` step and never carries a user message,
+ * so the offline discovery pass must not surface it as a top-level "Untitled session". Only the head of the
+ * transcript is read; whatever it cannot decide counts as a conversation.
+ */
+export function isSubagentTrajectorySync(
+  geminiDir: string,
+  appDataDirs: string | readonly string[],
+  sessionId: string,
+): boolean {
+  const dirs = typeof appDataDirs === "string" ? [appDataDirs] : appDataDirs;
+  const brains = [path.join(geminiDir, "brain", sessionId), ...dirs.map((dir) => path.join(geminiDir, dir, "brain", sessionId))];
+  for (const brain of brains) {
+    let fd: number | undefined;
+    try {
+      fd = openSync(path.join(brain, ".system_generated", "logs", "transcript.jsonl"), "r");
+    } catch {
+      continue; // no transcript under this layout
+    }
+    try {
+      const buffer = Buffer.alloc(SUBAGENT_PROBE_BYTES);
+      const head = buffer.subarray(0, readSync(fd, buffer, 0, buffer.length, 0)).toString("utf8").replace(/^\s+/u, "");
+      const endOfFirstStep = head.indexOf("\n");
+      if (endOfFirstStep < 0) return false;
+      const first = JSON.parse(head.slice(0, endOfFirstStep).trim()) as TranscriptStep;
+      return first.source === "SYSTEM" && !head.includes('"USER_INPUT"');
+    } catch {
+      return false;
+    } finally {
+      closeSync(fd);
     }
   }
   return false;
