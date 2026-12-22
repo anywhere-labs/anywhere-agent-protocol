@@ -211,6 +211,8 @@ export class FakeAgy {
   readonly peers: FakeAgyPeer[] = [];
   readonly spawnedArgs: string[][] = [];
 
+  constructor(private readonly onPeer?: (peer: FakeAgyPeer) => void) {}
+
   /** Adapter `spawner` implementation: one in-memory JSON-RPC worker per app data dir. */
   readonly spawner = (params: {
     appDataDir: string;
@@ -221,6 +223,7 @@ export class FakeAgy {
     const fromAdapter = new PassThrough();
     this.peers.push(new FakeAgyPeer(params.appDataDir, toAdapter, fromAdapter));
     this.spawnedArgs.push([...params.args]);
+    this.onPeer?.(this.peers[this.peers.length - 1]!);
     return new AgyJsonRpcConnection(toAdapter, fromAdapter);
   };
 

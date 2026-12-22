@@ -2,6 +2,8 @@
 
 ## 未发布
 
+- Antigravity 新建对话页会显示 Antigravity 实际提供的全部斜杠命令和个人技能，不再只列出内置命令；已有对话在命令列表返回前也不会先显示一份默认命令，重启后会沿用上次的真实列表。（[#38](https://github.com/anywhere-labs/anywhere-agent-protocol/pull/38)）
+
 - Codex 分叉对话保留原有消息，子代理的审批和提问只发给所属对话，已跳过的问题不会在分叉中再次弹出。（[#29](https://github.com/anywhere-labs/anywhere-agent-protocol/pull/29)）
 
 - Claude Code 新对话会沿用本机和项目的模型与思考设置，同时更改多项设置时会先检查所有选项。回退对话需要至少保留一轮，无法回退时不会先改动文件。（[#27](https://github.com/anywhere-labs/anywhere-agent-protocol/pull/27)）

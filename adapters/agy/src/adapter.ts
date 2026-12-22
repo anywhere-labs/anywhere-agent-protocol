@@ -147,6 +147,14 @@ import {
  */
 const CATALOG_PROBE_APP_DATA_DIR = "antigravity-catalog-probe";
 
+/**
+ * `agy acp` usually pushes `available_commands_update` right after `session/new` instead of putting the
+ * command list in the response. The probe waits this long for that first update before falling back.
+ */
+const COMMAND_PROBE_SETTLE_MS = 1_000;
+/** Don't restart the throwaway worker on every inspect when the backend never reports commands. */
+const COMMAND_PROBE_RETRY_MS = 30_000;
+
 /** The first line of a conversation's preview, as a title candidate (Antigravity caps previews itself). */
 function previewTitle(preview: string | undefined): string | undefined {
   const line = preview?.split("\n").map((part) => part.trim()).find(Boolean);
@@ -547,6 +555,15 @@ export class AgyAgentAdapter implements AapHandler {
   protected catalogModels: { at: number; families: AgyModelFamily[] } | null = null;
   protected catalogAgents: { at: number; agents: AgyCustomAgentEntry[] } | null = null;
   protected catalogProbeInflight: Promise<AgyModelFamily[] | undefined> | null = null;
+  /**
+   * Command list the backend actually reported (session setup, `available_commands_update`, or the
+   * catalog probe). Pre-session `inspectContext` and new sessions reuse it instead of static defaults.
+   */
+  protected observedCommands: Command[] = [];
+  private observedCommandsAt: number | null = null;
+  private commandsProbeAttemptedAt: number | null = null;
+  private probeCommands: Command[] | null = null;
+  private probeCommandsWaiter: (() => void) | null = null;
   /** Cross-restart copy of the last known model catalog, so the first inspect after a restart needs no probe. */
   private readonly catalogCacheFile: string;
   protected refreshing: Promise<void> | null = null;
@@ -923,6 +940,8 @@ export class AgyAgentAdapter implements AapHandler {
         families?: unknown;
         agentsAt?: unknown;
         agents?: unknown;
+        commandsAt?: unknown;
+        commands?: unknown;
       };
       const fresh = (value: unknown) => {
         if (typeof value !== "string") return undefined;
@@ -939,13 +958,18 @@ export class AgyAgentAdapter implements AapHandler {
       if (agentsAt !== undefined && Array.isArray(raw.agents)) {
         this.catalogAgents = { at: agentsAt, agents: raw.agents as AgyCustomAgentEntry[] };
       }
+      const commandsAt = fresh(raw.commandsAt);
+      if (commandsAt !== undefined && Array.isArray(raw.commands) && raw.commands.length > 0) {
+        this.observedCommands = raw.commands as Command[];
+        this.observedCommandsAt = commandsAt;
+      }
     } catch {
       // no cache yet (or unreadable): the probe will fill it
     }
   }
 
   private persistCatalogCache(): void {
-    if (!this.catalogModels && !this.catalogAgents) return;
+    if (!this.catalogModels && !this.catalogAgents && this.observedCommands.length === 0) return;
     try {
       writeFileSync(
         this.catalogCacheFile,
@@ -956,10 +980,69 @@ export class AgyAgentAdapter implements AapHandler {
           ...(this.catalogAgents
             ? { agentsAt: new Date(this.catalogAgents.at).toISOString(), agents: this.catalogAgents.agents }
             : {}),
+          ...(this.observedCommands.length > 0
+            ? {
+                commandsAt: new Date(this.observedCommandsAt ?? Date.now()).toISOString(),
+                commands: this.observedCommands,
+              }
+            : {}),
         }),
       );
     } catch {
       // best effort: a read-only temp dir must not break inspectContext
+    }
+  }
+
+  /** Remember a real command catalog reported by `agy`; it is the only source for pre-session commands. */
+  protected rememberObservedCommands(commands: readonly Command[]): void {
+    if (commands.length === 0) return;
+    this.observedCommands = [...commands];
+    this.observedCommandsAt = Date.now();
+    // Persist alongside the model catalog so the first new-conversation screen after a connector
+    // restart can show personal skills without waiting for another probe or session.
+    if (this.acp) this.persistCatalogCache();
+  }
+
+  private captureProbeCommands(raw: unknown): void {
+    if (!Array.isArray(raw) || raw.length === 0) return;
+    const commands = mapAgyCommands(raw as AgyAvailableCommand[]);
+    if (commands.length === 0) return;
+    this.probeCommands = commands;
+    this.rememberObservedCommands(commands);
+    const waiter = this.probeCommandsWaiter;
+    this.probeCommandsWaiter = null;
+    waiter?.();
+  }
+
+  private waitForProbeCommands(timeoutMs: number): Promise<void> {
+    if (this.probeCommands) return Promise.resolve();
+    return new Promise((resolve) => {
+      let timer: NodeJS.Timeout | undefined;
+      const finish = () => {
+        if (timer) clearTimeout(timer);
+        if (this.probeCommandsWaiter === finish) this.probeCommandsWaiter = null;
+        resolve();
+      };
+      this.probeCommandsWaiter = finish;
+      timer = setTimeout(finish, timeoutMs);
+      timer.unref?.();
+    });
+  }
+
+  /**
+   * `agy acp` only reports personal skills after a session exists (its `session/new` probe for the
+   * model catalog opens one). Run that probe once before answering a pre-session inspect so the new
+   * conversation menu can show real commands instead of the static fallback.
+   */
+  private async ensureObservedCommands(signal?: AbortSignal): Promise<void> {
+    if (!this.acp || this.observedCommands.length > 0) return;
+    const now = Date.now();
+    if (this.commandsProbeAttemptedAt !== null && now - this.commandsProbeAttemptedAt < COMMAND_PROBE_RETRY_MS) return;
+    this.commandsProbeAttemptedAt = now;
+    try {
+      await awaitWithAbort(this.probeCatalogModels(), signal);
+    } catch (err) {
+      if (err instanceof AapError && err.code === "cancelled") throw err;
     }
   }
 
@@ -987,6 +1070,7 @@ export class AgyAgentAdapter implements AapHandler {
       return undefined;
     }
     let worker: AgyWorkerInstance | null = null;
+    this.probeCommands = null;
     try {
       worker = await this.pool.ensureWorker(CATALOG_PROBE_APP_DATA_DIR);
       const setup = await worker.rpc.request<AgySessionSetupResult>(
@@ -996,6 +1080,16 @@ export class AgyAgentAdapter implements AapHandler {
       );
       const sessionId =
         typeof setup?.sessionId === "string" && setup.sessionId.trim() ? setup.sessionId.trim() : undefined;
+      const setupCommands = setup?.availableCommands?.length ? mapAgyCommands(setup.availableCommands) : null;
+      if (setupCommands) this.rememberObservedCommands(setupCommands);
+      // `agy acp` may send the command list as a session/update notification after session/new, or
+      // not include it in the response at all; wait briefly for it before closing the probe session.
+      let commands = setupCommands ?? this.probeCommands;
+      if (!commands) {
+        await this.waitForProbeCommands(COMMAND_PROBE_SETTLE_MS);
+        commands = this.probeCommands;
+      }
+      if (commands?.length) this.rememberObservedCommands(commands);
       if (sessionId) {
         await worker.rpc.request("session/close", { sessionId }, AbortSignal.timeout(5_000)).catch(() => undefined);
       }
@@ -1005,6 +1099,7 @@ export class AgyAgentAdapter implements AapHandler {
     } catch {
       return undefined;
     } finally {
+      this.probeCommandsWaiter = null;
       await worker?.rpc.close().catch(() => undefined);
     }
   }
@@ -1087,7 +1182,7 @@ export class AgyAgentAdapter implements AapHandler {
       updated_at: updatedAt,
       capabilities: this.buildSessionCapabilities(st),
       selections: this.liveSelections(st),
-      commands: st.commands.length > 0 ? st.commands : (this.acp ? [...DEFAULT_AGY_COMMANDS] : []),
+      commands: st.commands.length > 0 ? st.commands : [...this.observedCommands],
       actions: this.buildSessionActions(st),
       ext: {
         "agy/app_data_dir": st.appDataDir,
@@ -1157,7 +1252,7 @@ export class AgyAgentAdapter implements AapHandler {
       activePrompts: new Set(),
       configOptions: [],
       legacyModes: null,
-      commands: (this.acp ? [...DEFAULT_AGY_COMMANDS] : []),
+      commands: this.acp ? [...this.observedCommands] : [],
       activeTurn: null,
       subagentTurns: new Map(),
       lazyBrainSlots: new Map(),
@@ -1743,6 +1838,7 @@ export class AgyAgentAdapter implements AapHandler {
           ? (raw.availableCommands as AgyAvailableCommand[])
           : [];
         st.commands = !commands.length && !this.acp ? [] : mapAgyCommands(commands);
+        if (commands.length > 0) this.rememberObservedCommands(st.commands);
         this.persistSessionHeader(st);
         break;
       }
@@ -2602,6 +2698,7 @@ export class AgyAgentAdapter implements AapHandler {
     if (res.modes) st.legacyModes = res.modes;
     if (res.availableCommands && res.availableCommands.length > 0) {
       st.commands = mapAgyCommands(res.availableCommands);
+      this.rememberObservedCommands(st.commands);
     } else if (!this.acp) st.commands = [];
 
     // Older builds expose `models` without `configOptions`; synthesize the model picker.
@@ -2939,6 +3036,7 @@ export class AgyAgentAdapter implements AapHandler {
     const capabilities = this.buildSessionCapabilities({ running: false });
     if (this.desktopBlocked) capabilities.send = cap(true, false, "desktop_unavailable");
     const catalog = await this.loadCatalog(ctx.signal);
+    if (this.acp) await this.ensureObservedCommands(ctx.signal);
     const cwd = tryCanonicalizeCwd(params.cwd ?? this.defaultCwd);
     const defaultPreset = this.currentPermissionPreset(true);
     const draft = params.draft_selections ?? {};
@@ -2956,7 +3054,9 @@ export class AgyAgentAdapter implements AapHandler {
       cwd,
       capabilities,
       selections,
-      commands: (this.acp ? [...DEFAULT_AGY_COMMANDS] : []),
+      // Real commands learned from the catalog probe / session updates; the static list is only a
+      // fallback for when the backend never reported any (e.g. the probe failed).
+      commands: (this.acp ? (this.observedCommands.length > 0 ? [...this.observedCommands] : [...DEFAULT_AGY_COMMANDS]) : []),
     };
   }
 
@@ -4512,7 +4612,9 @@ export class AgyAgentAdapter implements AapHandler {
     if (st.running) {
       throw new AapError("busy", "A turn is running; wait for it to finish before running a command");
     }
-    const definitions = st.commands.length > 0 ? st.commands : (this.acp ? [...DEFAULT_AGY_COMMANDS] : []);
+    const definitions = st.commands.length > 0
+      ? st.commands
+      : (this.observedCommands.length > 0 ? this.observedCommands : (this.acp ? [...DEFAULT_AGY_COMMANDS] : []));
     const command = definitions.find((c) => c.id === params.command_id || c.name === params.command_id);
     if (!command) {
       throw new AapError(
@@ -4740,7 +4842,14 @@ export class AgyAgentAdapter implements AapHandler {
       }
 
       const st = this.managedSessions.get(sid);
-      if (st) this.applyUpdateToTarget(st, update, undefined);
+      if (st) {
+        this.applyUpdateToTarget(st, update, undefined);
+        return;
+      }
+      // The throwaway catalog probe has no managed session; capture its command broadcast here.
+      if (_worker.appDataDir === CATALOG_PROBE_APP_DATA_DIR && update.sessionUpdate === "available_commands_update") {
+        this.captureProbeCommands((update as unknown as Record<string, unknown>).availableCommands);
+      }
       return;
     }
 
