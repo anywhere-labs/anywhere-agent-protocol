@@ -1122,7 +1122,7 @@ export class AgyAgentAdapter implements AapHandler {
           changed = true;
         }
       }
-      if (!existing.hydrated && meta.cwd && tryCanonicalizeCwd(meta.cwd) !== existing.cwd) {
+      if ((!existing.hydrated || existing.cwd === this.defaultCwd) && meta.cwd && tryCanonicalizeCwd(meta.cwd) !== existing.cwd) {
         existing.cwd = tryCanonicalizeCwd(meta.cwd);
         changed = true;
       }
@@ -1198,6 +1198,7 @@ export class AgyAgentAdapter implements AapHandler {
           : cur.updated_at;
       return {
         ...cur,
+        cwd: st.cwd,
         title: st.title,
         status: status ?? cur.status,
         updated_at: nextUpdatedAt,

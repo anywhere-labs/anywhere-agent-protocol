@@ -2051,3 +2051,75 @@ it("offline transcript replay preserves image-only prompts, failed commands and 
   assert.ok(command?.type === "tool" && command.status === "failed");
   assert.deepEqual(command.output, { output: "out", exit_code: 1, error: "failed" });
 });
+
+describe("Antigravity session cwd synchronization", () => {
+  it("propagates updated cwd through persistSessionHeader when a session initially fell back to defaultCwd", async () => {
+    const { adapter, fake, cwd } = await setup();
+    const realProjectDir = path.join(path.dirname(cwd), "real-project");
+    mkdirSync(realProjectDir, { recursive: true });
+    const canonicalProjectDir = realpathSync(realProjectDir);
+    const id = "cwd-late-bind";
+
+    let listCwd: string | undefined;
+    fake.primary().on("session/list", () => ({
+      sessions: [
+        {
+          sessionId: id,
+          title: "Late cwd",
+          stepCount: 2,
+          ...(listCwd ? { cwd: listCwd } : {}),
+          updatedAt: "2026-12-22T10:00:00.000Z",
+        },
+      ],
+    }));
+
+    const initial = await adapter.getSessions({}, ctx);
+    const first = initial.sessions.find((s) => s.id === id);
+    assert.ok(first, "session should be listed");
+    assert.equal(first.cwd, realpathSync(cwd));
+
+    listCwd = realProjectDir;
+    const refreshed = await adapter.getSessions({}, ctx);
+    const after = refreshed.sessions.find((s) => s.id === id);
+    assert.ok(after, "session should remain listed");
+    assert.equal(after.cwd, canonicalProjectDir);
+  });
+
+  it("corrects cwd for a hydrated session stuck on defaultCwd without overwriting a hydrated non-default cwd", async () => {
+    const { adapter, fake, cwd } = await setup();
+    const projectA = path.join(path.dirname(cwd), "project-a");
+    const projectB = path.join(path.dirname(cwd), "project-b");
+    mkdirSync(projectA, { recursive: true });
+    mkdirSync(projectB, { recursive: true });
+    const canonicalA = realpathSync(projectA);
+    const canonicalB = realpathSync(projectB);
+
+    const fallbackId = "hydrated-default";
+    const pinnedId = "hydrated-real";
+    const listMap = new Map<string, string | undefined>([
+      [fallbackId, undefined],
+      [pinnedId, projectA],
+    ]);
+    fake.primary().on("session/list", () => ({
+      sessions: [...listMap.entries()].map(([sessionId, entryCwd]) => ({
+        sessionId,
+        title: sessionId,
+        stepCount: 1,
+        ...(entryCwd ? { cwd: entryCwd } : {}),
+        updatedAt: "2026-12-22T10:00:00.000Z",
+      })),
+    }));
+    fake.primary().on("session/load", () => ({}));
+
+    await adapter.getSessions({}, ctx);
+    await adapter.getSnapshot({ session_id: fallbackId }, ctx);
+    await adapter.getSnapshot({ session_id: pinnedId }, ctx);
+
+    listMap.set(fallbackId, projectB);
+    listMap.set(pinnedId, projectB);
+
+    const refreshed = await adapter.getSessions({}, ctx);
+    assert.equal(refreshed.sessions.find((s) => s.id === fallbackId)?.cwd, canonicalB);
+    assert.equal(refreshed.sessions.find((s) => s.id === pinnedId)?.cwd, canonicalA);
+  });
+});
