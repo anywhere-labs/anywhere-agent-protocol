@@ -2,6 +2,7 @@
 
 ## 未发布
 
+- ACP 适配器支持 agent 在会话列表里把项目根目录报成工作目录、并在 `_meta` 里给出实际运行的工作目录：宿主可以按项目分组展示会话，agent 请求读取的相对路径按实际工作目录解析，`_meta` 的内容也会随会话提供给宿主。（[#41](https://github.com/anywhere-labs/anywhere-agent-protocol/pull/41)）
 - Codex 分叉对话保留原有消息，子代理的审批和提问只发给所属对话，已跳过的问题不会在分叉中再次弹出。（[#29](https://github.com/anywhere-labs/anywhere-agent-protocol/pull/29)）
 
 - Claude Code 新对话会沿用本机和项目的模型与思考设置，同时更改多项设置时会先检查所有选项。回退对话需要至少保留一轮，无法回退时不会先改动文件。（[#27](https://github.com/anywhere-labs/anywhere-agent-protocol/pull/27)）

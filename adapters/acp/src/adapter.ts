@@ -50,6 +50,7 @@ import type {
   AcpImplementationInfo,
   AcpRequestPermissionParams,
   AcpSessionConfigOption,
+  AcpSessionListEntry,
   AcpSessionModeState,
   AcpSessionModelState,
   AcpSessionSetupResult,
@@ -338,6 +339,16 @@ function sameCwd(a: string, b: string): boolean {
   return na === nb;
 }
 
+/**
+ * The directory the agent process really runs in for a listed session. An agent that names a project
+ * root as `cwd`, so that clients group its sessions by project, reports the workspace behind it in
+ * `_meta.nativeCwd` (the ZCode bridge spells it `zcode/nativeCwd`). Without it the listed `cwd` is both.
+ */
+function nativeCwdForSessionEntry(entry: AcpSessionListEntry): string | undefined {
+  const metaCwd = entry._meta?.nativeCwd ?? entry._meta?.["zcode/nativeCwd"];
+  return typeof metaCwd === "string" && metaCwd ? metaCwd : entry.cwd;
+}
+
 function decodeTerminalOutput(output: { data?: string; text?: string } | string | undefined): string | undefined {
   if (typeof output === "string") return output;
   if (!output || typeof output !== "object") return undefined;
@@ -621,17 +632,26 @@ export class AcpAgentAdapter implements AapHandler {
 
   private ensureManagedSession(
     sessionId: ID,
-    meta: { cwd?: string; nativeCwd?: string; title?: string; createdAt?: string; updatedAt?: string; hydrated?: boolean },
+    meta: {
+      cwd?: string;
+      nativeCwd?: string;
+      title?: string;
+      createdAt?: string;
+      updatedAt?: string;
+      hydrated?: boolean;
+      ext?: Record<string, unknown>;
+    },
   ): ManagedSessionState {
     let st = this.managedSessions.get(sessionId);
     const now = new Date().toISOString();
-    const rawCwd = meta.nativeCwd ?? meta.cwd;
+    const rawCwd = meta.cwd ?? meta.nativeCwd;
+    const rawNativeCwd = meta.nativeCwd ?? meta.cwd;
     if (!st) {
       st = {
         sessionId,
         cwd: rawCwd ? tryCanonicalizeCwd(rawCwd) : this.defaultCwd,
-        ...(rawCwd ? { nativeCwd: rawCwd } : {}),
-        cwdKnown: Boolean(rawCwd),
+        ...(rawNativeCwd ? { nativeCwd: rawNativeCwd } : {}),
+        cwdKnown: Boolean(rawCwd || rawNativeCwd),
         hydrated: Boolean(meta.hydrated),
         resumed: Boolean(meta.hydrated),
         hydrating: null,
@@ -672,6 +692,7 @@ export class AcpAgentAdapter implements AapHandler {
         selections: [],
         commands: [],
         actions: [],
+        ...(meta.ext ? { ext: meta.ext } : {}),
       };
       this.engine.registerSession(sessionObj, {
         epoch: `ep_${sessionId}_1`,
@@ -679,13 +700,18 @@ export class AcpAgentAdapter implements AapHandler {
       });
     } else {
       let cwdChanged = false;
-      if (rawCwd && (!st.cwdKnown || st.nativeCwd !== rawCwd)) {
-        st.nativeCwd = rawCwd;
-        st.cwd = tryCanonicalizeCwd(rawCwd);
-        st.cwdKnown = true;
+      const nextCwd = rawCwd ? tryCanonicalizeCwd(rawCwd) : st.cwd;
+      if (rawCwd && (!st.cwdKnown || st.cwd !== nextCwd)) {
+        st.cwd = nextCwd;
         cwdChanged = true;
       }
-      if (cwdChanged || meta.title || meta.updatedAt || meta.createdAt) {
+      let nativeCwdChanged = false;
+      if (rawNativeCwd && (!st.cwdKnown || st.nativeCwd !== rawNativeCwd)) {
+        st.nativeCwd = rawNativeCwd;
+        nativeCwdChanged = true;
+      }
+      if (cwdChanged || nativeCwdChanged) st.cwdKnown = true;
+      if (cwdChanged || nativeCwdChanged || meta.title || meta.updatedAt || meta.createdAt || meta.ext) {
         this.engine.updateSession(sessionId, (cur) => {
           const nextUpdatedAt = meta.updatedAt ?? cur.updated_at;
           let nextCreatedAt = cur.created_at;
@@ -695,6 +721,7 @@ export class AcpAgentAdapter implements AapHandler {
             ...cur,
             ...(cwdChanged ? { cwd: st!.cwd } : {}),
             ...(meta.title ? { title: meta.title } : {}),
+            ...(meta.ext ? { ext: { ...(cur.ext ?? {}), ...meta.ext } } : {}),
             created_at: nextCreatedAt,
             updated_at: nextUpdatedAt,
           };
@@ -718,10 +745,12 @@ export class AcpAgentAdapter implements AapHandler {
         if (entry.sessionId === this.draftSession?.sessionId) continue;
         if (entry.sessionId === this.activeProbeSession?.sessionId) continue;
         if (this.hiddenProbeSessionIds.has(entry.sessionId)) continue;
-        if (!entry.cwd) continue;
+        const nativeCwd = nativeCwdForSessionEntry(entry);
+        if (!entry.cwd && !nativeCwd) continue;
         this.ensureManagedSession(entry.sessionId, {
           cwd: entry.cwd,
-          nativeCwd: entry.cwd,
+          nativeCwd,
+          ext: entry._meta ?? undefined,
           title: entry.title ?? undefined,
           createdAt: entry.createdAt,
           updatedAt: entry.updatedAt,
@@ -2226,7 +2255,10 @@ export class AcpAgentAdapter implements AapHandler {
     if (!path.isAbsolute(targetPath)) {
       const parentId = params.sessionId ? this.subagentParentMap.get(params.sessionId) : undefined;
       const targetSid = parentId ?? params.sessionId;
-      const baseCwd = (targetSid ? this.managedSessions.get(targetSid)?.cwd : undefined) ?? this.defaultCwd;
+      const targetSession = targetSid ? this.managedSessions.get(targetSid) : undefined;
+      // Relative paths belong to the workspace the agent runs in, which can differ from the `cwd` a
+      // listing shows when an agent groups its sessions by project.
+      const baseCwd = (targetSession ? this.effectiveDriverCwd(targetSession) : undefined) ?? this.defaultCwd;
       if (!baseCwd) {
         throw new JsonRpcRemoteError({
           code: -32602,
@@ -2358,7 +2390,8 @@ export class AcpAgentAdapter implements AapHandler {
           if (this.hiddenProbeSessionIds.has(entry.sessionId)) continue;
           this.ensureManagedSession(entry.sessionId, {
             cwd: entry.cwd,
-            nativeCwd: entry.cwd,
+            nativeCwd: nativeCwdForSessionEntry(entry),
+            ext: entry._meta ?? undefined,
             title: entry.title ?? undefined,
             createdAt: entry.createdAt,
             updatedAt: entry.updatedAt,

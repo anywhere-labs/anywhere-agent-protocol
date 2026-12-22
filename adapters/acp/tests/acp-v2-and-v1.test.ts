@@ -2614,6 +2614,120 @@ test("ACP advertises fs.readTextFile and serves fs/read_text_file reverse reques
   }
 });
 
+test("ACP shows a listed project cwd, runs relative host reads in _meta.nativeCwd and publishes _meta as session ext", async () => {
+  const { adapterConn, mockAgentConn } = createDuplexJsonRpcPair();
+  const projectDir = await fs.mkdtemp(path.join(os.tmpdir(), "aap-acp-project-"));
+  const workspaceDir = await fs.mkdtemp(path.join(os.tmpdir(), "aap-acp-workspace-"));
+  await fs.writeFile(path.join(workspaceDir, "notes.txt"), "from the workspace", "utf8");
+  await fs.writeFile(path.join(projectDir, "notes.txt"), "from the project root", "utf8");
+
+  // An agent that groups its sessions by project names the project as `cwd`; the workspace it really
+  // runs in travels as a namespaced `_meta` key, next to the project metadata the host groups by.
+  let listedMeta: Record<string, unknown> = {
+    "zcode/nativeCwd": workspaceDir,
+    "zcode/projectId": "proj_1",
+    "zcode/projectName": "Project one",
+    "zcode/projectRoot": projectDir,
+  };
+
+  mockAgentConn.onRequest(async (method) => {
+    switch (method) {
+      case "initialize":
+        return {
+          protocolVersion: 1,
+          agentInfo: { name: "zcode-acp-server", title: "ZCode", version: "0.118.3" },
+          agentCapabilities: { loadSession: true, sessionCapabilities: { list: {} } },
+        };
+      case "session/list":
+        return {
+          sessions: [{ sessionId: "zc_1", cwd: projectDir, title: "Grouped by project", _meta: listedMeta }],
+        };
+      default:
+        return {};
+    }
+  });
+
+  const adapter = await AcpAgentAdapter.connect(adapterConn, { agentId: "zcode" });
+  try {
+    // 1. The host sees the project as the session cwd and every _meta entry as ext.
+    const first = await adapter.getSessions({}, {});
+    const session = first.sessions.find((item) => item.id === "zc_1");
+    assert.ok(session);
+    assert.equal(session.cwd, await fs.realpath(projectDir));
+    assert.deepEqual(session.ext, listedMeta);
+
+    // 2. A relative path the agent asks the host to read belongs to the workspace, not to the project.
+    const read = await mockAgentConn.request<{ content: string }>("fs/read_text_file", {
+      sessionId: "zc_1",
+      path: "notes.txt",
+    });
+    assert.equal(read.content, "from the workspace");
+
+    // 3. A later listing merges its _meta into the known ext instead of replacing it.
+    listedMeta = { "zcode/nativeCwd": workspaceDir, "zcode/projectName": "Project renamed" };
+    const second = await adapter.getSessions({}, {});
+    assert.deepEqual(second.sessions.find((item) => item.id === "zc_1")?.ext, {
+      "zcode/nativeCwd": workspaceDir,
+      "zcode/projectId": "proj_1",
+      "zcode/projectName": "Project renamed",
+      "zcode/projectRoot": projectDir,
+    });
+  } finally {
+    await adapter.close();
+    await fs.rm(projectDir, { recursive: true, force: true });
+    await fs.rm(workspaceDir, { recursive: true, force: true });
+  }
+});
+
+test("ACP accepts the generic _meta.nativeCwd spelling and keeps treating _meta-less listings as before", async () => {
+  const { adapterConn, mockAgentConn } = createDuplexJsonRpcPair();
+  const projectDir = await fs.mkdtemp(path.join(os.tmpdir(), "aap-acp-project-"));
+  const workspaceDir = await fs.mkdtemp(path.join(os.tmpdir(), "aap-acp-workspace-"));
+  const plainDir = await fs.mkdtemp(path.join(os.tmpdir(), "aap-acp-plain-"));
+  await fs.writeFile(path.join(workspaceDir, "notes.txt"), "from the workspace", "utf8");
+
+  mockAgentConn.onRequest(async (method) => {
+    switch (method) {
+      case "initialize":
+        return {
+          protocolVersion: 1,
+          agentInfo: { name: "doubao-cli", version: "1.0.0" },
+          agentCapabilities: { loadSession: true, sessionCapabilities: { list: {} } },
+        };
+      case "session/list":
+        return {
+          sessions: [
+            { sessionId: "generic_1", cwd: projectDir, title: "Generic key", _meta: { nativeCwd: workspaceDir } },
+            { sessionId: "plain_1", cwd: plainDir, title: "No meta" },
+          ],
+        };
+      default:
+        return {};
+    }
+  });
+
+  const adapter = await AcpAgentAdapter.connect(adapterConn, { agentId: "doubao" });
+  try {
+    const listed = await adapter.getSessions({}, {});
+    const generic = listed.sessions.find((item) => item.id === "generic_1");
+    const plain = listed.sessions.find((item) => item.id === "plain_1");
+    assert.equal(generic?.cwd, await fs.realpath(projectDir));
+    assert.deepEqual(plain?.ext, undefined);
+    assert.equal(plain?.cwd, await fs.realpath(plainDir));
+
+    const read = await mockAgentConn.request<{ content: string }>("fs/read_text_file", {
+      sessionId: "generic_1",
+      path: "notes.txt",
+    });
+    assert.equal(read.content, "from the workspace");
+  } finally {
+    await adapter.close();
+    await fs.rm(projectDir, { recursive: true, force: true });
+    await fs.rm(workspaceDir, { recursive: true, force: true });
+    await fs.rm(plainDir, { recursive: true, force: true });
+  }
+});
+
 test("ACP v1 cold-start hydration and fork recover Qoder-style Windows cwd mismatches via session/list", async () => {
   const { adapterConn, mockAgentConn } = createDuplexJsonRpcPair();
   const realCwd = "D:\\anywhere-labs\\project";
