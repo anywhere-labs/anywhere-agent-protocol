@@ -2,6 +2,7 @@
 
 ## 未发布
 
+- Antigravity 对话派生的子代理不再作为独立的「未命名会话」出现在侧边栏。每个子代理的轨迹原本各占一条没有标题的会话，工作目录还会回落到家目录，现在只保留在所属对话里。（[#39](https://github.com/anywhere-labs/anywhere-agent-protocol/pull/39)）
 - Codex 分叉对话保留原有消息，子代理的审批和提问只发给所属对话，已跳过的问题不会在分叉中再次弹出。（[#29](https://github.com/anywhere-labs/anywhere-agent-protocol/pull/29)）
 
 - Claude Code 新对话会沿用本机和项目的模型与思考设置，同时更改多项设置时会先检查所有选项。回退对话需要至少保留一轮，无法回退时不会先改动文件。（[#27](https://github.com/anywhere-labs/anywhere-agent-protocol/pull/27)）
