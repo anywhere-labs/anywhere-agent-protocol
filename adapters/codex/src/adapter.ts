@@ -1863,6 +1863,7 @@ export class CodexAdapter implements AapHandler {
         itemsView?: "full" | "summary" | "notLoaded";
       };
       signal?: AbortSignal;
+      timeoutMs?: number;
     } = {},
   ): Promise<ThreadResumeResult | null> {
     if (!st.exists || !st.threadId) return null;
@@ -1872,7 +1873,10 @@ export class CodexAdapter implements AapHandler {
       if (st.resumed && !opts.force) return pending;
     }
     const excludeTurns = opts.excludeTurns ?? true;
-    const rpcOpts = opts.signal ? { signal: opts.signal } : undefined;
+    const rpcOpts = {
+      ...(opts.signal ? { signal: opts.signal } : {}),
+      ...(opts.timeoutMs !== undefined ? { timeoutMs: opts.timeoutMs } : {}),
+    };
     const req = (async (): Promise<ThreadResumeResult | null> => {
       try {
         const params: Record<string, unknown> = {
@@ -3075,11 +3079,31 @@ export class CodexAdapter implements AapHandler {
       await raceAbort(st.following, signal, "Codex desktop follow").catch(() => undefined);
       return;
     }
-    if (!(this.rpc instanceof DesktopRouter) || !st.exists || st.resumed || st.providerUnavailable || st.startingTurn || st.turn) return;
+    if (!(this.rpc instanceof DesktopRouter) || !st.exists || st.resumed || st.providerUnavailable || st.startingTurn) return;
     const events: NonNullable<SessionState["early"]> = [];
     st.early = events;
+    // A turn may already be marked running in local state while this thread is no
+    // longer resumed (for example after a write-lock conflict marked it locked).
+    // Do not skip re-subscribing in that case: notifications, including the final
+    // turn/completed, stopped when the desktop connection stopped following it.
+    // Resuming directly (instead of rpc.follow) also covers an existing owner on
+    // the desktop router, and failures (the lock may still be held) are retried on
+    // the next snapshot.
     let task: Promise<void>;
-    task = this.rpc.follow(st.threadId, { timeoutMs: AUX_RPC_TIMEOUT_MS }).catch(() => undefined).then(async (result?: ThreadResumeResult) => {
+    const resuming = st.turn
+      ? this.ensureResumed(st, {
+          force: true,
+          excludeTurns: true,
+          signal,
+          timeoutMs: AUX_RPC_TIMEOUT_MS,
+          initialTurnsPage: {
+            limit: DEFAULT_HYDRATE_TURNS,
+            sortDirection: "desc",
+            itemsView: "full",
+          },
+        })
+      : this.rpc.follow(st.threadId, { timeoutMs: AUX_RPC_TIMEOUT_MS });
+    task = resuming.catch(() => undefined).then(async (result?: ThreadResumeResult) => {
       if (st.early !== events || !result?.thread) return;
       st.history.observe(result.thread);
       const extracted = this.extractTurnsFromResume(result);
