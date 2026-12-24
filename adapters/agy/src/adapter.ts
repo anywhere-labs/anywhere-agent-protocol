@@ -50,6 +50,7 @@ import {
 } from "@anywhere-labs/aap";
 import {
   mapElicitationInputToContent,
+  resolveSessionTitle,
   type ElicitationRequestedSchema,
 } from "@anywhere-labs/aap/adapters";
 
@@ -149,8 +150,7 @@ const CATALOG_PROBE_APP_DATA_DIR = "antigravity-catalog-probe";
 
 /** The first line of a conversation's preview, as a title candidate (Antigravity caps previews itself). */
 function previewTitle(preview: string | undefined): string | undefined {
-  const line = preview?.split("\n").map((part) => part.trim()).find(Boolean);
-  return line ? line.slice(0, 80) : undefined;
+  return preview?.split("\n").map((part) => part.trim()).find(Boolean);
 }
 
 export interface AgyAdapterOptions {
@@ -1104,11 +1104,13 @@ export class AgyAgentAdapter implements AapHandler {
    * title already known for the session wins over the preview fallback; only a session with no title at all takes it.
    */
   private listTitleFor(sessionId: ID, explicit: string | undefined, preview: string | undefined): string | undefined {
-    const named = explicit?.trim();
-    if (named) return named;
-    const current = this.managedSessions.get(sessionId)?.title?.trim();
-    if (current && current !== "Untitled session") return current;
-    return previewTitle(preview);
+    const resolved = resolveSessionTitle({
+      explicit,
+      current: this.managedSessions.get(sessionId)?.title,
+      derived: [previewTitle(preview)],
+      fallback: "Untitled session",
+    });
+    return resolved.source === "fallback" ? undefined : resolved.title;
   }
 
   protected ensureManagedSession(sessionId: ID, meta: CreateSessionMeta): ManagedSessionState {

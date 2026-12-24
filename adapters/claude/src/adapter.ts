@@ -47,8 +47,10 @@ import {
 import {
   isWindowsPosixShim,
   mapElicitationFields,
+  clipSessionTitle,
   mapElicitationInputToContent,
   normalizeCommandName,
+  resolveSessionTitle,
   resolveWindowsCmdShimToExe,
   resolveWindowsCmdShimToJs,
   sanitizeChildEnv,
@@ -287,6 +289,11 @@ interface SessionState {
   mode: PermissionMode;
   /** The session has a transcript on disk, so the next process resumes it instead of creating it. */
   exists: boolean;
+  /**
+   * The SDK's own display title (`customTitle || summary`) when the session was last listed. `summary` falls back to
+   * the latest prompt, so it is not shown; a compaction continuation may still carry it, so the fold matches on it.
+   */
+  listedTitle?: string;
   hydration: Promise<void> | null;
   seenModified: number;
   live: LiveQuery | null;
@@ -399,6 +406,26 @@ function iso(ms: number | undefined): string {
 function clip(text: string, max: number): string {
   const one = text.replace(/\s+/gu, " ").trim();
   return one.length > max ? `${one.slice(0, max - 1)}…` : one;
+}
+
+/**
+ * A listed session's title. `customTitle` is the `/rename` or AI title. The SDK's `summary` falls back to the latest
+ * prompt ahead of the first one, which would rename the conversation after every turn, so it only stands in for a
+ * missing first prompt (a compaction continuation has none).
+ */
+function sessionTitle(info: SDKSessionInfo, current?: string): string {
+  return resolveSessionTitle({
+    explicit: info.customTitle,
+    current,
+    derived: [info.firstPrompt, info.summary],
+    placeholders: [DEFAULT_TITLE],
+    fallback: "Untitled",
+  }).title;
+}
+
+/** The title the SDK itself shows for a listed session (`summary` already prefers the custom title). */
+function sdkListedTitle(info: SDKSessionInfo): string {
+  return resolveSessionTitle({ explicit: info.customTitle, derived: [info.summary, info.firstPrompt], fallback: "Untitled" }).title;
 }
 
 function isMode(value: unknown): value is PermissionMode {
@@ -657,7 +684,8 @@ export class ClaudeAgentAdapter implements AapHandler {
   }
 
   protected sessionFromInfo(info: SDKSessionInfo, st: SessionState): Session {
-    const title = clip(info.customTitle || info.summary || info.firstPrompt || "Untitled", 80);
+    const title = sessionTitle(info);
+    st.listedTitle = sdkListedTitle(info);
     return {
       id: info.sessionId,
       agent: this.agentRef(),
@@ -697,7 +725,7 @@ export class ClaudeAgentAdapter implements AapHandler {
         };
         for (const info of ordered) {
           const cwd = info.cwd ? canonicalCwd(info.cwd) : this.defaultCwd;
-          const title = clip(info.customTitle || info.summary || info.firstPrompt || "Untitled", 80);
+          const title = sessionTitle(info);
           // Claude writes a compacted conversation to a new session file; keep it under the original conversation
           // instead of listing it again.
           if (await this.isCompactionContinuation(info)) {
@@ -734,7 +762,12 @@ export class ClaudeAgentAdapter implements AapHandler {
           // Changed on disk while the adapter was not driving it: reload the transcript on next open.
           known.seenModified = info.lastModified;
           known.hydration = null;
-          this.engine.updateSession(known.id, (cur) => ({ ...cur, title, updated_at: iso(info.lastModified) }));
+          known.listedTitle = sdkListedTitle(info);
+          this.engine.updateSession(known.id, (cur) => ({
+            ...cur,
+            title: sessionTitle(info, cur.title),
+            updated_at: iso(info.lastModified),
+          }));
         }
       } finally {
         this.listInflight = null;
@@ -758,6 +791,7 @@ export class ClaudeAgentAdapter implements AapHandler {
   /**
    * The visible conversation a continuation belongs to: the one already holding it, else the earliest conversation
    * in the same directory with the same title (Claude copies the title to the continuation) that began before it.
+   * The title is matched against both the shown title and the one the SDK listed, which may be the latest prompt.
    */
   private chainHost(info: SDKSessionInfo, title: string, cwd: string): SessionState | null {
     const sessionId = info.sessionId;
@@ -775,7 +809,7 @@ export class ClaudeAgentAdapter implements AapHandler {
       } catch {
         continue;
       }
-      if (current.title !== title || current.created_at >= born) continue;
+      if ((current.title !== title && st.listedTitle !== title) || current.created_at >= born) continue;
       if (!host || current.created_at < hostCreated) {
         host = st;
         hostCreated = current.created_at;
@@ -784,7 +818,10 @@ export class ClaudeAgentAdapter implements AapHandler {
     return host;
   }
 
-  /** Point `host` at the continuation's transcript and retire it as a separate conversation. */
+  /**
+   * Point `host` at the continuation's transcript and retire it as a separate conversation. The host keeps its title
+   * unless the continuation carries a custom or AI title: without one, the continuation is titled by its latest prompt.
+   */
   private foldContinuation(host: SessionState, info: SDKSessionInfo, title: string): void {
     const hidden = this.states.get(info.sessionId);
     if (hidden && hidden.id !== host.id) {
@@ -803,9 +840,10 @@ export class ClaudeAgentAdapter implements AapHandler {
     host.nativeId = latest;
     host.seenModified = Math.max(host.seenModified, info.lastModified);
     host.hydration = null;
+    host.listedTitle = sdkListedTitle(info);
     this.engine.updateSession(host.id, (cur) => ({
       ...cur,
-      title,
+      ...(info.customTitle ? { title } : {}),
       updated_at: iso(info.lastModified),
       native_session_id: info.sessionId,
     }));
@@ -1665,7 +1703,7 @@ export class ClaudeAgentAdapter implements AapHandler {
     });
     const session = this.engine.getSession(st.id);
     const text = input.parts.map((p) => (p.type === "text" ? p.text : "")).join(" ");
-    const title = session.title === DEFAULT_TITLE && (text.trim() || input.command) ? clip(text.trim() || `/${input.command!.name}`, 60) : undefined;
+    const title = session.title === DEFAULT_TITLE && (text.trim() || input.command) ? clipSessionTitle(text.trim() || `/${input.command!.name}`) : undefined;
     this.syncHeader(st, title ? { title } : {});
     live.input.push(message);
     return { outcome: "started", turn_id: uuid, item_id: itemId };
