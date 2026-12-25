@@ -48,7 +48,22 @@ export async function historyPage(server: Backend, id: string, track: string, be
         turns.push(turn);
       }
       if (!turn || !step) return;
-      const base = { id: stable, stable_id: stable, seq: turn.items.length };
+      const createdAt =
+        typeof update.createdAt === "string" && update.createdAt
+          ? update.createdAt
+          : typeof step.metadata?.createdAt === "string" && step.metadata.createdAt
+            ? step.metadata.createdAt
+            : undefined;
+      const itemExt = (extra?: unknown): Record<string, unknown> | undefined => {
+        const out: Record<string, unknown> =
+          extra && typeof extra === "object" && !Array.isArray(extra)
+            ? { ...(extra as Record<string, unknown>) }
+            : {};
+        if (createdAt) out["aap/created_at"] = createdAt;
+        return Object.keys(out).length ? out : undefined;
+      };
+      const baseExt = itemExt();
+      const base = { id: stable, stable_id: stable, seq: turn.items.length, ...(baseExt ? { ext: baseExt } : {}) };
       switch (update.sessionUpdate) {
         case "user_message_chunk":
         case "agent_message_chunk": {
@@ -64,14 +79,34 @@ export async function historyPage(server: Backend, id: string, track: string, be
         case "agent_thought_chunk":
           turn.items.push({ ...base, id: "thought_" + stable, type: "thinking", text: update.content.text });
           break;
-        case "tool_call":
-          turn.items.push(mergeAgyToolCallIntoItem(undefined, update as AgyToolCall, base.seq));
+        case "tool_call": {
+          const toolItem = mergeAgyToolCallIntoItem(undefined, update as AgyToolCall, base.seq);
+          const mergedExt = itemExt(toolItem.ext);
+          turn.items.push(mergedExt ? { ...toolItem, ext: mergedExt } : toolItem);
           break;
-        case "notice":
-          turn.items.push({ ...base, type: "notice", kind: update.kind, title: update.title, detail: update.detail });
+        }
+        case "notice": {
+          const noticeExt = itemExt(update.ext);
+          turn.items.push({
+            id: stable,
+            stable_id: stable,
+            seq: turn.items.length,
+            type: "notice",
+            kind: update.kind,
+            title: update.title,
+            ...(typeof update.detail === "string" && update.detail ? { detail: update.detail } : {}),
+            ...(noticeExt ? { ext: noticeExt } : {}),
+          });
           break;
+        }
         case "checkpoint":
-          turn.items.push({ ...base, type: "notice", kind: "compaction", title: "Conversation compacted", detail: update.summary });
+          turn.items.push({
+            ...base,
+            type: "notice",
+            kind: "compaction",
+            title: "Conversation compacted",
+            ...(typeof update.summary === "string" && update.summary ? { detail: update.summary } : {}),
+          });
           break;
       }
     }, async () => ({}));

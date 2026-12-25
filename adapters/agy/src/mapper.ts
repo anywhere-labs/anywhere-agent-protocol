@@ -452,6 +452,7 @@ export function mergeAgyToolCallIntoItem(
     ...(computedOutput !== undefined ? { output: computedOutput } : {}),
     ...(locations && locations.length > 0 ? { locations } : {}),
     ...(diffs.length > 0 ? { diffs } : existing?.diffs ? { diffs: existing.diffs } : {}),
+    ...(existing?.ext ? { ext: { ...existing.ext } } : {}),
   };
 }
 

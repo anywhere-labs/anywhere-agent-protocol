@@ -525,3 +525,32 @@ test("upsertChecklistSlot enriches summary/ext counters, supports failed status,
 
   watchAc.abort();
 });
+
+test("setHistoricalTurnCount tracks unloaded prior turns in session.turn_count and resets on epoch rotation", () => {
+  const engine = new AapSessionEngine();
+  engine.registerSession(sampleSession("s_hist"));
+  assert.equal(engine.getSession("s_hist").turn_count, 0);
+
+  engine.setHistoricalTurnCount("s_hist", 66);
+  assert.equal(engine.getSession("s_hist").turn_count, 66);
+
+  engine.upsertTurn("s_hist", {
+    id: "turn_67",
+    seq: 67,
+    status: "completed",
+    started_at: "2026-12-25T10:00:00Z",
+    items: [],
+  });
+  engine.upsertTurn("s_hist", {
+    id: "turn_68",
+    seq: 68,
+    status: "completed",
+    started_at: "2026-12-25T10:01:00Z",
+    items: [],
+  });
+  assert.equal(engine.getSession("s_hist").turn_count, 68);
+
+  // Rotating epoch clears historicalTurnCount back to 0 so reloaded full histories do not double-count.
+  engine.resetTimelineEpoch("s_hist", []);
+  assert.equal(engine.getSession("s_hist").turn_count, 0);
+});

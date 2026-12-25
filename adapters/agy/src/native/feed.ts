@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { setTimeout as wait } from "node:timers/promises";
 import type { Backend, Payload } from "./connect.js";
-import { readView, type RecordView } from "./handoff.js";
+import { isIdleCompatibleStep, readView, type RecordView } from "./handoff.js";
 
 // StepsUpdate contains complete replacements at the specified indices.
 // Validate the entire patch before mutating the subscription's private array.
@@ -49,7 +49,7 @@ export async function* followSteps(server: Backend, id: string, initial: RecordV
         const patch = update.mainTrajectoryUpdate?.stepsUpdate;
         const indices = patch ? patchList(view.steps, patch, "steps") : [];
         const idle = (update.fullyIdle || update.status === "CASCADE_RUN_STATUS_IDLE") &&
-          view.steps.every(step => !step || /_(DONE|ERROR|CANCELED|SKIPPED|CLEARED)$/.test(step.status));
+          view.steps.every(step => isIdleCompatibleStep(step));
         onEvent?.(update, first);
         first = false;
         delay = 200;

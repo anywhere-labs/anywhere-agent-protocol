@@ -206,6 +206,7 @@ export interface AgySessionSetupResult {
   allowedModes?: import("./store.js").AgyPermissionPreset[];
   mimeTypes?: string[];
   supportsRevert?: boolean;
+  priorTurns?: number;
   sessionId?: string;
   cwd?: string;
   title?: string | null;

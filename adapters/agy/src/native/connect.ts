@@ -2,7 +2,7 @@ import { request, type IncomingMessage } from "node:http";
 
 export const service = "/exa.language_server_pb.LanguageServerService/";
 export const unary = [
-  "FetchAdminControls", "GetAuthStatus", "GetUserStatus", "GetRevertPreview", "RevertToCascadeStep", "GetTurnDiff",
+  "FetchAdminControls", "GetPermissionSettings", "GetAuthStatus", "GetUserStatus", "GetRevertPreview", "RevertToCascadeStep", "GetTurnDiff",
   "GetSlashCommands", "ListProjects", "ReadProjects", "CreateProject", "GetCascadeModelConfigData",
   "RequestAgentStatePageUpdate", "GetAllCascadeTrajectories", "GetConversationMetadata", "GetCascadeTrajectory", "GetCascadeTrajectorySteps",
   "WaitForConversationFullyIdle", "StartCascade", "SendUserCascadeMessage",
@@ -14,6 +14,7 @@ export type Payload = Record<string, any>;
 export interface Backend {
   readonly id: string;
   readonly supportsPolicy?: boolean;
+  readonly supportsPermissionSettings?: boolean;
   readonly supportsQueue?: boolean;
   readonly supportsRevert?: boolean;
   readonly supportsStepPages?: boolean;

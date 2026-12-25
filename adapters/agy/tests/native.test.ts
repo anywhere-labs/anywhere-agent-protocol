@@ -1083,17 +1083,17 @@ test("native mode updates only the session annotation, verifies it, and respects
     const snap = await adapter.getSnapshot(sid, {});
     assert.equal(snap.session.selections.find(s => s.id === "mode")?.value, "request-review");
     await change("default");
-    assert.equal(preset, "AGENT_PERMISSION_PRESET_UNSPECIFIED");
+    assert.equal(preset, "AGENT_PERMISSION_PRESET_DEFAULT");
     ignore = true;
     await assert.rejects(change("auto"), /did not confirm/);
     locked = true;
     await assert.rejects(change("turbo"), /host policy/);
-    assert.equal(preset, "AGENT_PERMISSION_PRESET_UNSPECIFIED");
+    assert.equal(preset, "AGENT_PERMISSION_PRESET_DEFAULT");
   });
   const { allowedModes } = await import("../src/native/mode.js");
   assert.deepEqual(allowedModes({ adminControlsApplicable: true, agentControls: {
     maxPermissionPreset: "AGENT_PERMISSION_PRESET_REQUEST_REVIEW",
-  } }), ["default", "request-review"]);
+  } }), ["request-review"]);
 });
 
 test("creation defaults survive disk cache, managed retirement and a cold permission probe", async t => {
@@ -1998,4 +1998,306 @@ test("MediaCache evicts least-recently-used temp files when entry or byte budget
   } finally {
     cache.close();
   }
+});
+
+test("detached background daemons keep view idle, avoid false interrupted/failed status, and expose progress/stopped metadata", async () => {
+  await exercise(async ({ adapter, first }) => {
+    const runningDaemon = {
+      type: "CORTEX_STEP_TYPE_RUN_COMMAND",
+      status: "CORTEX_STEP_STATUS_RUNNING",
+      metadata: { createdAt: "2026-12-25T10:00:01.000Z" },
+      runCommand: { commandLine: "yarn dev", cwd: "/tmp/proj" },
+      taskDetails: {
+        id: "task-daemon-1",
+        isDaemon: true,
+        movedToBackgroundAt: "2026-12-25T10:00:02.000Z",
+        progress: "Server listening on :3000",
+      },
+    };
+    const finalReply = {
+      type: "CORTEX_STEP_TYPE_PLANNER_RESPONSE",
+      status: done,
+      metadata: { createdAt: "2026-12-25T10:00:03.000Z" },
+      plannerResponse: { thinking: "Checked the server", response: "Dev server is running." },
+    };
+    const userPrompt = {
+      ...prompt,
+      metadata: { createdAt: "2026-12-25T10:00:00.000Z" },
+    };
+    first.idle = true;
+    first.steps = [userPrompt, runningDaemon, finalReply];
+
+    const sid = { session_id: "first" };
+    await adapter.runSessionAction({ ...sid, action_id: "reload" }, {});
+    const snap = await adapter.getSnapshot(sid, {});
+    // Detached running daemon must NOT keep the session stuck running.
+    assert.equal(snap.session.status, "idle");
+    assert.equal(snap.turns.length, 1);
+    assert.equal(snap.turns[0]?.status, "completed");
+    assert.equal(snap.turns[0]?.started_at, "2026-12-25T10:00:00.000Z");
+    const items = snap.turns[0]!.items;
+    // P1-3: thinking must appear before response message!
+    assert.deepEqual(items.map(i => i.type), ["user", "tool", "thinking", "message"]);
+    // P2-7: independent per-step createdAt in ext.
+    assert.equal(items[0]?.ext?.["aap/created_at"], "2026-12-25T10:00:00.000Z");
+    assert.equal(items[1]?.ext?.["aap/created_at"], "2026-12-25T10:00:01.000Z");
+    assert.equal(items[2]?.ext?.["aap/created_at"], "2026-12-25T10:00:03.000Z");
+    assert.equal(items[3]?.ext?.["aap/created_at"], "2026-12-25T10:00:03.000Z");
+    const toolItem = items[1]!;
+    assert.equal(toolItem.type, "tool");
+    assert.equal(toolItem.status, "in_progress");
+    assert.deepEqual(toolItem.output, {
+      output: "Server listening on :3000",
+      isDaemon: true,
+      background: true,
+      taskId: "task-daemon-1",
+    });
+
+    // When the daemon is later stopped (CORTEX_STEP_STATUS_CANCELED without error) as the last step,
+    // neither the tool nor the whole turn should be marked failed/interrupted.
+    const stoppedDaemon = {
+      ...runningDaemon,
+      status: "CORTEX_STEP_STATUS_CANCELED",
+    };
+    const emptyForegroundCmd = {
+      type: "CORTEX_STEP_TYPE_RUN_COMMAND",
+      status: done,
+      runCommand: { commandLine: "true" },
+    };
+    first.steps = [userPrompt, finalReply, emptyForegroundCmd, stoppedDaemon];
+    await adapter.runSessionAction({ ...sid, action_id: "reload" }, {});
+    const afterStop = await adapter.getSnapshot(sid, {});
+    assert.equal(afterStop.turns[0]?.status, "completed");
+    const emptyCmdTool = afterStop.turns[0]!.items.find(i => i.type === "tool" && i.title === "true");
+    assert.equal(emptyCmdTool?.type, "tool");
+    assert.equal(emptyCmdTool.output, undefined);
+    const stoppedTool = afterStop.turns[0]!.items.find(i => i.type === "tool" && i.title === "yarn dev");
+    assert.equal(stoppedTool?.type, "tool");
+    assert.equal(stoppedTool.status, "completed");
+    assert.deepEqual(stoppedTool.output, {
+      output: "Server listening on :3000",
+      isDaemon: true,
+      background: true,
+      taskId: "task-daemon-1",
+      stopped: true,
+    });
+
+    // A non-daemon canceled command or errored daemon still marks tool failed.
+    const erroredDaemon = {
+      ...runningDaemon,
+      status: "CORTEX_STEP_STATUS_ERROR",
+      error: "OOM",
+    };
+    first.steps = [userPrompt, erroredDaemon, finalReply];
+    await adapter.runSessionAction({ ...sid, action_id: "reload" }, {});
+    const afterErr = await adapter.getSnapshot(sid, {});
+    const errTool = afterErr.turns[0]!.items.find(i => i.type === "tool");
+    assert.equal(errTool?.type, "tool");
+    assert.equal(errTool.status, "failed");
+  });
+});
+
+test("task_notification summarizes status without dumping raw terminal logs, and generic ManageTask/Any payloads format cleanly", async () => {
+  await exercise(async ({ adapter, first }) => {
+    const taskNotification = {
+      type: "CORTEX_STEP_TYPE_SYSTEM_MESSAGE",
+      status: done,
+      metadata: {
+        createdAt: "2026-12-25T10:05:00.000Z",
+        sourceSteps: [{ conversationId: "first", stepIndex: 1 }],
+      },
+      systemMessage: {
+        eventType: "task_notification",
+        renderInfo: {
+          title: "Build finished",
+          contentBlocks: [{
+            terminal: {
+              command: "yarn build",
+              cwd: "/tmp/proj",
+              exitCode: 0,
+              output: "HUGE_RAW_TERMINAL_LOG_SHOULD_NOT_BE_IN_NOTICE",
+            },
+          }],
+        },
+      },
+    };
+    const manageTaskProdUi = {
+      type: "CORTEX_STEP_TYPE_GENERIC",
+      status: done,
+      metadata: { toolCall: { name: "manage_task" }, createdAt: "2026-12-25T10:06:00.000Z" },
+      generic: {
+        result: {
+          stepRenderInfo: { title: "Stopped background task" },
+          payload: {
+            "@type": "type.googleapis.com/exa.cortex.core.tools.ManageTask",
+            action: "kill",
+            taskIds: ["task-1", "task-2"],
+          },
+        },
+      },
+    };
+    const manageTaskFull = {
+      type: "CORTEX_STEP_TYPE_GENERIC",
+      status: done,
+      metadata: { toolCall: { name: "manage_task" } },
+      generic: {
+        result: {
+          stepRenderInfo: { title: "Cancelled task" },
+          result: 'Task "dev" cancelled.',
+          payload: {
+            "@type": "type.googleapis.com/exa.cortex.core.tools.ManageTask",
+            action: "kill",
+            taskIds: ["task-1"],
+          },
+        },
+      },
+    };
+    const otherAnyProto = {
+      type: "CORTEX_STEP_TYPE_GENERIC",
+      status: done,
+      metadata: { toolCall: { name: "custom_proto" } },
+      generic: {
+        result: {
+          stepRenderInfo: { title: "Custom proto" },
+          payload: {
+            "@type": "type.googleapis.com/exa.cortex.core.tools.CustomTool",
+            ok: true,
+          },
+        },
+      },
+    };
+    first.steps = [prompt, taskNotification, manageTaskProdUi, manageTaskFull, otherAnyProto, response];
+    const sid = { session_id: "first" };
+    await adapter.runSessionAction({ ...sid, action_id: "reload" }, {});
+    const snap = await adapter.getSnapshot(sid, {});
+    const items = snap.turns[0]!.items;
+
+    const notice = items.find(i => i.type === "notice" && i.kind === "task_notification");
+    assert.ok(notice && notice.type === "notice");
+    assert.equal(notice.title, "Build finished");
+    assert.equal(notice.detail, "Completed (exit code 0)");
+    assert.doesNotMatch(notice.detail ?? "", /HUGE_RAW_TERMINAL_LOG/);
+    assert.equal(notice.ext?.["agy/source_item_id"], "trajectory:1");
+    assert.equal(notice.ext?.["agy/exit_code"], 0);
+    assert.equal(notice.ext?.["agy/command"], "yarn build");
+    assert.equal(notice.ext?.["aap/created_at"], "2026-12-25T10:05:00.000Z");
+
+    const prodUiTool = items.find(i => i.type === "tool" && i.title === "Stopped background task");
+    assert.equal(prodUiTool?.type, "tool");
+    assert.equal(prodUiTool.output, "Action: kill\nTasks: task-1, task-2");
+
+    const fullTool = items.find(i => i.type === "tool" && i.title === "Cancelled task");
+    assert.equal(fullTool?.type, "tool");
+    assert.equal(fullTool.output, 'Task "dev" cancelled.');
+
+    const customTool = items.find(i => i.type === "tool" && i.title === "Custom proto");
+    assert.equal(customTool?.type, "tool");
+    assert.deepEqual(customTool.output, { ok: true });
+  });
+});
+
+test("windowed native replay tracks priorTurns in session.turn_count, unlocks rewind, and preserves historyPage item order and timestamps", async () => {
+  await exercise(async ({ adapter, first }) => {
+    // 67 two-step turns (steps 0..133) + 1 fifty-step turn (steps 134..183) = 184 steps total.
+    // The initial 50-step window holds only 1 full turn + 67 prior turns -> turn_count === 68 and rewind is unlocked.
+    const allSteps: Payload[] = [];
+    const turnsMeta: Payload[] = [];
+    for (let t = 0; t < 67; t++) {
+      const baseIdx = allSteps.length;
+      turnsMeta.push({ startStepIndex: baseIdx });
+      const tsU = `2026-12-25T09:${String(Math.floor(baseIdx / 60)).padStart(2, "0")}:${String(baseIdx % 60).padStart(2, "0")}.000Z`;
+      const tsR = `2026-12-25T09:${String(Math.floor((baseIdx + 1) / 60)).padStart(2, "0")}:${String((baseIdx + 1) % 60).padStart(2, "0")}.000Z`;
+      allSteps.push(
+        {
+          type: "CORTEX_STEP_TYPE_USER_INPUT",
+          status: done,
+          metadata: { createdAt: tsU },
+          userInput: { items: [{ text: `turn ${t}` }] },
+        },
+        {
+          type: "CORTEX_STEP_TYPE_PLANNER_RESPONSE",
+          status: done,
+          metadata: { createdAt: tsR },
+          plannerResponse: { thinking: `thought ${t}`, response: `reply ${t}` },
+        },
+      );
+    }
+    // Turn 67 starts at step 134 and spans 46 steps -> total 180 steps.
+    // Initial window (-50) starts at 130 (inside turn 65), then trims forward to first userInput at 132 (turn 66) -> 2 turns in window, 66 priorTurns!
+    // Wait: let's have turn 67 span 50 steps (steps 134..183, total 184), so -50 starts at 134 -> 1 turn in window, 67 priorTurns -> 68 total!
+    const lastTurnStart = allSteps.length;
+    turnsMeta.push({ startStepIndex: lastTurnStart });
+    allSteps.push({
+      type: "CORTEX_STEP_TYPE_USER_INPUT",
+      status: done,
+      metadata: { createdAt: "2026-12-25T10:00:00.000Z" },
+      userInput: { items: [{ text: "final long turn" }] },
+    });
+    for (let k = 0; k < 48; k++) {
+      allSteps.push({
+        type: "CORTEX_STEP_TYPE_VIEW_FILE",
+        status: done,
+        metadata: { createdAt: `2026-12-25T10:00:${String(k + 1).padStart(2, "0")}.000Z` },
+        viewFile: { absolutePathUri: `file:///tmp/f${k}.ts` },
+      });
+    }
+    allSteps.push({
+      type: "CORTEX_STEP_TYPE_PLANNER_RESPONSE",
+      status: done,
+      metadata: { createdAt: "2026-12-25T10:01:00.000Z" },
+      plannerResponse: { thinking: "final thought", response: "final reply" },
+    });
+    const totalSteps = allSteps.length; // 184
+    assert.equal(totalSteps, 184);
+
+    const server: Backend = Object.assign(first, { supportsPageUpdate: false });
+    const call = first.call.bind(first);
+    first.call = async (method, body = {}) => {
+      if (method === "GetConversationMetadata") {
+        return { metadata: { projectId: first.project }, trajectoryId: first.track, numSteps: totalSteps };
+      }
+      return call(method, body);
+    };
+    server.stream = async function* (_method, body, signal) {
+      const bounds = body.initialStepsPageBounds;
+      const start = Math.max(0, bounds.startIndex < 0 ? totalSteps + bounds.startIndex : bounds.startIndex);
+      const end = bounds.endIndexExclusive ?? totalSteps;
+      const sliceSteps = allSteps.slice(start, end);
+      yield {
+        update: {
+          conversationId: "first",
+          trajectoryId: first.track,
+          fullyIdle: true,
+          turnsUpdate: { turns: turnsMeta },
+          mainTrajectoryUpdate: {
+            stepsUpdate: {
+              totalLength: totalSteps,
+              indices: sliceSteps.map((_, i) => start + i),
+              steps: sliceSteps,
+            },
+          },
+        },
+      };
+      if (!signal.aborted) {
+        await new Promise<void>(resolve => signal.addEventListener("abort", () => resolve(), { once: true }));
+      }
+    };
+    const sid = { session_id: "first" };
+    await adapter.runSessionAction({ ...sid, action_id: "reload" }, {});
+    const snap = await adapter.getSnapshot(sid, {});
+    // Window starts at step 134 (only 1 turn in window) with 67 prior turns -> total turn_count = 68, unlocking rewind!
+    assert.equal(snap.turns.length, 1);
+    assert.equal(snap.session.turn_count, 68);
+    assert.equal(snap.session.capabilities.rewind?.available, true);
+
+    // Fetch an older page via getTimeline and verify thinking-before-message + independent createdAt.
+    const oldestSeq = snap.turns[0]!.seq;
+    const page = await adapter.getTimeline({ ...sid, max_turns: 2, before_turn_seq: oldestSeq, epoch: snap.epoch }, {});
+    assert.equal(page.turns.length, 2);
+    assert.equal(page.has_more, true);
+    const olderTurn = page.turns[0]!;
+    assert.deepEqual(olderTurn.items.map(i => i.type), ["user", "thinking", "message"]);
+    assert.equal(olderTurn.items[0]?.ext?.["aap/created_at"], olderTurn.started_at);
+    assert.notEqual(olderTurn.items[1]?.ext?.["aap/created_at"], olderTurn.items[0]?.ext?.["aap/created_at"]);
+  });
 });
