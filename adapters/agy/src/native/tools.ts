@@ -17,6 +17,60 @@ function genericKind(info: Payload): string {
   return "other";
 }
 
+function formatGenericPayload(payload: unknown): unknown {
+  if (!payload || typeof payload !== "object" || Array.isArray(payload)) return payload;
+  const obj = payload as Payload;
+  const typeUrl = typeof obj["@type"] === "string" ? obj["@type"] : undefined;
+  if (typeUrl?.endsWith(".ManageTask")) {
+    const lines: string[] = [];
+    if (typeof obj.action === "string" && obj.action) lines.push(`Action: ${obj.action}`);
+    if (Array.isArray(obj.taskIds) && obj.taskIds.length) {
+      lines.push(`Tasks: ${obj.taskIds.join(", ")}`);
+    } else if (typeof obj.taskId === "string" && obj.taskId) {
+      lines.push(`Task: ${obj.taskId}`);
+    }
+    if (typeof obj.input === "string" && obj.input) lines.push(`Input: ${obj.input}`);
+    if (lines.length) return lines.join("\n");
+  }
+  if (typeUrl) {
+    const { "@type": _, ...rest } = obj;
+    return Object.keys(rest).length ? rest : undefined;
+  }
+  return payload;
+}
+
+function buildTerminalOutput(step: Payload, fields: {
+  command?: unknown;
+  output?: unknown;
+  stdout?: unknown;
+  stderr?: unknown;
+  exitCode?: unknown;
+  timedOut?: unknown;
+}): Payload | undefined {
+  const task = step.taskDetails;
+  const isDaemon = task?.isDaemon === true;
+  const background = Boolean(task?.movedToBackgroundAt);
+  const stopped = step.status?.endsWith("_CANCELED") && !step.error && isDaemon && background;
+  const outputText =
+    fields.output !== undefined
+      ? fields.output
+      : typeof task?.progress === "string" && task.progress
+        ? task.progress
+        : undefined;
+  const out: Payload = {};
+  if (fields.command !== undefined) out.command = fields.command;
+  if (outputText !== undefined) out.output = outputText;
+  if (fields.stdout !== undefined) out.stdout = fields.stdout;
+  if (fields.stderr !== undefined) out.stderr = fields.stderr;
+  if (fields.exitCode !== undefined) out.exitCode = fields.exitCode;
+  if (fields.timedOut !== undefined) out.timedOut = fields.timedOut;
+  if (isDaemon) out.isDaemon = true;
+  if (background) out.background = true;
+  if (typeof task?.id === "string" && task.id) out.taskId = task.id;
+  if (stopped) out.stopped = true;
+  return Object.keys(out).length ? out : undefined;
+}
+
 function genericDetails(step: Payload, data: Payload) {
   const info = data.result?.stepRenderInfo;
   const name = step.metadata?.toolCall?.name ?? "generic";
@@ -55,14 +109,17 @@ function genericDetails(step: Payload, data: Payload) {
   const blocks = Array.isArray(info.contentBlocks) ? info.contentBlocks : [];
   const terminal = blocks.find((b: Payload) => b?.terminal)?.terminal;
   const output = terminal
-    ? {
+    ? buildTerminalOutput(step, {
         command: terminal.command,
         output: terminal.output ?? terminal.combinedOutput,
         exitCode: terminal.exitCode,
-      }
+      })
     : typeof info.markdown === "string"
       ? info.markdown
-      : blocks.find((b: Payload) => typeof b?.markdown === "string")?.markdown ?? data.result?.payload;
+      : blocks.find((b: Payload) => typeof b?.markdown === "string")?.markdown ??
+        (typeof data.result?.result === "string" && data.result.result
+          ? data.result.result
+          : formatGenericPayload(data.result?.payload));
   return {
     name,
     kind: name === "write_file" ? "write" : genericKind(info),
@@ -94,8 +151,14 @@ export function toolDetails(step: Payload, diffs?: Payload[]) {
       const { combinedOutput, combinedOutputSnapshot, stdoutOutput, stdout, stderrOutput, stderr, exitCode, timedOut,
         proposedCommandLine, ...input } = data;
       const command = data.commandLine || proposedCommandLine || data.command;
-      return { ...card("execute", command, { output: combinedOutput?.full ?? combinedOutputSnapshot?.full,
-        stdout: stdoutOutput?.full ?? stdout, stderr: stderrOutput?.full ?? stderr, exitCode, timedOut }, at(data.cwd)),
+      const output = buildTerminalOutput(step, {
+        output: combinedOutput?.full ?? combinedOutputSnapshot?.full,
+        stdout: stdoutOutput?.full ?? stdout,
+        stderr: stderrOutput?.full ?? stderr,
+        exitCode,
+        timedOut,
+      });
+      return { ...card("execute", command, output, at(data.cwd)),
         rawInput: { ...input, commandLine: command } };
     }
     case "sendCommandInput":

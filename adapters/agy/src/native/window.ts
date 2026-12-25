@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { AapError } from "@anywhere-labs/aap";
 import type { Backend, Payload } from "./connect.js";
 import { hasPrompt } from "./history.js";
-import type { RecordView } from "./handoff.js";
+import { isIdleCompatibleStep, type RecordView } from "./handoff.js";
 
 export const initialSize = 50;
 const timeout = 8000;
@@ -192,9 +192,22 @@ export class StepWindow {
       }
       for (const i of this.prior.keys()) if (i >= start) this.prior.delete(i);
       const idle = !!(first.fullyIdle || first.status === "CASCADE_RUN_STATUS_IDLE") &&
-        steps.every(step => /_(DONE|ERROR|CANCELED|SKIPPED|CLEARED)$/.test(step.status));
+        steps.every(step => isIdleCompatibleStep(step));
+      const priorTurns = start === 0
+        ? 0
+        : this.starts.length
+          ? new Set(this.starts.filter(i => i < start)).size
+          : undefined;
       this.deadline(this.closed ? 0 : 30_000);
-      return { project, track: this.track, steps, startIndex: start, idle, context: first.contextWindowUsage };
+      return {
+        project,
+        track: this.track,
+        steps,
+        startIndex: start,
+        ...(priorTurns !== undefined ? { priorTurns } : {}),
+        idle,
+        context: first.contextWindowUsage,
+      };
     } catch (err) {
       this.close();
       signal?.throwIfAborted();

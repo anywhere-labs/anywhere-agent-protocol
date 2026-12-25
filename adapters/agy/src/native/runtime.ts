@@ -1,7 +1,7 @@
 import { slice, type StepWindow } from "./window.js";
 import { historyPage, type HistoryWindow } from "./pages.js";
 import { setTimeout as wait } from "node:timers/promises";
-import { changeMode, nativePreset, policyFor, readModes } from "./mode.js";
+import { changeMode, nativePreset, policyFor, readConfigPermissionPreset, readGlobalMode, readModes } from "./mode.js";
 import { isAgyPermissionPreset, type AgyPermissionPreset } from "../store.js";
 import { MediaCache } from "./media.js";
 import { selectCreationModel, selectedModel, setup } from "./models.js";
@@ -22,7 +22,7 @@ import { AapError, type CommandInvocation } from "@anywhere-labs/aap";
 import type { AgyNotificationHandler, AgyRequestHandler } from "../jsonrpc.js";
 import type { AgyContentBlock, AgySessionSetupResult } from "../types.js";
 import type { Backend, Payload } from "./connect.js";
-import { Handoff, readView, type RecordView } from "./handoff.js";
+import { Handoff, isBackgroundTaskStep, readView, type RecordView } from "./handoff.js";
 import { findSidecar } from "./plugin.js";
 import { desktopRunning, launch, serverPath, type NativeOptions } from "./server.js";
 import { localFolder, message, models, projectFor, projectSteps, type Projection } from "./trajectory.js";
@@ -112,7 +112,7 @@ function outcome(view: RecordView) {
   let last: Payload | undefined;
   for (let i = view.steps.length - 1; i >= (view.startIndex ?? 0); i--) {
     const step = view.steps[i];
-    if (step && !step.systemMessage) { last = step; break; }
+    if (step && !step.systemMessage && !isBackgroundTaskStep(step)) { last = step; break; }
   }
   return { stopReason: last?.status?.endsWith("_CANCELED") ? "cancelled" : "end_turn" };
 }
@@ -136,6 +136,7 @@ export class NativeRuntime {
   // Drafts survive a session/close + load cycle, but cease to override history after send.
   private readonly draftModels = new Map<string, string>();
   private lastPolicy?: AgyPermissionPreset[];
+  private lastGlobalMode?: AgyPermissionPreset;
   private readonly sessions = new Map<string, Session>();
   private foregroundDepth = 0;
   private foregroundIdle?: Promise<void>;
@@ -270,6 +271,8 @@ export class NativeRuntime {
   private modelsInFlight = new WeakMap<Backend, Promise<Catalog>>();
   private policyCache = new WeakMap<Backend, { expires: number; allowed: AgyPermissionPreset[] }>();
   private policyInFlight = new WeakMap<Backend, Promise<AgyPermissionPreset[]>>();
+  private globalModeCache = new WeakMap<Backend, { expires: number; mode: AgyPermissionPreset }>();
+  private globalModeInFlight = new WeakMap<Backend, Promise<AgyPermissionPreset>>();
   private commandsCache = new WeakMap<Backend, Map<string, { expires: number; entries: Map<string, Payload> }>>();
   private commandsInFlight = new WeakMap<Backend, Map<string, Promise<Map<string, Payload>>>>();
   private knownModes = new WeakMap<Backend, Map<string, { mode: AgyPermissionPreset; expires: number }>>();
@@ -328,6 +331,37 @@ export class NativeRuntime {
     // Only a managed backend can be retired and reused without a Sidecar.
     this.lastPolicy = backend.kind === "managed" && allowed.length ? allowed : undefined;
     return allowed;
+  }
+
+  private async globalMode(backend: Backend, signal?: AbortSignal, fresh = false): Promise<AgyPermissionPreset> {
+    if (!fresh) {
+      const cached = this.globalModeCache.get(backend);
+      if (cached && cached.expires > Date.now()) return cached.mode;
+      let pending = this.globalModeInFlight.get(backend);
+      if (!pending) {
+        pending = readGlobalMode(backend, {
+          geminiDir: this.options.geminiDir,
+          configDir: this.options.native.configDir,
+          signal: this.stop.signal,
+        }).then(mode => {
+          this.globalModeCache.set(backend, { mode, expires: Date.now() + POLICY_CACHE_MS });
+          this.lastGlobalMode = backend.kind === "managed" ? mode : undefined;
+          return mode;
+        }).finally(() => {
+          if (this.globalModeInFlight.get(backend) === pending) this.globalModeInFlight.delete(backend);
+        });
+        this.globalModeInFlight.set(backend, pending);
+      }
+      return awaitSignal(pending, signal);
+    }
+    const mode = await readGlobalMode(backend, {
+      geminiDir: this.options.geminiDir,
+      configDir: this.options.native.configDir,
+      signal,
+    });
+    this.globalModeCache.set(backend, { mode, expires: Date.now() + POLICY_CACHE_MS });
+    this.lastGlobalMode = backend.kind === "managed" ? mode : undefined;
+    return mode;
   }
 
   private async getCommands(server: Backend, id: string, projectId: string, model?: string, signal?: AbortSignal, fresh = false) {
@@ -393,7 +427,9 @@ export class NativeRuntime {
     }
     let pending = this.modesInFlight.get(server);
     if (!pending) {
-      pending = readModes(server, this.stop.signal).then(all => {
+      pending = (async () => {
+        const fallback = await this.globalMode(server, this.stop.signal);
+        const all = await readModes(server, this.stop.signal, fallback);
         let map = this.knownModes.get(server);
         if (!map) {
           map = new Map();
@@ -402,7 +438,7 @@ export class NativeRuntime {
         const expires = Date.now() + MODE_CACHE_MS;
         for (const [sid, mode] of all) map.set(sid, { mode, expires });
         return all;
-      }).finally(() => {
+      })().finally(() => {
         if (this.modesInFlight.get(server) === pending) this.modesInFlight.delete(server);
       });
       this.modesInFlight.set(server, pending);
@@ -419,20 +455,32 @@ export class NativeRuntime {
     catch { signal?.throwIfAborted(); return []; }
   }
 
+  async defaultMode(signal?: AbortSignal): Promise<AgyPermissionPreset> {
+    const localFallback = () => readConfigPermissionPreset(this.options.geminiDir, this.options.native.configDir) ?? "default";
+    if (!await this.handoff.canCreate()) return localFallback();
+    const backend = await this.handoff.current();
+    if ((!backend || backend.exited) && this.lastGlobalMode) return this.lastGlobalMode;
+    try { return await this.handoff.inspect(server => this.globalMode(server, signal)); }
+    catch { signal?.throwIfAborted(); return localFallback(); }
+  }
+
   async catalog(signal?: AbortSignal) {
     return this.handoff.inspect(server => this.getModels(server, signal, true));
   }
 
   private async list(signal?: AbortSignal) {
     return this.handoff.inspect(async backend => {
-      const { trajectorySummaries = {} } = await backend.call("GetAllCascadeTrajectories", {}, signal);
-      const sessions = this.summaries(trajectorySummaries);
+      const [{ trajectorySummaries = {} }, fallback] = await Promise.all([
+        backend.call("GetAllCascadeTrajectories", {}, signal),
+        this.globalMode(backend, signal),
+      ]);
+      const sessions = this.summaries(trajectorySummaries, false, fallback);
       this.recordModes(backend, sessions);
       return { sessions };
     });
   }
 
-  private summaries(rows: Record<string, Payload>, partial = false) {
+  private summaries(rows: Record<string, Payload>, partial = false, fallback: AgyPermissionPreset = "default") {
     return Object.entries(rows).map(([sessionId, row]) => {
       const rootId = typeof row.trajectoryMetadata?.rootConversationId === "string"
         ? row.trajectoryMetadata.rootConversationId
@@ -444,7 +492,7 @@ export class NativeRuntime {
       );
       return {
         sessionId,
-        nativeMode: partial && row.annotations === undefined ? undefined : nativePreset(row.annotations?.permissionPreset),
+        nativeMode: partial && row.annotations === undefined ? undefined : nativePreset(row.annotations?.permissionPreset, fallback),
         title: row.annotations?.title || row.summary,
         parentConversationId: row.parentConversationId || (rootId !== sessionId ? rootId : undefined),
         archived: partial && row.annotations === undefined ? undefined : !!row.annotations?.archived,
@@ -479,7 +527,10 @@ export class NativeRuntime {
             signal.throwIfAborted();
             activeServer = server;
             this.liveSummariesBackend = server;
-            const sessions = this.summaries(reply.updates ?? {}, true);
+            const fallback = await this.globalMode(server, signal).catch(
+              () => readConfigPermissionPreset(this.options.geminiDir, this.options.native.configDir) ?? "default",
+            );
+            const sessions = this.summaries(reply.updates ?? {}, true, fallback);
             this.recordModes(server, sessions);
             const deletes: string[] = reply.deletes ?? [];
             if (deletes.length) {
@@ -501,16 +552,20 @@ export class NativeRuntime {
 
   private async create(cwd: string, draft: Payload = {}, signal?: AbortSignal) {
     let allowedModes: AgyPermissionPreset[] = [];
+    let hostDefault: AgyPermissionPreset = "default";
     let catalog: Catalog = {};
     let availableCommands: ReturnType<typeof commandList> = [];
     let createdOn: Backend | undefined;
     const id = await this.handoff.create(async server => {
       createdOn = server;
       catalog = await this.getModels(server, signal, true);
-      allowedModes = await this.permissionPolicy(server, signal, true);
+      [allowedModes, hostDefault] = await Promise.all([
+        this.permissionPolicy(server, signal, true),
+        this.globalMode(server, signal, true),
+      ]);
       if (draft.mode !== undefined && !isAgyPermissionPreset(draft.mode))
         throw new AapError("invalid_argument", "Unknown Antigravity permission preset");
-      if (draft.mode && draft.mode !== "default" && !allowedModes.includes(draft.mode))
+      if (draft.mode && draft.mode !== hostDefault && !allowedModes.includes(draft.mode))
         throw new AapError("unsupported_capability", "Permission preset unavailable under host policy");
       selectCreationModel(catalog, draft);
       const projectId = await projectFor(server, cwd, signal);
@@ -526,9 +581,9 @@ export class NativeRuntime {
       return cascadeId as string;
     });
     this.session(id).catalog = catalog;
-    this.setKnownMode(createdOn ?? this.handoff.owner(id), id, "default");
+    this.setKnownMode(createdOn ?? this.handoff.owner(id), id, hostDefault);
     if ((draft.model || draft.thought_level) && catalog.currentModelId) this.draftModels.set(id, catalog.currentModelId);
-    return { ...setup(id, catalog), nativeMode: "default" as const, allowedModes, availableCommands, supportsRevert: this.handoff.owner(id)?.supportsRevert !== false };
+    return { ...setup(id, catalog), nativeMode: hostDefault, allowedModes, availableCommands, supportsRevert: this.handoff.owner(id)?.supportsRevert !== false };
   }
 
   private recordEditDiffs(state: Session, view: RecordView, index: number, edits: Payload[]): Payload[] {
@@ -759,7 +814,10 @@ export class NativeRuntime {
         state.previews = undefined;
         this.children.forget(id);
         if (lease.view.startIndex) this.emit("native/window", {
-          sessionId: id, start: lease.view.startIndex, track: lease.view.track,
+          sessionId: id,
+          start: lease.view.startIndex,
+          track: lease.view.track,
+          ...(lease.view.priorTurns !== undefined ? { priorTurns: lease.view.priorTurns } : {}),
         });
         await this.update(id, state, lease.backend, lease.view);
       } else { state.steps = lease.view.steps; state.wasRunning = !lease.view.idle; }
@@ -768,7 +826,16 @@ export class NativeRuntime {
       }
       const [rawCommands, nativeMode] = await Promise.all([commandsTask, modeTask]);
       const availableCommands = commandList(rawCommands);
-      return { ...setup(id, state.catalog), nativeMode, allowedModes, availableCommands, supportsRevert: lease.backend.supportsRevert !== false, active: !lease.view.idle, ...outcome(lease.view) };
+      return {
+        ...setup(id, state.catalog),
+        nativeMode,
+        allowedModes,
+        availableCommands,
+        supportsRevert: lease.backend.supportsRevert !== false,
+        ...(lease.view.priorTurns !== undefined ? { priorTurns: lease.view.priorTurns } : {}),
+        active: !lease.view.idle,
+        ...outcome(lease.view),
+      };
     } finally { lease.release(lease.view); }
     });
   }
@@ -845,7 +912,9 @@ export class NativeRuntime {
       if (!lease.view.idle) throw new AapError("busy", "Wait until the conversation is idle");
       this.lastPolicy = undefined;
       this.policyCache.delete(lease.backend);
-      const allowed = await changeMode(lease.backend, id, value, signal);
+      this.globalModeCache.delete(lease.backend);
+      const fallback = await this.globalMode(lease.backend, signal, true);
+      const allowed = await changeMode(lease.backend, id, value, signal, fallback);
       this.policyCache.set(lease.backend, { allowed, expires: Date.now() + POLICY_CACHE_MS });
       this.setKnownMode(lease.backend, id, value);
       if (lease.backend.kind === "managed") this.lastPolicy = allowed;

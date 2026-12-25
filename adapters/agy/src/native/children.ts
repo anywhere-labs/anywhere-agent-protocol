@@ -3,7 +3,7 @@ import { AapError } from "@anywhere-labs/aap";
 import type { AgyRequestHandler } from "../jsonrpc.js";
 import type { AgyContentBlock } from "../types.js";
 import type { Backend, Payload } from "./connect.js";
-import { readView, type Handoff, type RecordView } from "./handoff.js";
+import { isBackgroundTaskStep, readView, type Handoff, type RecordView } from "./handoff.js";
 import { message, projectSteps, type Projection } from "./trajectory.js";
 
 type Lease = Awaited<ReturnType<Handoff["acquire"]>>;
@@ -84,7 +84,9 @@ export class ChildTimelines {
       if (update.sessionUpdate !== "usage_update") this.emit({ sessionId: id, parentSessionId: parent, update });
     }, this.ask, indices);
     state.running = !view.idle;
-    const last = view.idle ? view.steps.slice().reverse().find(s => !s.systemMessage) : undefined;
+    const last = view.idle
+      ? view.steps.slice().reverse().find(s => s && !s.systemMessage && !isBackgroundTaskStep(s))
+      : undefined;
     // Cancellation before the first token leaves only a DONE user input.
     const cancelled = last?.status?.endsWith("_CANCELED") || (state.cancelling && last?.userInput);
     this.status(parent, id, state.running ? "running" : cancelled ? "cancelled" :

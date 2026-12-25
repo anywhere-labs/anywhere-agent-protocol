@@ -491,6 +491,24 @@ function nativeMessageId(update: unknown): string | undefined {
   return typeof value === "string" && value.length > 0 ? value : undefined;
 }
 
+function extractUpdateCreatedAt(update: unknown): string | undefined {
+  if (!isRecord(update)) return undefined;
+  return typeof update.createdAt === "string" && update.createdAt.length > 0 ? update.createdAt : undefined;
+}
+
+function mergeItemExt(
+  existing: Record<string, unknown> | undefined,
+  createdAt: string | undefined,
+  extra?: unknown,
+): Record<string, unknown> | undefined {
+  const out: Record<string, unknown> = existing ? { ...existing } : {};
+  if (isRecord(extra)) Object.assign(out, extra);
+  if (createdAt && typeof out["aap/created_at"] !== "string") {
+    out["aap/created_at"] = createdAt;
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
 const STREAM_FLUSH_INTERVAL_MS = 40;
 
 interface PendingDeltaItem {
@@ -1685,22 +1703,25 @@ export class AgyAgentAdapter implements AapHandler {
         const part = agyBlockToAapPart(raw.content as AgyContentBlock);
         if (!part) break;
         const nativeId = nativeMessageId(raw);
-        const acc = this.ensureTurnAccumulator(st, slotId);
-        this.upsertMessageChunk(st, acc, slotId, nativeId, part, raw.replace === true);
+        const createdAt = extractUpdateCreatedAt(raw);
+        const acc = this.ensureTurnAccumulator(st, slotId, createdAt);
+        this.upsertMessageChunk(st, acc, slotId, nativeId, part, raw.replace === true, createdAt);
         break;
       }
       case "agent_thought_chunk": {
         const content = raw.content as AgyContentBlock | undefined;
         if (!content || content.type !== "text") break;
         const nativeId = nativeMessageId(raw);
-        const acc = this.ensureTurnAccumulator(st, slotId);
-        this.upsertThinkingChunk(st, acc, slotId, nativeId, content.text, raw.replace === true);
+        const createdAt = extractUpdateCreatedAt(raw);
+        const acc = this.ensureTurnAccumulator(st, slotId, createdAt);
+        this.upsertThinkingChunk(st, acc, slotId, nativeId, content.text, raw.replace === true, createdAt);
         break;
       }
       case "tool_call":
       case "tool_call_update": {
-        const acc = this.ensureTurnAccumulator(st, slotId);
-        this.upsertToolCall(st, acc, slotId, raw as unknown as AgyToolCall);
+        const createdAt = extractUpdateCreatedAt(raw);
+        const acc = this.ensureTurnAccumulator(st, slotId, createdAt);
+        this.upsertToolCall(st, acc, slotId, raw as unknown as AgyToolCall, createdAt);
         break;
       }
       case "plan": {
@@ -1789,15 +1810,18 @@ export class AgyAgentAdapter implements AapHandler {
       case "notice": {
         const id = nativeMessageId(raw);
         if (!id || !raw.title || typeof raw.title !== "string" || typeof raw.kind !== "string" || !raw.kind) break;
-        const acc = this.ensureTurnAccumulator(st, slotId);
+        const createdAt = extractUpdateCreatedAt(raw);
+        const acc = this.ensureTurnAccumulator(st, slotId, createdAt);
         const existing = this.getTurnItem(st.sessionId, acc.turnId, id, slotId);
         if (existing && existing.type !== "notice") break;
         if (!existing) acc.itemCount++;
         acc.hasNonUser = true;
+        const nextExt = mergeItemExt(existing?.ext, createdAt, raw.ext);
         this.engine.upsertItem(st.sessionId, acc.turnId, {
           type: "notice", id, stable_id: id, kind: raw.kind, title: raw.title,
           seq: existing?.seq ?? this.engine.allocateItemSeq(st.sessionId, acc.turnId, slotId),
           ...(typeof raw.detail === "string" && raw.detail ? { detail: raw.detail } : {}),
+          ...(nextExt ? { ext: nextExt } : {}),
         }, { slotId, silent: st.replaying });
         break;
       }
@@ -1805,7 +1829,8 @@ export class AgyAgentAdapter implements AapHandler {
       case "context_compaction":
       case "checkpoint": {
         this.flushPendingDeltas(st.sessionId, slotId);
-        const acc = this.ensureTurnAccumulator(st, slotId);
+        const createdAt = extractUpdateCreatedAt(raw);
+        const acc = this.ensureTurnAccumulator(st, slotId, createdAt);
         const status = parseAgyCompactionStatus(raw.status ?? raw.state);
         const trigger = parseAgyCompactionTrigger(raw.trigger ?? raw.compactionTrigger);
         const tokensBefore =
@@ -1831,6 +1856,7 @@ export class AgyAgentAdapter implements AapHandler {
         const title = compactionTitleForStatus(status, raw.title);
         const nextExt: Record<string, unknown> = {
           ...(existing?.ext ?? {}),
+          ...(createdAt && typeof existing?.ext?.["aap/created_at"] !== "string" ? { "aap/created_at": createdAt } : {}),
           "aap/status": status,
           ...(trigger ?? acc.compactionTrigger ? { "aap/compaction_trigger": trigger ?? acc.compactionTrigger } : {}),
           ...(tokensBefore !== undefined ? { "aap/tokens_before": tokensBefore } : {}),
@@ -1886,10 +1912,11 @@ export class AgyAgentAdapter implements AapHandler {
     const part = agyBlockToAapPart(block);
     if (!part) return;
     const nativeId = nativeMessageId(raw);
+    const createdAt = extractUpdateCreatedAt(raw);
     const client = isRecord(raw) && typeof raw.clientMessageId === "string" ? raw.clientMessageId : undefined;
     if (slotId && st.subagentTurns.get(slotId)?.pendingLiveUserEchoItemIds.shift()) return;
     if (!slotId) {
-      if (this.swallowLiveEcho(st, nativeId, client)) return;
+      if (this.swallowLiveEcho(st, nativeId, client, createdAt)) return;
       const current = st.activeTurn;
       // agy acp replays one unlabelled text block per prompt. An attachment
       // and chunks carrying the same explicit message ID still belong together.
@@ -1898,8 +1925,8 @@ export class AgyAgentAdapter implements AapHandler {
         prior && prior.type === "user" && prior.parts.some(p => p.type === "text");
       if (current) this.splitTurnIfNeeded(st, current, nativeId, Boolean(prompt));
     }
-    const acc = this.ensureTurnAccumulator(st, slotId);
-    this.upsertUserChunk(st, acc, slotId, nativeId, part, client);
+    const acc = this.ensureTurnAccumulator(st, slotId, createdAt);
+    this.upsertUserChunk(st, acc, slotId, nativeId, part, client, createdAt);
   }
 
   private indexNativeBoundary(st: ManagedSessionState, turnId: ID, nativeId: ID): void {
@@ -1909,7 +1936,12 @@ export class AgyAgentAdapter implements AapHandler {
   }
 
   /** Live sends already laid down the user bubble; drop the echoed `user_message_chunk`. */
-  protected swallowLiveEcho(st: ManagedSessionState, nativeId: string | undefined, client?: string): boolean {
+  protected swallowLiveEcho(
+    st: ManagedSessionState,
+    nativeId: string | undefined,
+    client?: string,
+    createdAt?: string,
+  ): boolean {
     const acc = st.activeTurn;
     if (!acc || st.replaying) return false;
     if (nativeId && acc.echoedUserMessageIds.has(nativeId)) return true;
@@ -1926,8 +1958,13 @@ export class AgyAgentAdapter implements AapHandler {
       acc.pendingLiveUserEchoItemIds.splice(index, 1);
       acc.echoedUserMessageIds.add(nativeId);
       if (!item.stable_id) {
+        const nextExt = mergeItemExt(item.ext, createdAt);
         this.pendingDeltas.delete(this.deltaKey(st.sessionId, acc.turnId, echoId));
-        this.engine.upsertItem(st.sessionId, acc.turnId, { ...item, stable_id: nativeId });
+        this.engine.upsertItem(st.sessionId, acc.turnId, {
+          ...item,
+          stable_id: nativeId,
+          ...(nextExt ? { ext: nextExt } : {}),
+        });
         this.indexNativeBoundary(st, acc.turnId, nativeId);
       }
     }
@@ -1969,15 +2006,18 @@ export class AgyAgentAdapter implements AapHandler {
     nativeId: string | undefined,
     part: ContentPart,
     client?: string,
+    createdAt?: string,
   ): void {
     if (!slotId && nativeId) this.indexNativeBoundary(st, acc.turnId, nativeId);
     const targetId = nativeId ?? acc.activeUserItemId ?? `usr_${acc.turnId}`;
     const existing = this.getTurnItem(st.sessionId, acc.turnId, targetId, slotId);
     if (existing && existing.type === "user") {
       acc.activeUserItemId = targetId;
+      const nextExt = mergeItemExt(existing.ext, createdAt);
       const updated = {
         ...existing,
         ...(nativeId ? { stable_id: nativeId } : {}),
+        ...(nextExt ? { ext: nextExt } : {}),
         parts: this.mergeParts(existing.parts, part),
       };
       if (acc.itemCount === 1) acc.firstUserIsCompact = isCompactUserItem(updated);
@@ -1995,6 +2035,7 @@ export class AgyAgentAdapter implements AapHandler {
       seq,
     );
     acc.activeUserItemId = itemId;
+    const nextExt = mergeItemExt(undefined, createdAt);
     const created = {
       id: itemId,
       ...(nativeId ? { stable_id: nativeId } : {}),
@@ -2002,6 +2043,7 @@ export class AgyAgentAdapter implements AapHandler {
       type: "user" as const,
       ...(client ? { client_msg_id: client } : {}),
       parts: [part],
+      ...(nextExt ? { ext: nextExt } : {}),
     };
     acc.itemCount += 1;
     if (acc.itemCount === 1) acc.firstUserIsCompact = isCompactUserItem(created);
@@ -2018,16 +2060,19 @@ export class AgyAgentAdapter implements AapHandler {
     nativeId: string | undefined,
     part: ContentPart,
     replace = false,
+    createdAt?: string,
   ): void {
     let itemId = nativeId ? acc.activeMessageByNativeId.get(nativeId) : acc.activeMessageItemId;
     const existing = itemId ? this.getTurnItem(st.sessionId, acc.turnId, itemId, slotId) : undefined;
     if (existing && existing.type === "message") {
+      const nextExt = mergeItemExt(existing.ext, createdAt);
       this.queueDeltaItem(
         st.sessionId,
         acc.turnId,
         {
           ...existing,
           ...(nativeId ? { stable_id: nativeId } : {}),
+          ...(nextExt ? { ext: nextExt } : {}),
           parts: replace ? [part] : this.mergeParts(existing.parts, part),
         },
         { slotId, ...(st.replaying ? { silent: true } : {}) },
@@ -2045,6 +2090,7 @@ export class AgyAgentAdapter implements AapHandler {
     acc.activeMessageItemId = itemId;
     acc.itemCount += 1;
     acc.hasNonUser = true;
+    const nextExt = mergeItemExt(undefined, createdAt);
     this.queueDeltaItem(
       st.sessionId,
       acc.turnId,
@@ -2054,6 +2100,7 @@ export class AgyAgentAdapter implements AapHandler {
         seq,
         type: "message",
         parts: [part],
+        ...(nextExt ? { ext: nextExt } : {}),
       },
       { slotId, ...(st.replaying ? { silent: true } : {}) },
     );
@@ -2066,16 +2113,19 @@ export class AgyAgentAdapter implements AapHandler {
     nativeId: string | undefined,
     text: string,
     replace = false,
+    createdAt?: string,
   ): void {
     let itemId = nativeId ? acc.activeThoughtByNativeId.get(nativeId) : acc.activeThoughtItemId;
     const existing = itemId ? this.getTurnItem(st.sessionId, acc.turnId, itemId, slotId) : undefined;
     if (existing && existing.type === "thinking") {
+      const nextExt = mergeItemExt(existing.ext, createdAt);
       this.queueDeltaItem(
         st.sessionId,
         acc.turnId,
         {
           ...existing,
           ...(nativeId ? { stable_id: nativeId } : {}),
+          ...(nextExt ? { ext: nextExt } : {}),
           text: replace ? text : existing.text + text,
         },
         { slotId, ...(st.replaying ? { silent: true } : {}) },
@@ -2093,6 +2143,7 @@ export class AgyAgentAdapter implements AapHandler {
     acc.activeThoughtItemId = itemId;
     acc.itemCount += 1;
     acc.hasNonUser = true;
+    const nextExt = mergeItemExt(undefined, createdAt);
     this.queueDeltaItem(
       st.sessionId,
       acc.turnId,
@@ -2102,6 +2153,7 @@ export class AgyAgentAdapter implements AapHandler {
         seq,
         type: "thinking",
         text,
+        ...(nextExt ? { ext: nextExt } : {}),
       },
       { slotId, ...(st.replaying ? { silent: true } : {}) },
     );
@@ -2112,6 +2164,7 @@ export class AgyAgentAdapter implements AapHandler {
     acc: ManagedTurnAccumulator,
     slotId: ID | undefined,
     patch: AgyToolCall,
+    createdAt?: string,
   ): void {
     if (!patch || typeof patch.toolCallId !== "string" || patch.toolCallId.length === 0) return;
     acc.activeMessageItemId = undefined;
@@ -2138,7 +2191,9 @@ export class AgyAgentAdapter implements AapHandler {
     if (!this.acp && !slotId && (patch.kind === "edit" || patch.kind === "write")) {
       (st.nativeTools ??= new Map()).set(patch.toolCallId, acc.turnId);
     }
-    const item = mergeAgyToolCallIntoItem(existingTool, patch, seq);
+    const mergedItem = mergeAgyToolCallIntoItem(existingTool, patch, seq);
+    const nextExt = mergeItemExt(mergedItem.ext, createdAt);
+    const item = nextExt ? { ...mergedItem, ext: nextExt } : mergedItem;
     const isTodoTool = !slotId && (isAgyUpdateStepsTool(patch.name) || isAgyUpdateStepsTool(item.title));
     const isIncrementalToolProgress =
       !isTodoTool &&
@@ -2270,7 +2325,11 @@ export class AgyAgentAdapter implements AapHandler {
     }
   }
 
-  protected ensureTurnAccumulator(st: ManagedSessionState, slotId?: ID): ManagedTurnAccumulator {
+  protected ensureTurnAccumulator(
+    st: ManagedSessionState,
+    slotId?: ID,
+    startedAtOverride?: string,
+  ): ManagedTurnAccumulator {
     if (slotId) {
       let acc = st.subagentTurns.get(slotId);
       if (!acc) {
@@ -2293,7 +2352,7 @@ export class AgyAgentAdapter implements AapHandler {
             id: turnId,
             seq,
             status: st.replaying ? "completed" : "running",
-            started_at: nowIso,
+            started_at: startedAtOverride ?? nowIso,
             items: [],
           },
           { slotId, ...(st.replaying ? { preserveUpdatedAt: true, silent: true } : {}) },
@@ -2310,8 +2369,8 @@ export class AgyAgentAdapter implements AapHandler {
       const seq = next === 1 && st.historyWindow ? st.historyWindow.start + 1 : next;
       const turnId = `turn_${seq}`;
       const startedAt = st.replaying
-        ? (st.hydratingUpdatedAt ?? new Date().toISOString())
-        : new Date().toISOString();
+        ? (startedAtOverride ?? st.hydratingUpdatedAt ?? new Date().toISOString())
+        : (startedAtOverride ?? new Date().toISOString());
       this.engine.upsertTurn(
         st.sessionId,
         {
@@ -2456,6 +2515,9 @@ export class AgyAgentAdapter implements AapHandler {
           const last = this.engine.getTurns(st.sessionId).at(-1);
           if (last) this.engine.upsertTurn(st.sessionId, { ...last, status: "interrupted" }, { silent: true, preserveUpdatedAt: true });
         }
+      }
+      if (typeof loaded.priorTurns === "number") {
+        this.engine.setHistoricalTurnCount(sessionId, loaded.priorTurns);
       }
       this.applySetup(st, loaded);
       const transcriptMeta = this.acp ? await this.readTranscriptMetadataFallback(st).catch(() => null) : null;
@@ -2947,7 +3009,10 @@ export class AgyAgentAdapter implements AapHandler {
     if (!this.acp) {
       const { rpc } = await this.pool.ensureWorker(this.createAppDataDirValue);
       const allowed = rpc instanceof NativeRuntime ? await rpc.permissionOptions(ctx.signal) : [];
-      const fallbackMode = allowed.includes(defaultPreset) ? defaultPreset : "default";
+      const hostDefault = rpc instanceof NativeRuntime ? await rpc.defaultMode(ctx.signal) : "default";
+      const fallbackMode = allowed.includes(hostDefault)
+        ? hostDefault
+        : (allowed.includes("default") ? "default" : allowed[0] ?? "default");
       if (allowed.length) selections.push(modeSelection(
         isAgyPermissionPreset(draft.mode) && allowed.includes(draft.mode) ? draft.mode : fallbackMode, allowed));
     }
@@ -3099,7 +3164,7 @@ export class AgyAgentAdapter implements AapHandler {
 
     const selectionValues: Record<string, SelectionValue> = {};
     for (const [id, value] of Object.entries(selections)) {
-      if (id === "agent" || (id === "mode" && (this.acp || value === "default"))) continue;
+      if (id === "agent" || (id === "mode" && (this.acp || value === st.nativeMode))) continue;
       // The native backend already started on the validated concrete variant.
       if (!this.acp && (id === "model" || id === "thought_level")) continue;
       selectionValues[id] = value;
@@ -4681,6 +4746,9 @@ export class AgyAgentAdapter implements AapHandler {
       if (!st) return;
       if (method === "native/window" && st.replaying && typeof params.start === "number" && typeof params.track === "string") {
         st.historyWindow = { start: params.start, track: params.track };
+        if (typeof params.priorTurns === "number" && params.priorTurns > 0) {
+          this.engine.setHistoricalTurnCount(st.sessionId, params.priorTurns);
+        }
         return;
       }
       if (method === "native/checklist") {

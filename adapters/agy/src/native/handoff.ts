@@ -18,11 +18,21 @@ export type RecordView = {
   steps: Payload[];
   /** First populated index in `steps` when older steps were omitted for a huge trajectory. */
   startIndex?: number;
+  /** Number of user turns strictly preceding `startIndex`, when known from `turnsUpdate`. */
+  priorTurns?: number;
   context?: Payload;
 };
 
-function isTerminalStep(step: Payload | undefined): boolean {
-  return !step || TERMINAL_STEP_RE.test(step.status);
+export function isBackgroundTaskStep(step: Payload | undefined): boolean {
+  return step?.taskDetails?.isDaemon === true || Boolean(step?.taskDetails?.movedToBackgroundAt);
+}
+
+export function isDetachedBackgroundStep(step: Payload | undefined): boolean {
+  return step?.status === "CORTEX_STEP_STATUS_RUNNING" && isBackgroundTaskStep(step);
+}
+
+export function isIdleCompatibleStep(step: Payload | undefined): boolean {
+  return !step || TERMINAL_STEP_RE.test(step.status) || isDetachedBackgroundStep(step);
 }
 
 function buildWindowedSteps(totalSteps: number, offset: number, slice: Payload[]): { steps: Payload[]; startIndex: number } {
@@ -46,7 +56,7 @@ async function readTailFromStream(
   totalSteps: number,
   offset: number,
   signal?: AbortSignal,
-): Promise<{ steps: Payload[]; startIndex: number; idle: boolean; context?: Payload } | undefined> {
+): Promise<{ steps: Payload[]; startIndex: number; priorTurns?: number; idle: boolean; context?: Payload } | undefined> {
   const ctrl = new AbortController();
   const timeout = AbortSignal.timeout(8000);
   const combined = signal ? AbortSignal.any([signal, ctrl.signal, timeout]) : AbortSignal.any([ctrl.signal, timeout]);
@@ -83,10 +93,21 @@ async function readTailFromStream(
         steps[idx] = step;
       }
       const idle = (update.fullyIdle || update.status === "CASCADE_RUN_STATUS_IDLE") &&
-        ordered.every(([, step]) => isTerminalStep(step));
+        ordered.every(([, step]) => isIdleCompatibleStep(step));
+      const turns: Payload[] = Array.isArray(update.turnsUpdate?.turns) ? update.turnsUpdate.turns : [];
+      const priorTurns = startIndex === 0
+        ? 0
+        : turns.length
+          ? new Set(
+              turns
+                .map(t => t?.startStepIndex ?? 0)
+                .filter((idx): idx is number => Number.isSafeInteger(idx) && idx >= 0 && idx < startIndex),
+            ).size
+          : undefined;
       return {
         steps,
         startIndex,
+        ...(priorTurns !== undefined ? { priorTurns } : {}),
         idle,
         context: update.contextWindowUsage,
       };
@@ -105,7 +126,7 @@ async function readTailSteps(
   track: string,
   totalSteps: number,
   signal?: AbortSignal,
-): Promise<{ steps: Payload[]; startIndex: number; idle?: boolean; context?: Payload } | undefined> {
+): Promise<{ steps: Payload[]; startIndex: number; priorTurns?: number; idle?: boolean; context?: Payload } | undefined> {
   const initialOffset = Math.max(0, totalSteps - TAIL_STEP_WINDOW);
   if (backend.supportsStepPages !== false) {
     try {
@@ -135,7 +156,7 @@ async function readTailSteps(
       }
       if (slice.length > 0) {
         const { steps, startIndex } = buildWindowedSteps(totalSteps, offset, slice);
-        const idle = slice.every(step => isTerminalStep(step));
+        const idle = slice.every(step => isIdleCompatibleStep(step));
         return { steps, startIndex, idle };
       }
     } catch {
@@ -183,6 +204,7 @@ export async function readView(backend: Backend, id: string, signal?: AbortSigna
         track,
         steps: tail.steps,
         ...(tail.startIndex > 0 ? { startIndex: tail.startIndex } : {}),
+        ...(tail.priorTurns !== undefined ? { priorTurns: tail.priorTurns } : {}),
         ...(tail.context ? { context: tail.context } : {}),
         idle: tail.idle ?? true,
       };
@@ -219,6 +241,7 @@ export async function readView(backend: Backend, id: string, signal?: AbortSigna
         track,
         steps: tail.steps,
         ...(tail.startIndex > 0 ? { startIndex: tail.startIndex } : {}),
+        ...(tail.priorTurns !== undefined ? { priorTurns: tail.priorTurns } : {}),
         context: tail.context ?? context,
         idle: (tail.idle ?? true) && (statusIdle || tail.idle !== undefined),
       };
@@ -231,7 +254,7 @@ export async function readView(backend: Backend, id: string, signal?: AbortSigna
   return {
     project, track, steps,
     context,
-    idle: statusIdle && steps.every(step => isTerminalStep(step)),
+    idle: statusIdle && steps.every(step => isIdleCompatibleStep(step)),
   };
 }
 

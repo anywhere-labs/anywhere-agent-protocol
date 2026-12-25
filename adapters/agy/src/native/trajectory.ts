@@ -125,14 +125,19 @@ export function projectSteps(id: string, view: RecordView, state: Projection, se
   for (const [index, step] of targets) {
     const prev = state.steps[index];
     const messageId = view.track + ":" + index;
+    const createdAt =
+      typeof step.metadata?.createdAt === "string" && step.metadata.createdAt
+        ? step.metadata.createdAt
+        : undefined;
+    const metaCreated = createdAt ? { createdAt } : {};
     const chunk = (sessionUpdate: string, text: string) => {
-      if (text) emit({ sessionUpdate, messageId, content: { type: "text", text } });
+      if (text) emit({ sessionUpdate, messageId, ...metaCreated, content: { type: "text", text } });
     };
     if (step.userInput) {
       if (!prev) {
         const input = step.userInput;
         const user = (content: AgyContentBlock) => emit({ sessionUpdate: "user_message_chunk", messageId,
-          clientMessageId: input.clientMessageId, content });
+          ...metaCreated, clientMessageId: input.clientMessageId, content });
         const text = input.userResponse || (input.items ?? []).map((part: Payload) => {
           const name = part.item?.slashCommand?.info?.name;
           return name ? "/" + name + " " : part.text ?? "";
@@ -158,7 +163,7 @@ export function projectSteps(id: string, view: RecordView, state: Projection, se
           tokensAfter = usage([candidate])?.used;
           if (tokensAfter) break;
         }
-        emit({ sessionUpdate: "checkpoint", messageId,
+        emit({ sessionUpdate: "checkpoint", messageId, ...metaCreated,
           status: step.status.endsWith("_DONE") || step.status.endsWith("_CLEARED") ? "completed" : step.status.endsWith("_CANCELED") ? "cancelled" :
             step.status.endsWith("_ERROR") ? "failed" : "running",
           summary: step.checkpoint?.sessionSummary || step.checkpoint?.userIntent,
@@ -173,20 +178,20 @@ export function projectSteps(id: string, view: RecordView, state: Projection, se
         try {
           const args = JSON.parse(call.argumentsJson);
           if (Array.isArray(args.steps)) emit({ sessionUpdate: "tool_call", toolCallId: call.id ?? messageId,
-            title: "update_steps", name: "update_steps", rawInput: args, status: "completed" });
+            ...metaCreated, title: "update_steps", name: "update_steps", rawInput: args, status: "completed" });
         } catch { /* Partial JSON is retried on the next update. */ }
       }
-      for (const [field, kind] of [["response", "agent_message_chunk"], ["thinking", "agent_thought_chunk"]] as const) {
+      for (const [field, kind] of [["thinking", "agent_thought_chunk"], ["response", "agent_message_chunk"]] as const) {
         const old = prev?.plannerResponse?.[field] ?? "";
         const next = step.plannerResponse[field] ?? "";
         if (typeof next !== "string" || next === old) continue;
         if (next.startsWith(old)) chunk(kind, next.slice(old.length));
-        else emit({ sessionUpdate: kind, messageId, replace: true, content: { type: "text", text: next } });
+        else emit({ sessionUpdate: kind, messageId, ...metaCreated, replace: true, content: { type: "text", text: next } });
       }
     } else if (step.errorMessage || step.type === "CORTEX_STEP_TYPE_ERROR_MESSAGE") {
       const { error, shouldShowUser } = step.errorMessage ?? {};
       if (shouldShowUser !== false && !isDeepStrictEqual(prev, step)) {
-        emit({ sessionUpdate: "notice", messageId, kind: "error",
+        emit({ sessionUpdate: "notice", messageId, ...metaCreated, kind: "error",
           title: error?.shortError || "Error", detail: error?.userErrorMessage });
       }
     } else if (step.systemMessage) {
@@ -194,20 +199,65 @@ export function projectSteps(id: string, view: RecordView, state: Projection, se
       const { renderInfo, eventType } = step.systemMessage;
       if (renderInfo && !renderInfo.hidden && !isDeepStrictEqual(prev, step)) {
         const blocks: Payload[] = renderInfo.contentBlocks ?? [];
-        const detail = renderInfo.markdown ?? blocks.map(b => b.markdown ?? b.terminal?.output).filter(Boolean).join("\n");
-        if (renderInfo.title || detail) emit({ sessionUpdate: "notice", messageId,
-          kind: eventType || "info", title: renderInfo.title || "Antigravity", detail });
+        const terminalBlock = blocks.find((b: Payload) => b?.terminal)?.terminal;
+        const isTaskNotification = eventType === "task_notification" || Boolean(terminalBlock);
+        let detail: string | undefined;
+        let ext: Record<string, unknown> | undefined;
+        if (isTaskNotification) {
+          const exitCode = typeof terminalBlock?.exitCode === "number" ? terminalBlock.exitCode : undefined;
+          const command = typeof terminalBlock?.command === "string" && terminalBlock.command.trim()
+            ? terminalBlock.command.trim()
+            : undefined;
+          const markdownText = typeof renderInfo.markdown === "string" && renderInfo.markdown.trim()
+            ? renderInfo.markdown.trim()
+            : blocks
+                .map((b: Payload) => b?.markdown)
+                .filter((v): v is string => typeof v === "string" && Boolean(v.trim()))
+                .join("\n");
+          const statusLine = exitCode !== undefined
+            ? (exitCode === 0 ? "Completed (exit code 0)" : `Exited with code ${exitCode}`)
+            : undefined;
+          detail = [statusLine, markdownText].filter(Boolean).join("\n") || undefined;
+          const srcStep = step.metadata?.sourceSteps?.[0];
+          const sourceItemId =
+            typeof srcStep?.stepIndex === "number" && Number.isSafeInteger(srcStep.stepIndex)
+              ? `${view.track}:${srcStep.stepIndex}`
+              : undefined;
+          const meta: Record<string, unknown> = {};
+          if (sourceItemId) meta["agy/source_item_id"] = sourceItemId;
+          if (exitCode !== undefined) meta["agy/exit_code"] = exitCode;
+          if (command) meta["agy/command"] = command;
+          if (Object.keys(meta).length) ext = meta;
+        } else {
+          detail = renderInfo.markdown ?? (blocks.map(b => b.markdown).filter(Boolean).join("\n") || undefined);
+        }
+        if (renderInfo.title || detail) {
+          emit({
+            sessionUpdate: "notice",
+            messageId,
+            ...metaCreated,
+            kind: eventType || (isTaskNotification ? "task_notification" : "info"),
+            title: renderInfo.title || "Antigravity",
+            ...(detail ? { detail } : {}),
+            ...(ext ? { ext } : {}),
+          });
+        }
       }
     } else {
       const waiting = step.status?.endsWith("_WAITING");
       if (!waiting && !prev?.status?.endsWith("_WAITING") && step.generic?.result?.stepRenderInfo?.hidden) continue;
+      const stoppedDaemon =
+        step.status?.endsWith("_CANCELED") &&
+        !step.error &&
+        step.taskDetails?.isDaemon === true &&
+        Boolean(step.taskDetails?.movedToBackgroundAt);
       const tool = {
         toolCallId: messageId, ...toolDetails(step, state.diffs?.get(index)),
-        status: waiting ? "pending" : /_(DONE|SKIPPED|CLEARED)$/.test(step.status) ? "completed" :
+        status: waiting ? "pending" : stoppedDaemon || /_(DONE|SKIPPED|CLEARED)$/.test(step.status) ? "completed" :
           /_(ERROR|CANCELED)$/.test(step.status) ? "failed" : "in_progress",
       };
       if (!isDeepStrictEqual(prev, step)) {
-        emit({ sessionUpdate: prev ? "tool_call_update" : "tool_call", ...tool });
+        emit({ sessionUpdate: prev ? "tool_call_update" : "tool_call", ...metaCreated, ...tool });
       }
       for (const result of step.invokeSubagent?.results ?? []) {
         if (result.conversationId && !isDeepStrictEqual(prev, step)) emit({

@@ -117,6 +117,7 @@ interface SessionRecord {
   load: LoadState;
   epoch: string;
   turns: Map<ID, Turn>;
+  historicalTurnCount: number;
   nextTurnSeq: number;
   nextItemSeqByTurn: Map<ID, number>;
   queued: QueuedMessage[];
@@ -246,6 +247,7 @@ export class AapSessionEngine {
       load: options?.load ? structuredClone(options.load) : { state: "ready" },
       epoch: options?.epoch ?? `ep_${randomUUID()}`,
       turns: new Map(),
+      historicalTurnCount: 0,
       nextTurnSeq: 1,
       nextItemSeqByTurn: new Map(),
       queued: [],
@@ -274,7 +276,7 @@ export class AapSessionEngine {
   private recomputeDerivedSessionFields(rec: SessionRecord): void {
     const blockingInteractions = [...rec.interactions.values()].filter((i) => i.blocking);
     rec.session.pending_interaction_count = blockingInteractions.length;
-    rec.session.turn_count = rec.turns.size;
+    rec.session.turn_count = rec.historicalTurnCount + rec.turns.size;
     if (blockingInteractions.length > 0 && rec.baseStatus !== "error") {
       rec.session.status = "waiting_interaction";
     } else {
@@ -561,6 +563,15 @@ export class AapSessionEngine {
     return watcher.queue;
   }
 
+  setHistoricalTurnCount(sessionId: ID, count: number): void {
+    const rec = this.requireRecord(sessionId);
+    const normalized = Number.isFinite(count) && count > 0 ? Math.trunc(count) : 0;
+    if (rec.historicalTurnCount === normalized) return;
+    rec.historicalTurnCount = normalized;
+    this.recomputeDerivedSessionFields(rec);
+    this.broadcastSessionHeader(rec);
+  }
+
   /**
    * Rotates `epoch` (for `rewind` or re-hydration of an underlying runtime without stable persistent IDs),
    * optionally replacing turns, and immediately pushes a fresh `snapshot` frame to all active watchers.
@@ -568,6 +579,7 @@ export class AapSessionEngine {
   resetTimelineEpoch(sessionId: ID, newTurns: Turn[] = [], newEpoch = `ep_${randomUUID()}`): string {
     const rec = this.requireRecord(sessionId);
     rec.epoch = newEpoch;
+    rec.historicalTurnCount = 0;
     // Pending callbacks keep their original maps and cannot affect a later epoch.
     rec.clientMsgCache = new Map();
     rec.pendingSends = new Map();
