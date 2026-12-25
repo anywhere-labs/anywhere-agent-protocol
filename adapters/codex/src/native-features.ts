@@ -19,11 +19,12 @@ export class Features {
   terminals?: Array<{ processId: string; command: string; cwd: string }>;
   constructor(private rpc: CodexRpcLike, private engine: AapSessionEngine, private id: string) {}
 
-  load(cwd: string, force = false) {
+  load(cwd: string, force = false, opts?: { signal?: AbortSignal; timeoutMs?: number }) {
     if (this.loaded && !force) return this.loaded;
+    const rpcOpts = opts ? { ...(opts.signal ? { signal: opts.signal } : {}), ...(opts.timeoutMs !== undefined ? { timeoutMs: opts.timeoutMs } : {}) } : undefined;
     const task = Promise.all([
-      this.rpc.request<{ data: { skills: Skill[] }[] }>("skills/list", { cwds: [cwd], forceReload: force }).catch(() => undefined),
-      this.rpc.request<{ data: Mode[] }>("collaborationMode/list", {}).catch(() => undefined),
+      this.rpc.request<{ data: { skills: Skill[] }[] }>("skills/list", { cwds: [cwd], forceReload: force }, rpcOpts).catch(() => undefined),
+      this.rpc.request<{ data: Mode[] }>("collaborationMode/list", {}, rpcOpts).catch(() => undefined),
     ]).then(([skills, modes]) => {
       if (task !== this.loaded) return;
       this.skills.clear();
@@ -67,25 +68,27 @@ export class Features {
   }
 
   private refreshing?: Promise<void>;
-  refreshQueue(threadId: string): Promise<void> {
+  refreshQueue(threadId: string, opts?: { signal?: AbortSignal; timeoutMs?: number }): Promise<void> {
     const previous = this.refreshing;
     const task = (previous ?? Promise.resolve()).catch(() => undefined)
-      .then(() => this.readQueue(threadId))
+      .then(() => this.readQueue(threadId, opts))
       .finally(() => { if (this.refreshing === task) this.refreshing = undefined; });
     return this.refreshing = task;
   }
 
-  private async readQueue(threadId: string) {
+  private async readQueue(threadId: string, opts?: { signal?: AbortSignal; timeoutMs?: number }) {
     if (this.queue === false) return;
     const version = ++this.queueVersion;
     const existing = this.engine.getQueued(this.id);
     const queue: QueuedMessage[] = [];
     const inputs = new Map<string, unknown[]>();
+    const rpcOpts = opts ? { ...(opts.signal ? { signal: opts.signal } : {}), ...(opts.timeoutMs !== undefined ? { timeoutMs: opts.timeoutMs } : {}) } : undefined;
     let cursor: string | undefined;
     try {
       do {
+        if (opts?.signal?.aborted) return;
         const page: { data: Array<{ id: string; input: unknown[]; clientUserMessageId: string }>; nextCursor?: string } =
-          await this.rpc.request("thread/queue/list", { threadId, cursor });
+          await this.rpc.request("thread/queue/list", { threadId, cursor }, rpcOpts);
         if (version !== this.queueVersion) return;
         for (const item of page.data) {
           inputs.set(item.id, item.input);
