@@ -11,6 +11,10 @@ export const REQUEST_RESOLVED = Symbol("serverRequest/resolved");
 
 /** Default per-request ceiling so a stalled or oversized Codex app-server reply never hangs indefinitely. */
 export const DEFAULT_CODEX_RPC_TIMEOUT_MS = 45_000;
+/** Default WebSocket keepalive interval for bridge connections. */
+export const DEFAULT_WS_PING_INTERVAL_MS = 15_000;
+/** Default WebSocket pong deadline before treating a bridge connection as dead. */
+export const DEFAULT_WS_PONG_TIMEOUT_MS = 5_000;
 
 export interface RpcErrorObject {
   code: number;
@@ -58,6 +62,10 @@ export interface CodexRpcOptions {
   onStderr?: (line: string) => void;
   /** Default timeout in ms for `request()` calls (defaults to `DEFAULT_CODEX_RPC_TIMEOUT_MS`). */
   requestTimeoutMs?: number;
+  /** WebSocket ping interval in ms (`0` disables keepalive pings; defaults to `DEFAULT_WS_PING_INTERVAL_MS`). */
+  wsPingIntervalMs?: number;
+  /** WebSocket pong deadline in ms (defaults to `DEFAULT_WS_PONG_TIMEOUT_MS`). */
+  wsPongTimeoutMs?: number;
 }
 
 interface Pending {
@@ -102,12 +110,26 @@ export class CodexRpc implements CodexRpcLike {
   private readonly child?: ChildProcess;
   private readonly onStderr?: (line: string) => void;
   private readonly defaultTimeoutMs: number;
+  private wsPingTimer?: NodeJS.Timeout;
+  private wsPongTimer?: NodeJS.Timeout;
 
   constructor(options: CodexRpcOptions = {}, private readonly socket?: WebSocket) {
     this.onStderr = options.onStderr;
     this.defaultTimeoutMs = options.requestTimeoutMs ?? DEFAULT_CODEX_RPC_TIMEOUT_MS;
     if (socket) {
-      socket.on("message", (data) => this.onLine(data.toString()));
+      const clearPongTimer = () => {
+        if (this.wsPongTimer) {
+          clearTimeout(this.wsPongTimer);
+          this.wsPongTimer = undefined;
+        }
+      };
+      socket.on("message", (data) => {
+        clearPongTimer();
+        this.onLine(data.toString());
+      });
+      socket.on("pong", () => {
+        clearPongTimer();
+      });
       socket.on("error", (err) => {
         const msg = err instanceof Error && err.message ? err.message : "unknown error";
         this.shutdown(`Desktop transport failed: ${msg}`);
@@ -116,6 +138,11 @@ export class CodexRpc implements CodexRpcLike {
         const detail = reason?.length ? reason.toString() : "";
         this.shutdown(detail ? `Desktop disconnected (${code}): ${detail}` : `Desktop disconnected (${code})`);
       });
+      const pingIntervalMs = options.wsPingIntervalMs ?? DEFAULT_WS_PING_INTERVAL_MS;
+      const pongTimeoutMs = options.wsPongTimeoutMs ?? DEFAULT_WS_PONG_TIMEOUT_MS;
+      if (Number.isFinite(pingIntervalMs) && pingIntervalMs > 0 && Number.isFinite(pongTimeoutMs) && pongTimeoutMs > 0) {
+        this.startWsKeepalive(socket, pingIntervalMs, pongTimeoutMs);
+      }
       return;
     }
     const env = sanitizeChildEnv(process.env, options.env);
@@ -293,9 +320,53 @@ export class CodexRpc implements CodexRpcLike {
     }
   }
 
+  private startWsKeepalive(socket: WebSocket, pingIntervalMs: number, pongTimeoutMs: number): void {
+    const schedulePing = () => {
+      if (this.closed) return;
+      this.wsPingTimer = setTimeout(() => {
+        this.wsPingTimer = undefined;
+        if (this.closed || socket.readyState !== 1) return;
+        const deadline = Date.now() + pongTimeoutMs;
+        const armPong = (delayMs: number) => {
+          this.wsPongTimer = setTimeout(() => {
+            const remaining = deadline - Date.now();
+            if (remaining > 0) {
+              armPong(remaining);
+              return;
+            }
+            this.wsPongTimer = undefined;
+            this.shutdown(`Desktop connection pong timed out after ${pongTimeoutMs}ms`);
+            socket.terminate();
+          }, delayMs);
+          this.wsPongTimer.unref?.();
+        };
+        armPong(pongTimeoutMs);
+        try {
+          socket.ping();
+        } catch (err) {
+          const msg = err instanceof Error && err.message ? err.message : String(err);
+          this.shutdown(`Desktop ping failed: ${msg}`);
+          socket.terminate();
+          return;
+        }
+        schedulePing();
+      }, pingIntervalMs);
+      this.wsPingTimer.unref?.();
+    };
+    schedulePing();
+  }
+
   private shutdown(reason: string): void {
     if (this.closed) return;
     this.closed = true;
+    if (this.wsPingTimer) {
+      clearTimeout(this.wsPingTimer);
+      this.wsPingTimer = undefined;
+    }
+    if (this.wsPongTimer) {
+      clearTimeout(this.wsPongTimer);
+      this.wsPongTimer = undefined;
+    }
     const err = new AapError("internal", reason, { retryable: true });
     for (const waiter of this.pending.values()) {
       waiter.cleanup();

@@ -1,4 +1,4 @@
-export { CodexAdapter, type CodexAdapterOptions } from "./adapter.js";
+export { CodexAdapter, type CodexAdapterOptions, type CodexExternalSyncOptions } from "./adapter.js";
 export {
   CODEX_LOCKED_REASON,
   CODEX_PROVIDER_UNAVAILABLE_REASON,
@@ -7,5 +7,11 @@ export {
   type CodexModelProviderSummary,
   type CodexProviderCatalog,
 } from "./mapper.js";
-export { connectBridge, type CodexBridgeEndpoint, type CodexDesktopOptions } from "./desktop.js";
+export {
+  connectBridge,
+  type CodexBridgeEndpoint,
+  type CodexDesktopOptions,
+  type ConnectBridgeOptions,
+  type DesktopRouterOptions,
+} from "./desktop.js";
 export { startCodexBridge, type CodexBridge } from "./bridge.js";

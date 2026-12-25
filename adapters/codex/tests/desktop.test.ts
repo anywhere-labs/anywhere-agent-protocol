@@ -1,8 +1,13 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
+import { AapError } from "@anywhere-labs/aap";
 import { DesktopRouter } from "../src/desktop.js";
 import { CodexAdapter } from "../src/adapter.js";
+import { CodexRpc } from "../src/rpc.js";
 import { FakeRpc } from "./fake-rpc.js";
 
 const thread = { threadId: "first" };
@@ -312,4 +317,297 @@ for (const type of ["idle", "notLoaded"]) test("resume does not revive stale inP
     assert.notEqual(snap.turns.at(-1)?.status, "running");
     assert.match(JSON.stringify(snap.turns), /retained/);
   } finally { await adapter.close(); }
+});
+
+test("desktop read timeout evicts wedged desktop connection and fails over to managed", async () => {
+  const desktop = new FakeRpc();
+  const managed = new FakeRpc();
+  desktop.willRespond("initialize", {});
+  managed.willRespond("initialize", {});
+  const timeoutErr = new AapError("internal", 'Codex RPC "thread/read" timed out after 50ms', {
+    retryable: true,
+    details: { reason: "timeout", method: "thread/read", timeout_ms: 50 },
+  });
+  desktop.willReject("thread/read", timeoutErr);
+  managed.willRespond("thread/read", { thread: { id: "t1", turns: [{ id: "turn-1", status: "completed", items: [] }] } });
+  managed.willRespond("thread/read", { thread: { id: "t2", turns: [] } });
+
+  const router = new DesktopRouter(
+    { desktop: () => desktop, managed: () => managed },
+    { busy: () => false, locked: () => false },
+    { idleMs: 0, desktopReadTimeoutMs: 50, desktopCooldownMs: 5_000 },
+  );
+  try {
+    await router.request("initialize", {});
+    const res1 = await router.request<{ thread: { id: string } }>("thread/read", { threadId: "t1" });
+    assert.equal(res1.thread.id, "t1");
+    assert.equal(desktop.isClosed, true, "wedged desktop connection must be closed on timeout");
+
+    // During cooldown, subsequent reads go directly to managed without re-probing desktop.
+    const res2 = await router.request<{ thread: { id: string } }>("thread/read", { threadId: "t2" });
+    assert.equal(res2.thread.id, "t2");
+    assert.equal(desktop.calls.filter((c) => c.method === "thread/read").length, 1);
+    assert.equal(managed.calls.filter((c) => c.method === "thread/read").length, 2);
+  } finally {
+    router.close();
+  }
+});
+
+test("wedged desktop follow evicts desktop and never blocks watchSession snapshot", async () => {
+  const desktop = new FakeRpc();
+  const managed = new FakeRpc();
+  desktop.willRespond("initialize", {});
+  managed.willRespond("initialize", {});
+  desktop.willRespond("model/list", { data: [] });
+  desktop.willRespond("permissionProfile/list", { data: [] });
+  desktop.willRespond("thread/list", { data: [record] });
+  desktop.willRespond("thread/read", { thread: record });
+  // Simulate thread/loaded/list timing out on a wedged desktop bridge.
+  desktop.willReject(
+    "thread/loaded/list",
+    new AapError("internal", 'Codex RPC "thread/loaded/list" timed out after 50ms', {
+      retryable: true,
+      details: { reason: "timeout", method: "thread/loaded/list", timeout_ms: 50 },
+    }),
+  );
+  managed.willRespond("skills/list", { data: [] });
+  managed.willRespond("collaborationMode/list", { data: [] });
+
+  const router = new DesktopRouter(
+    { desktop: () => desktop, managed: () => managed },
+    { busy: () => false, locked: () => false },
+    { idleMs: 0, desktopFollowTimeoutMs: 50, desktopCooldownMs: 5_000 },
+  );
+  const adapter = await CodexAdapter.connect({ rpc: router });
+  const ac = new AbortController();
+  try {
+    const iter = adapter.watchSession(sid, { signal: ac.signal })[Symbol.asyncIterator]();
+    const first = await iter.next();
+    assert.equal(first.done, false);
+    assert.equal(first.value.type, "snapshot");
+    assert.equal(first.value.snapshot.session.id, "first");
+    assert.equal(desktop.isClosed, true, "wedged desktop should be evicted when follow times out");
+    ac.abort();
+    await iter.return?.();
+  } finally {
+    await adapter.close();
+  }
+});
+
+test("aborting a waiting caller unblocks immediately even while shared hydration is in flight", async () => {
+  const managed = new FakeRpc();
+  managed.willRespond("initialize", {});
+  managed.willRespond("model/list", { data: [] });
+  managed.willRespond("permissionProfile/list", { data: [] });
+  managed.willRespond("thread/list", { data: [record] });
+
+  let releaseRead!: () => void;
+  const origRequest = managed.request.bind(managed);
+  managed.request = async <T>(method: string, params?: unknown, options?: any): Promise<T> => {
+    if (method === "thread/read") {
+      await new Promise<void>((resolve) => {
+        releaseRead = resolve;
+      });
+      return { thread: record } as T;
+    }
+    return origRequest<T>(method, params, options);
+  };
+
+  const adapter = await CodexAdapter.connect({ rpc: managed });
+  try {
+    await adapter.getSessions({}, {});
+    const caller1 = adapter.getSnapshot(sid, {});
+    // Let caller1 start hydration and enter the stalled thread/read.
+    await delay(10);
+    const ac2 = new AbortController();
+    const caller2 = adapter.getSnapshot(sid, { signal: ac2.signal });
+    ac2.abort();
+    await assert.rejects(caller2, (err: unknown) => err instanceof AapError && err.code === "cancelled");
+    releaseRead();
+    const snap1 = await caller1;
+    assert.equal(snap1.session.id, "first");
+  } finally {
+    await adapter.close();
+  }
+});
+
+test("unowned desktop metadata events sync title, status, and archive while preserving owner isolation", async () => {
+  const { rpc, desktop, managed } = setup();
+  desktop.willRespond("model/list", { data: [] });
+  desktop.willRespond("permissionProfile/list", { data: [] });
+  desktop.willRespond("thread/list", { data: [] });
+  const adapter = await CodexAdapter.connect({ rpc });
+  const ac = new AbortController();
+  const events: Array<{ type: string; id: string; title?: string; status?: string }> = [];
+  try {
+    // Own thread "owned-by-managed" on managed so desktop must NEVER pollute it.
+    managed.willRespond("thread/resume", { thread: { id: "owned-by-managed", cwd: process.cwd(), turns: [] } });
+    desktop.willReject("thread/resume", conflict);
+    await rpc.request("thread/resume", { threadId: "owned-by-managed" });
+    const ownedState = adapter["newState"]("owned-by-managed", process.cwd(), true, true);
+    adapter.engine.registerSession(adapter["sessionFromThread"]({ id: "owned-by-managed", name: "Keep Me", cwd: process.cwd() }, ownedState));
+
+    const iter = adapter.watchSessions({}, { signal: ac.signal })[Symbol.asyncIterator]();
+    const initial = await iter.next();
+    assert.equal(initial.value.type, "sessions_snapshot");
+
+    // 1. Desktop creates a brand-new thread and updates its title + status + archives it.
+    desktop.push("thread/started", {
+      thread: { id: "desk-new", cwd: process.cwd(), name: "Initial", createdAt: Date.now() / 1000 },
+    });
+    const ev1 = await iter.next();
+    assert.equal(ev1.value.type, "session_upsert");
+    assert.equal(ev1.value.session.id, "desk-new");
+
+    // Stale desktop metadata for managed-owned thread must stay blocked!
+    desktop.push("thread/name/updated", { threadId: "owned-by-managed", threadName: "Hijacked" });
+    assert.equal(adapter.engine.getSession("owned-by-managed").title, "Keep Me");
+
+    // Unowned desktop thread receives title + status updates without falsely marking st.resumed=true.
+    desktop.push("thread/name/updated", { threadId: "desk-new", threadName: "Renamed on Desktop" });
+    const ev2 = await iter.next();
+    assert.equal(ev2.value.type, "session_upsert");
+    assert.equal(ev2.value.session.title, "Renamed on Desktop");
+
+    desktop.push("thread/status/changed", { threadId: "desk-new", status: { type: "active" } });
+    const ev3 = await iter.next();
+    assert.equal(ev3.value.type, "session_upsert");
+    assert.equal(ev3.value.session.status, "running");
+    assert.equal(adapter["states"].get("desk-new")?.resumed, false, "unowned status update must not skip future followDesktop");
+
+    desktop.push("thread/archived", { threadId: "desk-new" });
+    const ev4 = await iter.next();
+    assert.equal(ev4.value.type, "session_deleted");
+    assert.equal(ev4.value.session_id, "desk-new");
+    void events;
+    ac.abort();
+    await iter.return?.();
+  } finally {
+    await adapter.close();
+  }
+});
+
+test("watchSessions proactively attaches desktop on arrival and syncs new conversations both ways", async () => {
+  const desktop = new FakeRpc();
+  const managed = new FakeRpc();
+  desktop.willRespond("initialize", {});
+  managed.willRespond("initialize", {});
+  managed.willRespond("model/list", { data: [] });
+  managed.willRespond("permissionProfile/list", { data: [] });
+  managed.willRespond("thread/list", { data: [] });
+
+  let desktopOnline = false;
+  const router = new DesktopRouter(
+    { desktop: () => (desktopOnline ? desktop : undefined), managed: () => managed },
+    { busy: () => false, locked: () => false },
+    { idleMs: 0, desktopReconnectDelaysMs: [25, 25] },
+  );
+  const adapter = await CodexAdapter.connect({ rpc: router });
+  const ac = new AbortController();
+  try {
+    const iter = adapter.watchSessions({}, { signal: ac.signal })[Symbol.asyncIterator]();
+    const initial = await iter.next();
+    assert.equal(initial.value.type, "sessions_snapshot");
+    assert.equal(initial.value.sessions.length, 0);
+    assert.equal(router.isDesktopConnected(), false);
+
+    // Desktop comes online later with a newly opened conversation.
+    desktop.willRespond("thread/list", {
+      data: [{ id: "from-desktop-later", cwd: process.cwd(), name: "Opened on Desktop", createdAt: Date.now() / 1000 }],
+    });
+    desktopOnline = true;
+
+    const upsert = await iter.next();
+    assert.equal(upsert.value.type, "session_upsert");
+    assert.equal(upsert.value.session.id, "from-desktop-later");
+    assert.equal(upsert.value.session.title, "Opened on Desktop");
+    assert.equal(router.isDesktopConnected(), true);
+
+    // Reverse direction: creating a session from AA now routes through the attached desktop connection.
+    desktop.willRespond("skills/list", { data: [] });
+    desktop.willRespond("collaborationMode/list", { data: [] });
+    desktop.willRespond("thread/start", { thread: { id: "from-aa", name: "From AA" } });
+    const created = await adapter.createSession({}, {});
+    assert.equal(created.session.id, "from-aa");
+    assert.ok(desktop.calls.some((c) => c.method === "thread/start"));
+
+    ac.abort();
+    await iter.return?.();
+  } finally {
+    await adapter.close();
+  }
+});
+
+test("watchSessions discovers externally created CLI threads on CODEX_HOME file changes", async () => {
+  const codexHome = mkdtempSync(join(tmpdir(), "aa-codex-home-"));
+  const managed = new FakeRpc();
+  managed.willRespond("initialize", {});
+  managed.willRespond("model/list", { data: [] });
+  managed.willRespond("permissionProfile/list", { data: [] });
+  managed.willRespond("thread/list", { data: [] });
+  managed.willRespond("thread/list", {
+    data: [{ id: "from-cli", cwd: process.cwd(), name: "CLI Thread", createdAt: Date.now() / 1000 }],
+  });
+
+  const adapter = await CodexAdapter.connect({
+    rpc: managed,
+    externalSync: { enabled: true, codexHome, debounceMs: 30, pollMs: 0 },
+  });
+  const ac = new AbortController();
+  try {
+    const iter = adapter.watchSessions({}, { signal: ac.signal })[Symbol.asyncIterator]();
+    const initial = await iter.next();
+    assert.equal(initial.value.type, "sessions_snapshot");
+    assert.equal(initial.value.sessions.length, 0);
+
+    // Simulate Codex CLI / Desktop writing its SQLite WAL file.
+    writeFileSync(join(codexHome, "state_5.sqlite-wal"), "wal-update-1");
+
+    const upsert = await iter.next();
+    assert.equal(upsert.value.type, "session_upsert");
+    assert.equal(upsert.value.session.id, "from-cli");
+    assert.equal(upsert.value.session.title, "CLI Thread");
+
+    ac.abort();
+    await iter.return?.();
+  } finally {
+    await adapter.close();
+    rmSync(codexHome, { recursive: true, force: true });
+  }
+});
+
+test("CodexRpc WebSocket keepalive closes silent peer when pong times out", async () => {
+  const handlers = new Map<string, Array<(...args: any[]) => void>>();
+  let terminated = false;
+  let pingCount = 0;
+  const fakeSocket: any = {
+    readyState: 1,
+    on(event: string, fn: (...args: any[]) => void) {
+      const list = handlers.get(event) ?? [];
+      list.push(fn);
+      handlers.set(event, list);
+      return fakeSocket;
+    },
+    send(_data: string, cb?: (err?: Error) => void) {
+      cb?.();
+    },
+    ping() {
+      pingCount += 1;
+      // Intentionally never emit "pong".
+    },
+    terminate() {
+      terminated = true;
+    },
+  };
+  const rpc = new CodexRpc({ wsPingIntervalMs: 25, wsPongTimeoutMs: 40 }, fakeSocket);
+  let closeReason = "";
+  rpc.onClose((reason) => {
+    closeReason = reason;
+  });
+  const inflight = rpc.request("thread/read", { threadId: "x" }, { timeoutMs: 5_000 });
+  await assert.rejects(inflight, /pong timed out/i);
+  assert.equal(rpc.isClosed, true);
+  assert.equal(terminated, true);
+  assert.ok(pingCount >= 1);
+  assert.match(closeReason, /pong timed out/i);
 });

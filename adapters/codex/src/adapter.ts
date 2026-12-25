@@ -6,8 +6,9 @@ import { Features, extraItem } from "./native-features.js";
 import { collaboration, userMessage } from "./desktop-items.js";
 import { DesktopRouter, connectBridge, type CodexDesktopOptions } from "./desktop.js";
 import { randomUUID } from "node:crypto";
-import { realpathSync } from "node:fs";
-import { extname } from "node:path";
+import { realpathSync, statSync, watch as fsWatch, type FSWatcher } from "node:fs";
+import { homedir } from "node:os";
+import { extname, join, resolve } from "node:path";
 
 import {
   AAP_PROTOCOL_VERSION,
@@ -120,6 +121,17 @@ function isRawPathTitle(title: string, cwd?: string): boolean {
   return /^@?(?:~\/|[A-Za-z]:[/\\]|\/(?:Users|home|var|tmp|private|opt|etc|Volumes|mnt|root)\/)\S*$/u.test(trimmed);
 }
 
+export interface CodexExternalSyncOptions {
+  /** Enable filesystem/poll discovery of externally created Codex threads while `watchSessions` is active. */
+  enabled?: boolean;
+  /** Override `$CODEX_HOME` directory to watch for external session writes. */
+  codexHome?: string;
+  /** Debounce window in ms after filesystem activity before refreshing recent threads (default 1000). */
+  debounceMs?: number;
+  /** Fallback poll interval in ms while `watchSessions` is active (default 12000; 0 disables polling). */
+  pollMs?: number;
+}
+
 export interface CodexAdapterOptions {
   /** Hosts opt in to one extra model sample for new unnamed sessions. Rechecked before applying the result. */
   shouldAutoTitle?: (sessionId: ID) => boolean;
@@ -134,6 +146,8 @@ export interface CodexAdapterOptions {
   codexArgs?: string[];
   /** Opt in to loopback desktop routing. */
   desktop?: CodexDesktopOptions;
+  /** Configure real-time discovery of externally created threads while `watchSessions` is active. */
+  externalSync?: CodexExternalSyncOptions;
   env?: NodeJS.ProcessEnv;
   onStderr?: (line: string) => void;
   /** Inject an RPC connection instead of spawning `codex app-server` (used by tests). */
@@ -439,6 +453,47 @@ function modeFromResume(res: ThreadResumeResult): string | undefined {
   return undefined;
 }
 
+const AUX_RPC_TIMEOUT_MS = 4_000;
+const RESOLVE_LIST_TIMEOUT_MS = 12_000;
+const EXTERNAL_SYNC_DEBOUNCE_MS = 1_000;
+const EXTERNAL_SYNC_POLL_MS = 12_000;
+const RECENT_REFRESH_LIMIT = 50;
+
+function raceAbort<T>(promise: Promise<T>, signal?: AbortSignal, label = "Codex operation"): Promise<T> {
+  if (!signal) return promise;
+  if (signal.aborted) {
+    return Promise.reject(new AapError("cancelled", `${label} was cancelled`, { retryable: true }));
+  }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => {
+      reject(new AapError("cancelled", `${label} was cancelled`, { retryable: true }));
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (value) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(value);
+      },
+      (err) => {
+        signal.removeEventListener("abort", onAbort);
+        reject(err);
+      },
+    );
+  });
+}
+
+function isCodexStateWatchFile(filename: string | Buffer | null | undefined): boolean {
+  if (!filename) return true;
+  const name = typeof filename === "string" ? filename : filename.toString("utf8");
+  return (
+    name.startsWith("state_") ||
+    name === "session_index.jsonl" ||
+    name === "sessions" ||
+    name.startsWith("sessions/") ||
+    name.startsWith("sessions\\")
+  );
+}
+
 export class CodexAdapter implements AapHandler {
   readonly engine = new AapSessionEngine();
   protected readonly agentId: string;
@@ -457,11 +512,20 @@ export class CodexAdapter implements AapHandler {
     response?: CreateSessionResponse;
   }>();
   protected closed = false;
+  private sessionWatchCount = 0;
+  private stopDesktopWatch: (() => void) | null = null;
+  private externalFsWatcher: FSWatcher | null = null;
+  private externalSyncPollTimer: NodeJS.Timeout | null = null;
+  private externalRefreshDebounceTimer: NodeJS.Timeout | null = null;
+  private externalRefreshInflight: Promise<void> | null = null;
+  private lastCodexHomeFingerprint: string | null = null;
+  private lastRecentRefreshAt = 0;
 
   protected constructor(protected readonly options: CodexAdapterOptions) {
     this.agentId = options.agentId ?? "codex";
     this.agentTitle = options.agentTitle ?? "Codex";
     this.defaultCwd = canonicalCwd(options.defaultCwd ?? process.cwd());
+    const bridgeInstance = randomUUID();
     const spawnManaged = () => new CodexRpc({
         executable: options.codexExecutable,
         args: options.codexArgs,
@@ -473,7 +537,7 @@ export class CodexAdapter implements AapHandler {
     this.rpc = options.rpc ?? (desktop ? new DesktopRouter({
       desktop: async () => {
         const endpoint = await desktop.endpoint();
-        return endpoint && connectBridge(endpoint);
+        return endpoint && connectBridge(endpoint, { instance: bridgeInstance });
       },
       managed: spawnManaged,
     }, {
@@ -487,34 +551,41 @@ export class CodexAdapter implements AapHandler {
         isUnsupported: () => this.turnsListUnsupported,
         markUnsupported: () => { this.turnsListUnsupported = true; },
       });
-    if (this.rpc instanceof DesktopRouter) this.rpc.onLost((id) => {
-      const child = this.children.find(id);
-      if (child) this.cancelPending(child.parent, "thread", id);
-      this.children.invalidate(id);
-      const st = this.stateByThread(id);
-      if (!st) return;
-      st.resumed = false;
-      st.early = undefined;
-      st.goalChecked = false;
-      st.goal = undefined;
-      st.features.queueVersion++;
-      st.features.queue = undefined;
-      st.features.terminals = undefined;
-      st.features.loaded = undefined;
-      this.cancelPending(st.id);
-      if (st.turn || st.compacting) {
-        st.hydration = null;
-        if (st.turn) {
-          this.finishTurn(st, "error", {
-            code: "connection_lost", message: "Codex disconnected. Reconnect to check the result.", retryable: true,
-          }, false);
-        } else {
-          st.compacting = false;
-          st.pendingCompactTokensBefore = undefined;
-          this.syncHeader(st);
+    if (this.rpc instanceof DesktopRouter) {
+      this.rpc.onDesktopAttached(() => {
+        if (!this.closed && this.sessionWatchCount > 0) {
+          this.scheduleExternalRefresh(true);
         }
-      }
-    });
+      });
+      this.rpc.onLost((id) => {
+        const child = this.children.find(id);
+        if (child) this.cancelPending(child.parent, "thread", id);
+        this.children.invalidate(id);
+        const st = this.stateByThread(id);
+        if (!st) return;
+        st.resumed = false;
+        st.early = undefined;
+        st.goalChecked = false;
+        st.goal = undefined;
+        st.features.queueVersion++;
+        st.features.queue = undefined;
+        st.features.terminals = undefined;
+        st.features.loaded = undefined;
+        this.cancelPending(st.id);
+        if (st.turn || st.compacting) {
+          st.hydration = null;
+          if (st.turn) {
+            this.finishTurn(st, "error", {
+              code: "connection_lost", message: "Codex disconnected. Reconnect to check the result.", retryable: true,
+            }, false);
+          } else {
+            st.compacting = false;
+            st.pendingCompactTokensBefore = undefined;
+            this.syncHeader(st);
+          }
+        }
+      });
+    }
     this.rpc.setServerRequestHandler(this.handleServerRequest.bind(this));
     this.rpc.onNotification(this.onNotification);
     this.rpc.onClose((reason) => {
@@ -555,6 +626,7 @@ export class CodexAdapter implements AapHandler {
     this.texts.clear();
     this.toolOutputs.clear();
     this.closed = true;
+    this.stopExternalSessionSync();
     this.rpc.close();
   }
 
@@ -1097,7 +1169,17 @@ export class CodexAdapter implements AapHandler {
       return;
     }
     const st = this.stateByThread(child?.parent ?? tid);
-    if (!st) return;
+    if (!st) {
+      if (
+        tid &&
+        (method === "thread/name/updated" ||
+          method === "thread/status/changed" ||
+          method === "thread/unarchived")
+      ) {
+        this.scheduleExternalRefresh();
+      }
+      return;
+    }
     if (st.early) {
       st.early.push({ method, params });
       return;
@@ -1227,12 +1309,32 @@ export class CodexAdapter implements AapHandler {
       case "thread/compacted":
         this.onThreadCompacted(st, typeof p.turnId === "string" && p.turnId ? p.turnId : undefined);
         return;
+      case "thread/archived":
+        this.cancelPending(st.id);
+        this.states.delete(st.id);
+        this.engine.deleteSession(st.id);
+        return;
+      case "thread/unarchived":
+        this.scheduleExternalRefresh();
+        return;
       case "thread/status/changed": {
         const statusType = typeof p.status === "object" && p.status !== null ? p.status.type : p.status;
+        const owned = !(this.rpc instanceof DesktopRouter) || this.rpc.isOwned(st.threadId);
         if (statusType === "notLoaded") {
           st.resumed = false;
-        } else if (statusType === "idle" || statusType === "active") {
+        } else if (owned && (statusType === "idle" || statusType === "active")) {
           st.resumed = true;
+        }
+        if (!owned && !st.turn && !st.compacting && this.engine.hasSession(st.id)) {
+          const nextStatus = statusType === "active" ? "running" : "idle";
+          const cur = this.engine.getSession(st.id);
+          if (cur.status !== nextStatus) {
+            this.engine.updateSession(st.id, (prev) => ({
+              ...prev,
+              status: nextStatus,
+              updated_at: new Date().toISOString(),
+            }));
+          }
         }
         if (inactive(statusType) && !st.startingTurn && st.turn) {
           this.finishTurn(st, st.turn.interrupted || statusType === "notLoaded" ? "interrupted" : "completed");
@@ -1864,9 +1966,9 @@ export class CodexAdapter implements AapHandler {
     }
   }
 
-  private async discover(st: SessionState, force = false) {
+  private async discover(st: SessionState, force = false, opts?: { signal?: AbortSignal; timeoutMs?: number }) {
     const loaded = st.features.loaded;
-    await st.features.load(st.cwd, force);
+    await raceAbort(st.features.load(st.cwd, force, opts), opts?.signal, "Codex feature discovery").catch(() => undefined);
     if ((!loaded || force) && this.engine.hasSession(st.id)) this.syncHeader(st);
   }
 
@@ -1884,12 +1986,15 @@ export class CodexAdapter implements AapHandler {
     }
   }
 
-  private async syncFeatures(st: SessionState) {
+  private async syncFeatures(st: SessionState, signal?: AbortSignal) {
+    if (signal?.aborted) return;
     this.indexChildren(st);
-    await this.discover(st);
+    const auxOpts = { ...(signal ? { signal } : {}), timeoutMs: AUX_RPC_TIMEOUT_MS };
+    await this.discover(st, false, auxOpts);
+    if (signal?.aborted) return;
     if (st.resumed && !st.lockedByOtherWriter && !st.providerUnavailable && st.features.queue === undefined) {
-      await st.features.refreshQueue(st.threadId).catch(() => undefined);
-      this.syncHeader(st);
+      await raceAbort(st.features.refreshQueue(st.threadId, auxOpts), signal, "Codex queue refresh").catch(() => undefined);
+      if (this.engine.hasSession(st.id)) this.syncHeader(st);
     }
   }
 
@@ -1986,22 +2091,32 @@ export class CodexAdapter implements AapHandler {
     return actions;
   }
 
-  private async readGoal(st: SessionState) {
-    if (!st.resumed || st.goalChecked || st.lockedByOtherWriter || st.providerUnavailable) return;
+  private async readGoal(st: SessionState, signal?: AbortSignal) {
+    if (signal?.aborted || !st.resumed || st.goalChecked || st.lockedByOtherWriter || st.providerUnavailable) return;
     st.goalChecked = true;
-    const result = await this.rpc.request<{ goal: SessionState["goal"] }>("thread/goal/get", { threadId: st.threadId })
+    const result = await this.rpc
+      .request<{ goal: SessionState["goal"] }>(
+        "thread/goal/get",
+        { threadId: st.threadId },
+        { ...(signal ? { signal } : {}), timeoutMs: AUX_RPC_TIMEOUT_MS },
+      )
       .catch(() => undefined);
     if (result && st.resumed && st.goal === undefined) {
       st.goal = result.goal;
-      this.syncHeader(st);
+      if (this.engine.hasSession(st.id)) this.syncHeader(st);
     }
   }
 
   protected async requestThreadListPage(
     cursor: string | null,
+    opts?: { limit?: number; signal?: AbortSignal; timeoutMs?: number },
   ): Promise<{ data?: any[]; nextCursor?: string | null }> {
+    const limit = opts?.limit ?? 100;
+    const rpcOpts = opts && (opts.signal || opts.timeoutMs !== undefined)
+      ? { ...(opts.signal ? { signal: opts.signal } : {}), ...(opts.timeoutMs !== undefined ? { timeoutMs: opts.timeoutMs } : {}) }
+      : undefined;
     const buildParams = () => ({
-      limit: 100,
+      limit,
       archived: false,
       ...(this.supportsAllModelProviders ? { modelProviders: [] } : {}),
       ...(this.supportsRecencySortKey ? { sortKey: "recency_at" } : {}),
@@ -2009,9 +2124,9 @@ export class CodexAdapter implements AapHandler {
     });
     while (true) {
       try {
-        return await this.rpc.request("thread/list", buildParams());
+        return await this.rpc.request("thread/list", buildParams(), rpcOpts);
       } catch (err) {
-        if (cursor !== null) throw err;
+        if (cursor !== null || opts?.signal?.aborted) throw err;
         if (this.supportsRecencySortKey && isSortKeyUnsupportedError(err)) {
           this.supportsRecencySortKey = false;
           continue;
@@ -2035,6 +2150,38 @@ export class CodexAdapter implements AapHandler {
     }
   }
 
+  private upsertThreadsFromListPage(threads: any[]): number {
+    let seen = 0;
+    for (const t of threads) {
+      if (this.children.recordParent(t) || this.children.find(t.id)) continue;
+      seen += 1;
+      const known = this.states.get(String(t.id));
+      if (!known) {
+        const st = this.newState(String(t.id), t.cwd ? canonicalCwd(String(t.cwd)) : this.defaultCwd, true);
+        st.model = typeof t.model === "string" ? t.model : undefined;
+        st.effort = typeof t.reasoningEffort === "string" ? t.reasoningEffort : undefined;
+        this.engine.registerSession(this.sessionFromThread(t, st));
+        continue;
+      }
+      known.exists = true;
+      if (t.name) known.autoTitle = undefined;
+      const availabilityChanged = this.syncProviderAvailability(known, t.modelProvider);
+      if (known.turn) continue;
+      const cur = this.engine.getSession(known.id);
+      const title =
+        !t.name && known.autoTitle === "sampling"
+          ? cur.title
+          : this.threadTitle(t, t.cwd ? canonicalCwd(String(t.cwd)) : known.cwd, "Untitled");
+      const nextUpdatedAt = this.threadActivityIso(t) ?? cur.updated_at;
+      if (availabilityChanged) {
+        this.syncHeader(known, { title, updated_at: nextUpdatedAt });
+      } else if (cur.title !== title || cur.updated_at !== nextUpdatedAt) {
+        this.engine.updateSession(known.id, (prev) => ({ ...prev, title, updated_at: nextUpdatedAt }));
+      }
+    }
+    return seen;
+  }
+
   /** Picks up threads from `thread/list`, including ones the Codex CLI or app created outside the adapter. */
   protected async refreshSessions(force = false): Promise<void> {
     if (!force && Date.now() - this.listedAt < 3000) return;
@@ -2048,41 +2195,173 @@ export class CodexAdapter implements AapHandler {
         let seen = 0;
         do {
           const page = await this.requestThreadListPage(cursor);
-          for (const t of page.data ?? []) {
-            if (this.children.recordParent(t) || this.children.find(t.id)) continue;
-            seen += 1;
-            const known = this.states.get(String(t.id));
-            if (!known) {
-              const st = this.newState(String(t.id), t.cwd ? canonicalCwd(String(t.cwd)) : this.defaultCwd, true);
-              st.model = typeof t.model === "string" ? t.model : undefined;
-              st.effort = typeof t.reasoningEffort === "string" ? t.reasoningEffort : undefined;
-              this.engine.registerSession(this.sessionFromThread(t, st));
-              continue;
-            }
-            known.exists = true;
-            if (t.name) known.autoTitle = undefined;
-            const availabilityChanged = this.syncProviderAvailability(known, t.modelProvider);
-            if (known.turn) continue;
-            const cur = this.engine.getSession(known.id);
-            const title =
-              !t.name && known.autoTitle === "sampling"
-                ? cur.title
-                : this.threadTitle(t, t.cwd ? canonicalCwd(String(t.cwd)) : known.cwd, "Untitled");
-            const nextUpdatedAt = this.threadActivityIso(t) ?? cur.updated_at;
-            if (availabilityChanged) {
-              this.syncHeader(known, { title, updated_at: nextUpdatedAt });
-            } else if (cur.title !== title || cur.updated_at !== nextUpdatedAt) {
-              this.engine.updateSession(known.id, (prev) => ({ ...prev, title, updated_at: nextUpdatedAt }));
-            }
-          }
+          seen += this.upsertThreadsFromListPage(page.data ?? []);
           cursor = page.nextCursor ?? null;
         } while (cursor && seen < 2000);
         this.listedAt = Date.now();
+        this.lastRecentRefreshAt = this.listedAt;
       } finally {
         this.listInflight = null;
       }
     })();
     return this.listInflight;
+  }
+
+  /** Fast page-1 discovery used for real-time syncing of externally created/updated threads. */
+  protected async refreshRecentSessions(): Promise<void> {
+    if (this.closed) return;
+    if (this.listInflight) return this.listInflight;
+    if (this.externalRefreshInflight) return this.externalRefreshInflight;
+    const task = (async () => {
+      try {
+        const page = await this.requestThreadListPage(null, {
+          limit: RECENT_REFRESH_LIMIT,
+          timeoutMs: RESOLVE_LIST_TIMEOUT_MS,
+        });
+        if (this.closed) return;
+        this.upsertThreadsFromListPage(page.data ?? []);
+        this.lastRecentRefreshAt = Date.now();
+      } catch {
+        // External discovery is best-effort and retried on the next change/tick.
+      }
+    })().finally(() => {
+      if (this.externalRefreshInflight === task) this.externalRefreshInflight = null;
+    });
+    this.externalRefreshInflight = task;
+    return task;
+  }
+
+  private resolveCodexHomeDir(): string {
+    const explicit = this.options.externalSync?.codexHome?.trim();
+    if (explicit) return resolve(explicit);
+    const fromEnv = this.options.env?.CODEX_HOME?.trim() || process.env.CODEX_HOME?.trim();
+    return fromEnv ? resolve(fromEnv) : join(homedir(), ".codex");
+  }
+
+  private readCodexHomeFingerprint(codexHome: string): string {
+    const candidates = ["state_5.sqlite-wal", "state_5.sqlite", "session_index.jsonl", "sessions"];
+    const parts: string[] = [];
+    for (const rel of candidates) {
+      try {
+        const st = statSync(join(codexHome, rel));
+        parts.push(`${rel}:${Math.trunc(st.mtimeMs)}:${st.size}`);
+      } catch {
+        // File may not exist on older/newer Codex versions.
+      }
+    }
+    return parts.join("|");
+  }
+
+  private scheduleExternalRefresh(immediate = false): void {
+    if (this.closed || this.sessionWatchCount <= 0) return;
+    if (immediate) {
+      if (this.externalRefreshDebounceTimer) {
+        clearTimeout(this.externalRefreshDebounceTimer);
+        this.externalRefreshDebounceTimer = null;
+      }
+      void this.refreshRecentSessions();
+      return;
+    }
+    if (this.externalRefreshDebounceTimer) return;
+    const debounceMs = this.options.externalSync?.debounceMs ?? EXTERNAL_SYNC_DEBOUNCE_MS;
+    const deadline = Date.now() + debounceMs;
+    const arm = (delayMs: number) => {
+      this.externalRefreshDebounceTimer = setTimeout(() => {
+        const remaining = deadline - Date.now();
+        if (remaining > 0) {
+          arm(remaining);
+          return;
+        }
+        this.externalRefreshDebounceTimer = null;
+        if (!this.closed && this.sessionWatchCount > 0) {
+          void this.refreshRecentSessions();
+        }
+      }, delayMs);
+      this.externalRefreshDebounceTimer.unref?.();
+    };
+    arm(debounceMs);
+  }
+
+  private startExternalSessionSync(): () => void {
+    this.sessionWatchCount += 1;
+    if (this.sessionWatchCount === 1 && !this.closed) {
+      if (this.rpc instanceof DesktopRouter) {
+        this.stopDesktopWatch = this.rpc.watchDesktop();
+      }
+      const externalEnabled = this.options.externalSync?.enabled ?? this.options.rpc === undefined;
+      if (externalEnabled) {
+        const codexHome = this.resolveCodexHomeDir();
+        this.lastCodexHomeFingerprint = this.readCodexHomeFingerprint(codexHome);
+        try {
+          this.externalFsWatcher = fsWatch(codexHome, { persistent: false }, (_eventType, filename) => {
+            if (isCodexStateWatchFile(filename)) {
+              this.scheduleExternalRefresh();
+            }
+          });
+          this.externalFsWatcher.on("error", () => {
+            this.externalFsWatcher?.close();
+            this.externalFsWatcher = null;
+          });
+        } catch {
+          // Directory may not exist yet; periodic poll covers discovery cleanly.
+          this.externalFsWatcher = null;
+        }
+        const pollMs = this.options.externalSync?.pollMs ?? EXTERNAL_SYNC_POLL_MS;
+        if (Number.isFinite(pollMs) && pollMs > 0) {
+          const schedulePoll = () => {
+            if (this.closed || this.sessionWatchCount <= 0) return;
+            const deadline = Date.now() + pollMs;
+            const arm = (delayMs: number) => {
+              this.externalSyncPollTimer = setTimeout(() => {
+                const remaining = deadline - Date.now();
+                if (remaining > 0) {
+                  arm(remaining);
+                  return;
+                }
+                this.externalSyncPollTimer = null;
+                if (this.closed || this.sessionWatchCount <= 0) return;
+                const nextFp = this.readCodexHomeFingerprint(codexHome);
+                const fpChanged = nextFp !== this.lastCodexHomeFingerprint;
+                this.lastCodexHomeFingerprint = nextFp;
+                // Refresh immediately when CODEX_HOME state files changed, or as a low-frequency sweep
+                // when fs.watch is unavailable / CODEX_HOME has no tracked state files (e.g. test fakes).
+                if (fpChanged || (!this.externalFsWatcher && nextFp === "") || Date.now() - this.lastRecentRefreshAt >= pollMs * 2) {
+                  void this.refreshRecentSessions();
+                }
+                schedulePoll();
+              }, delayMs);
+              this.externalSyncPollTimer.unref?.();
+            };
+            arm(pollMs);
+          };
+          schedulePoll();
+        }
+      }
+    }
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      this.sessionWatchCount = Math.max(0, this.sessionWatchCount - 1);
+      if (this.sessionWatchCount === 0) {
+        this.stopExternalSessionSync();
+      }
+    };
+  }
+
+  private stopExternalSessionSync(): void {
+    this.stopDesktopWatch?.();
+    this.stopDesktopWatch = null;
+    this.externalFsWatcher?.close();
+    this.externalFsWatcher = null;
+    if (this.externalSyncPollTimer) {
+      clearTimeout(this.externalSyncPollTimer);
+      this.externalSyncPollTimer = null;
+    }
+    if (this.externalRefreshDebounceTimer) {
+      clearTimeout(this.externalRefreshDebounceTimer);
+      this.externalRefreshDebounceTimer = null;
+    }
   }
 
   async getSessions(
@@ -2104,19 +2383,25 @@ export class CodexAdapter implements AapHandler {
     params: { agent?: string; cwd?: string; summary_only?: boolean },
     ctx: CallOptions,
   ): AsyncIterable<SessionsWatchEvent> {
-    await this.refreshSessions().catch(() => undefined);
-    yield* this.engine.watchSessions(
-      {
-        ...(params.agent ? { agent: params.agent } : {}),
-        ...(params.cwd ? { cwd: canonicalCwd(params.cwd) } : {}),
-        ...(params.summary_only !== undefined ? { summaryOnly: params.summary_only } : {}),
-      },
-      ctx.signal,
-    );
+    const stopExternalSync = this.startExternalSessionSync();
+    try {
+      await raceAbort(this.refreshSessions(), ctx.signal, "Codex session list").catch(() => undefined);
+      if (ctx.signal?.aborted) return;
+      yield* this.engine.watchSessions(
+        {
+          ...(params.agent ? { agent: params.agent } : {}),
+          ...(params.cwd ? { cwd: canonicalCwd(params.cwd) } : {}),
+          ...(params.summary_only !== undefined ? { summaryOnly: params.summary_only } : {}),
+        },
+        ctx.signal,
+      );
+    } finally {
+      stopExternalSync();
+    }
   }
 
-  async getSession(params: { session_id: ID }, _ctx: CallOptions): Promise<{ session: Session }> {
-    const st = await this.resolveState(params.session_id);
+  async getSession(params: { session_id: ID }, ctx: CallOptions): Promise<{ session: Session }> {
+    const st = await this.resolveState(params.session_id, { signal: ctx.signal });
     return { session: this.engine.getSession(st.id) };
   }
 
@@ -2234,8 +2519,28 @@ export class CodexAdapter implements AapHandler {
   ): Promise<SessionState> {
     const known = this.states.get(sessionId);
     if (known) return known;
+    if (opts?.signal?.aborted) {
+      throw new AapError("cancelled", "Session resolution was cancelled", { retryable: true });
+    }
 
-    await this.refreshSessions(true).catch(() => undefined);
+    let listTimer: NodeJS.Timeout | undefined;
+    try {
+      await raceAbort(
+        Promise.race([
+          this.refreshSessions(true),
+          new Promise<void>((resolve) => {
+            listTimer = setTimeout(resolve, RESOLVE_LIST_TIMEOUT_MS);
+            listTimer.unref?.();
+          }),
+        ]),
+        opts?.signal,
+        "Codex session list",
+      ).catch((err) => {
+        if (opts?.signal?.aborted) throw err;
+      });
+    } finally {
+      if (listTimer) clearTimeout(listTimer);
+    }
     const afterList = this.states.get(sessionId);
     if (afterList) return afterList;
 
@@ -2247,7 +2552,7 @@ export class CodexAdapter implements AapHandler {
     opts?: { maxTurns?: number; signal?: AbortSignal },
   ): Promise<SessionState> {
     const inflight = this.resolving.get(sessionId);
-    if (inflight) return inflight;
+    if (inflight) return raceAbort(inflight, opts?.signal, "Codex session resolution");
     const promise = (async (): Promise<SessionState> => {
       let resumedRes: ThreadResumeResult | null = null;
       let thread: any = null;
@@ -2764,12 +3069,17 @@ export class CodexAdapter implements AapHandler {
     return { session: this.engine.getSession(st.id) };
   }
 
-  private async followDesktop(st: SessionState): Promise<void> {
-    if (st.following) return st.following;
+  private async followDesktop(st: SessionState, signal?: AbortSignal): Promise<void> {
+    if (signal?.aborted) return;
+    if (st.following) {
+      await raceAbort(st.following, signal, "Codex desktop follow").catch(() => undefined);
+      return;
+    }
     if (!(this.rpc instanceof DesktopRouter) || !st.exists || st.resumed || st.providerUnavailable || st.startingTurn || st.turn) return;
     const events: NonNullable<SessionState["early"]> = [];
     st.early = events;
-    st.following = this.rpc.follow(st.threadId).catch(() => undefined).then(async (result?: ThreadResumeResult) => {
+    let task: Promise<void>;
+    task = this.rpc.follow(st.threadId, { timeoutMs: AUX_RPC_TIMEOUT_MS }).catch(() => undefined).then(async (result?: ThreadResumeResult) => {
       if (st.early !== events || !result?.thread) return;
       st.history.observe(result.thread);
       const extracted = this.extractTurnsFromResume(result);
@@ -2781,9 +3091,10 @@ export class CodexAdapter implements AapHandler {
       this.flush();
     }).finally(() => {
       st.early = undefined;
-      st.following = undefined;
+      if (st.following === task) st.following = undefined;
     });
-    return st.following;
+    st.following = task;
+    await raceAbort(task, signal, "Codex desktop follow").catch(() => undefined);
   }
 
   private restoreDesktop(st: SessionState, result: ThreadResumeResult): void {
@@ -2836,9 +3147,11 @@ export class CodexAdapter implements AapHandler {
       signal: ctx.signal,
     });
     this.flush();
-    await this.followDesktop(st);
-    await this.readGoal(st);
-    await this.syncFeatures(st);
+    await this.followDesktop(st, ctx.signal);
+    await Promise.all([this.readGoal(st, ctx.signal), this.syncFeatures(st, ctx.signal)]);
+    if (ctx.signal?.aborted) {
+      throw new AapError("cancelled", "Snapshot request was cancelled", { retryable: true });
+    }
     const snap = this.engine.getSnapshot(st.id, params.max_turns ?? 50, {
       ...(params.include_commands !== undefined ? { includeCommands: params.include_commands } : {}),
       ...(params.slot_kinds !== undefined ? { slotKinds: params.slot_kinds } : {}),
@@ -2912,12 +3225,14 @@ export class CodexAdapter implements AapHandler {
     });
     if (st.exists && !st.turn && !st.compacting && alreadyHydrated) {
       if (st.lockedByOtherWriter || !st.resumed) {
-        await this.syncThreadState(st, { forceEmit: false }).catch(() => undefined);
+        await this.syncThreadState(st, { forceEmit: false, signal: ctx.signal }).catch(() => undefined);
       }
     }
-    await this.followDesktop(st);
-    await this.readGoal(st);
-    await this.syncFeatures(st);
+    if (ctx.signal?.aborted) return;
+    await this.followDesktop(st, ctx.signal);
+    if (ctx.signal?.aborted) return;
+    await Promise.all([this.readGoal(st, ctx.signal), this.syncFeatures(st, ctx.signal)]);
+    if (ctx.signal?.aborted) return;
     for await (const ev of this.engine.watchSession(st.id, params.max_turns ?? 50, ctx.signal, {
       ...(params.include_commands !== undefined ? { includeCommands: params.include_commands } : {}),
       ...(params.slot_kinds !== undefined ? { slotKinds: params.slot_kinds } : {}),
@@ -2985,6 +3300,9 @@ export class CodexAdapter implements AapHandler {
     st: SessionState,
     opts?: { maxTurns?: number; signal?: AbortSignal },
   ): Promise<void> {
+    if (opts?.signal?.aborted) {
+      throw new AapError("cancelled", "Hydration request was cancelled", { retryable: true });
+    }
     const alreadyHydrated = st.hydration !== null;
     if (!st.hydration) {
       st.hydration = this.hydrate(st, opts).catch((err: unknown) => {
@@ -2992,7 +3310,7 @@ export class CodexAdapter implements AapHandler {
         throw AapError.fromUnknown(err);
       });
     }
-    await st.hydration;
+    await raceAbort(st.hydration, opts?.signal, "Codex session hydration");
     if (
       alreadyHydrated &&
       typeof opts?.maxTurns === "number" &&
@@ -3301,11 +3619,11 @@ export class CodexAdapter implements AapHandler {
    */
   protected syncThreadState(
     st: SessionState,
-    opts: { forceEmit?: boolean; clearSlots?: boolean } = {},
+    opts: { forceEmit?: boolean; clearSlots?: boolean; signal?: AbortSignal } = {},
   ): Promise<{ unlocked: boolean; changed: boolean }> {
-    if (st.syncing) return st.syncing;
+    if (st.syncing) return raceAbort(st.syncing, opts.signal, "Codex thread sync");
     const task = (async (): Promise<{ unlocked: boolean; changed: boolean }> => {
-      if (!st.exists || st.turn || st.compacting) {
+      if (!st.exists || st.turn || st.compacting || opts.signal?.aborted) {
         return { unlocked: false, changed: false };
       }
       const wasLocked = st.lockedByOtherWriter;
@@ -3332,6 +3650,7 @@ export class CodexAdapter implements AapHandler {
             ...(this.turnsListUnsupported
               ? {}
               : { initialTurnsPage: { limit: syncLimit, sortDirection: "desc", itemsView: "full" } }),
+            ...(opts.signal ? { signal: opts.signal } : {}),
           });
           if (resumed) {
             const extracted = this.extractTurnsFromResume(resumed);
@@ -3367,6 +3686,7 @@ export class CodexAdapter implements AapHandler {
         try {
           const head = await readThreadMetadataAndRecentTurns(this.rpc, st.threadId, {
             maxTurns: syncLimit,
+            ...(opts.signal ? { signal: opts.signal } : {}),
             turnsListUnsupported: this.turnsListUnsupported,
             onTurnsListUnsupported: () => { this.turnsListUnsupported = true; },
             allowResumeFallbackForUnprojected: !st.revertedToEmpty && !wasLocked && !st.providerUnavailable,
@@ -3402,6 +3722,7 @@ export class CodexAdapter implements AapHandler {
               ...(useInitialPage
                 ? { initialTurnsPage: { limit: syncLimit, sortDirection: "desc", itemsView: "full" } }
                 : {}),
+              ...(opts.signal ? { signal: opts.signal } : {}),
             });
             const extracted = this.extractTurnsFromResume(resumed);
             if (extracted.turns !== undefined) {
