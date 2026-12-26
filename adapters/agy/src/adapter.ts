@@ -395,6 +395,9 @@ interface ManagedSessionState {
   title: string;
   createdAt: string;
   hydrated: boolean;
+  /** A newer external ACP revision was listed after the last replay. */
+  historyStale?: boolean;
+  timelineReaders?: number;
   resumed: boolean;
   everHydratedOnce: boolean;
   /** History came from `transcript.jsonl` because `session/load` was unavailable (busy / foreign app). */
@@ -1132,9 +1135,20 @@ export class AgyAgentAdapter implements AapHandler {
       }
       if (meta.updatedAt && this.engine.hasSession(sessionId)) {
         const current = this.engine.getSession(sessionId).updated_at;
-        if (meta.updatedAt > current) changed = true;
+        if (meta.updatedAt > current) {
+          changed = true;
+          if (this.acp && existing.hydrated && !existing.replaying &&
+              Date.parse(meta.updatedAt) > Date.parse(current) && this.canRefreshHistory(existing)) {
+            existing.historyStale = true;
+          }
+        }
       }
       if (changed) this.persistSessionHeader(existing, meta.updatedAt);
+      // Do not reload on every disk write. An open timeline can follow a confirmed list
+      // update, while a disk-only change is consumed at the next read.
+      if (existing.historyStale && existing.timelineReaders && this.refreshingIncludesServer && !existing.hydrating) {
+        void this.ensureHydrated(sessionId).catch(() => undefined);
+      }
       return existing;
     }
 
@@ -1325,7 +1339,7 @@ export class AgyAgentAdapter implements AapHandler {
       if (seen.has(id) || this.childIds.has(id) || this.deletedIds.has(id)) continue;
       if (summary.archived) this.archivedIds.add(id);
       if (this.archivedIds.has(id)) continue;
-      if (!summary.title && !hasSessionContentSync(this.geminiDir, [summary.appDataDir], id)) continue;
+      if (!summary.title && !this.managedSessions.get(id)?.hydrated && !hasSessionContentSync(this.geminiDir, [summary.appDataDir], id)) continue;
       if (!this.acp && listed.has(summary.appDataDir)) continue;
       seen.add(id);
       this.listedIds.add(id);
@@ -2396,6 +2410,31 @@ export class AgyAgentAdapter implements AapHandler {
   }
   // ── Hydration (session/load replay with transcript fallback) ──────────────────────────────────
 
+  private canRefreshHistory(st: ManagedSessionState): boolean {
+    return !st.running && !st.activePrompts.size && !st.activeTurn &&
+      this.engine.getSession(st.sessionId).status === "idle" && !this.engine.getQueued(st.sessionId).length;
+  }
+
+  private async refreshHistory(st: ManagedSessionState): Promise<void> {
+    const previous = this.engine.getTurns(st.sessionId);
+    st.historyStale = false;
+    await this.pool.closeSessionOnAllWorkers(st.sessionId);
+    st.resumed = false;
+    st.hydrated = false;
+    try {
+      await this.performHydration(st);
+    } catch (err) {
+      // An unavailable desktop must not replace a readable conversation with an empty one.
+      if (!previous.length) throw err;
+      st.activeTurn = null;
+      st.hydrated = true;
+      st.historyStale = true;
+      this.engine.resetTimelineEpoch(st.sessionId, previous);
+      this.engine.setLoadState(st.sessionId, { state: "ready" });
+      this.engine.pushSnapshotToWatchers(st.sessionId);
+    }
+  }
+
   protected async ensureHydrated(sessionId: ID, signal?: AbortSignal): Promise<ManagedSessionState> {
     if (this.deletedIds.has(sessionId)) {
       throw new AapError("not_found", `Session not found: ${sessionId}`);
@@ -2415,9 +2454,9 @@ export class AgyAgentAdapter implements AapHandler {
       });
     }
     const target = st;
-    if (target.hydrated) return target;
     if (!target.hydrating) {
-      const task = this.performHydration(target).finally(() => {
+      if (target.hydrated && !(target.historyStale && this.canRefreshHistory(target))) return target;
+      const task = (target.hydrated ? this.refreshHistory(target) : this.performHydration(target)).finally(() => {
         target.hydrating = null;
       });
       target.hydrating = task;
@@ -2822,6 +2861,7 @@ export class AgyAgentAdapter implements AapHandler {
     }
     st.hydrated = false;
     st.resumed = false;
+    st.historyStale = false;
     st.everHydratedOnce = false;
     st.transcriptFallback = false;
     st.activeTurn = null;
@@ -3701,6 +3741,7 @@ export class AgyAgentAdapter implements AapHandler {
     const worker = await this.pool.ensureWorker(st.appDataDir, st.agentPersona);
     const stop = worker.rpc instanceof NativeRuntime ? worker.rpc.observe(st.sessionId) : undefined;
     this.startSlotWatcher(st);
+    st.timelineReaders = (st.timelineReaders ?? 0) + 1;
     try {
       for await (const event of this.engine.watchSession(st.sessionId, params.max_turns ?? 50, ctx.signal, {
         ...(params.include_commands !== undefined ? { includeCommands: params.include_commands } : {}),
@@ -3713,6 +3754,7 @@ export class AgyAgentAdapter implements AapHandler {
       }
     } finally {
       stop?.();
+      st.timelineReaders = (st.timelineReaders ?? 1) - 1;
       this.stopSlotWatcher(st);
     }
   }
