@@ -167,6 +167,29 @@ test("resume buffers early deltas and restores history before parallel observers
   } finally { await adapter.close(); }
 });
 
+test("a desktop turn marked running while no longer resumed re-subscribes and clears after unlock", async () => {
+  const { rpc, desktop } = setup();
+  prepareFollow(desktop);
+  const adapter = await CodexAdapter.connect({ rpc });
+  try {
+    assert.equal((await adapter.getSnapshot(sid, {})).session.status, "running");
+    // A request rejected by the desktop writer marks the thread locked and not
+    // resumed, while the turn stays active in local state.
+    desktop.willReject("thread/name/set", conflict);
+    await assert.rejects(adapter.renameSession({ ...sid, title: "renamed" }, {}));
+    // The other writer finishes the turn and releases the lock; our missed
+    // notifications must be recovered from the thread we resume again.
+    desktop.willRespond("thread/resume", { thread: { ...record, status: { type: "idle" }, turns: [
+      { id: "history", status: "completed", items: [] },
+      { id: "t", status: "completed", items: [{ type: "agentMessage", id: "reply", text: "Hello" }] },
+    ] } });
+    const snap = await adapter.getSnapshot(sid, {});
+    assert.equal(snap.session.status, "idle");
+    assert.equal(snap.turns.at(-1)?.status, "completed");
+    assert.equal(desktop.calls.filter(c => c.method === "thread/resume").length, 2);
+  } finally { await adapter.close(); }
+});
+
 test("loss ends the old turn without draining the queue and reconnect starts from the host prefix", async () => {
   let desktop = new FakeRpc();
   const rpc = new DesktopRouter({ desktop: () => desktop, managed: () => undefined },
