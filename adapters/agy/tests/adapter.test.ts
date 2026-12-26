@@ -916,6 +916,94 @@ describe("AgyAgentAdapter — catalog disk cache", () => {
   });
 });
 
+describe("Agy ACP external history refresh", () => {
+  async function fixture() {
+    const { adapter, fake, cwd } = await setup();
+    const peer = fake.primary();
+    const entry = { sessionId: "external", cwd, title: "Desktop", updatedAt: "2026-01-01T00:00:00.000Z" };
+    peer.sessionListEntries.push(entry);
+    const params = { session_id: entry.sessionId };
+    let loads = 0;
+    peer.on("session/load", () => {
+      loads++;
+      peer.notify("session/update", {
+        sessionId: entry.sessionId,
+        update: { sessionUpdate: "agent_message_chunk", content: textPart("revision " + loads) },
+      });
+      return { cwd };
+    });
+    await adapter.getSessions({}, ctx);
+    const snapshot = () => adapter.getSnapshot(params, ctx);
+    assert.match(JSON.stringify((await snapshot()).turns), /revision 1/);
+    entry.updatedAt = "2030-01-01T00:00:00.000Z";
+    return { adapter, peer, snapshot, params, loads: () => loads };
+  }
+
+  it("replays a changed session once across concurrent readers and skips unchanged lists", async () => {
+    const { adapter, snapshot, loads } = await fixture();
+    await adapter.getSessions({}, ctx);
+    for (const result of await Promise.all([snapshot(), snapshot()])) {
+      assert.match(JSON.stringify(result.turns), /revision 2/);
+      assert.equal(result.turns.length, 1);
+    }
+    await adapter.getSessions({}, ctx);
+    await snapshot();
+    assert.equal(loads(), 2);
+  });
+
+  it("refreshes an open timeline after a list update", async () => {
+    const { adapter, params, loads } = await fixture();
+    const stream = adapter.watchSession(params, ctx)[Symbol.asyncIterator]();
+    try {
+      await stream.next();
+      await adapter.getSessions({}, ctx);
+      await waitFor(loads, n => n === 2, "live replay");
+    } finally {
+      await stream.return?.();
+    }
+  });
+
+  it("does not close an active prompt when the external timestamp changes", async () => {
+    const { adapter, peer, snapshot, params } = await fixture();
+    let finish!: (v: unknown) => void;
+    peer.promptHandler = () => new Promise(resolve => { finish = resolve; });
+    await adapter.send({ ...params, client_msg_id: "active", parts: [textPart("working")] }, ctx);
+    try {
+      await adapter.getSessions({}, ctx);
+      assert.equal((await snapshot()).session.status, "running");
+      assert.equal(peer.requestsOf("session/close").length, 0);
+    } finally {
+      finish({ stopReason: "end_turn" });
+    }
+  });
+
+  it("reloads an idle disk-only session after a local file update", async () => {
+    const { adapter, geminiDir, fake } = await setup();
+    const id = "cccccccc-dddd-eeee-ffff-000000000000";
+    const dir = path.join(geminiDir, "antigravity-cli", "conversations");
+    const file = path.join(dir, id + ".db");
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(file, "data");
+    await adapter.refreshSessionIndex(undefined, { includeServerList: false });
+    const read = () => adapter.getSnapshot({ session_id: id }, ctx);
+    await read();
+    const later = new Date(Date.now() + 60_000);
+    utimesSync(file, later, later);
+    await adapter.refreshSessionIndex(undefined, { includeServerList: false });
+    await read();
+    assert.equal(fake.primary().requestsOf("session/load").length, 2);
+  });
+
+  it("keeps the prior history on transient failure and retries the next read", async () => {
+    const { adapter, peer, snapshot } = await fixture();
+    await adapter.getSessions({}, ctx);
+    peer.on("session/load", () => { throw new Error("offline"); });
+    assert.match(JSON.stringify((await snapshot()).turns), /revision 1/);
+    assert.match(JSON.stringify((await snapshot()).turns), /revision 1/);
+    assert.equal(peer.requestsOf("session/load").length, 3);
+  });
+});
+
 describe("AgyAgentAdapter — single-session reload", () => {
   it("evicts only the target session and reloads fresh turns when idle, while rejecting busy sessions", async () => {
     const { adapter, fake, cwd } = await setup();
