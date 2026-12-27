@@ -2,6 +2,8 @@
 
 ## 未发布
 
+- 修复 Antigravity 通过 ACP 连接时，其他客户端发来新消息后，重新打开对话仍显示旧内容的问题。
+
 - Codex 分叉对话保留原有消息，子代理的审批和提问只发给所属对话，已跳过的问题不会在分叉中再次弹出。（[#29](https://github.com/anywhere-labs/anywhere-agent-protocol/pull/29)）
 
 - Claude Code 新对话会沿用本机和项目的模型与思考设置，同时更改多项设置时会先检查所有选项。回退对话需要至少保留一轮，无法回退时不会先改动文件。（[#27](https://github.com/anywhere-labs/anywhere-agent-protocol/pull/27)）
