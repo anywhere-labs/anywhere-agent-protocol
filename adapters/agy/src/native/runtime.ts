@@ -2,7 +2,7 @@ import { slice, type StepWindow } from "./window.js";
 import { historyPage, type HistoryWindow } from "./pages.js";
 import { setTimeout as wait } from "node:timers/promises";
 import { changeMode, nativePreset, policyFor, readConfigPermissionPreset, readGlobalMode, readModes } from "./mode.js";
-import { isAgyPermissionPreset, type AgyPermissionPreset } from "../store.js";
+import { isAgyPermissionPreset, readTranscriptSubagentParentSync, type AgyPermissionPreset } from "../store.js";
 import { MediaCache } from "./media.js";
 import { selectCreationModel, selectedModel, setup } from "./models.js";
 import { followSteps } from "./feed.js";
@@ -24,8 +24,19 @@ import type { AgyContentBlock, AgySessionSetupResult } from "../types.js";
 import type { Backend, Payload } from "./connect.js";
 import { Handoff, isBackgroundTaskStep, readView, type RecordView } from "./handoff.js";
 import { findSidecar } from "./plugin.js";
-import { desktopRunning, launch, serverPath, type NativeOptions } from "./server.js";
-import { localFolder, message, models, projectFor, projectSteps, type Projection } from "./trajectory.js";
+import { desktopRunning, isDesktopIntegrationDisabled, launch, serverPath, type NativeOptions } from "./server.js";
+import {
+  extractWorkspaceFolders,
+  isHomeFolder,
+  localFolder,
+  message,
+  models,
+  projectFor,
+  projectSteps,
+  readProjectFolders,
+  resolveRowCwd,
+  type Projection,
+} from "./trajectory.js";
 import { toolDetails } from "./tools.js";
 
 const SYNC_DIFF_LIMIT = 4;
@@ -35,6 +46,53 @@ const MODELS_CACHE_MS = 30_000;
 const POLICY_CACHE_MS = 15_000;
 const COMMANDS_CACHE_MS = 30_000;
 const MODE_CACHE_MS = 10_000;
+const PROJECTS_CACHE_MS = 60_000;
+const METADATA_SUMMARY_CACHE_MS = 5 * 60_000;
+const METADATA_SUMMARY_CACHE_MAX = 512;
+const METADATA_BACKFILL_CONCURRENCY = 4;
+const METADATA_BACKFILL_BATCH_LIMIT = 24;
+const METADATA_STREAM_BACKFILL_LIMIT = 8;
+
+interface CachedMetadataSummary {
+  expires: number;
+  projectId?: string;
+  workspaces: string[];
+  isChild?: boolean;
+  parentConversationId?: string;
+}
+
+function extractChildMetadata(sessionId: string, source: Payload | undefined): {
+  isChild: boolean;
+  parentConversationId?: string;
+} {
+  if (!source) return { isChild: false };
+  const meta = source.trajectoryMetadata ?? source;
+  const topParent = typeof source.parentConversationId === "string" && source.parentConversationId
+    ? source.parentConversationId
+    : undefined;
+  const metaParent = typeof meta?.parentConversationId === "string" && meta.parentConversationId
+    ? meta.parentConversationId
+    : undefined;
+  const rootId = typeof meta?.rootConversationId === "string" && meta.rootConversationId
+    ? meta.rootConversationId
+    : undefined;
+  const topDepth = typeof source.nestingDepth === "number" ? source.nestingDepth : 0;
+  const metaDepth = typeof meta?.nestingDepth === "number" ? meta.nestingDepth : 0;
+  const hasSubagentSpec = Boolean(meta?.subagentSpec);
+  const parentConversationId = topParent || metaParent || (rootId && rootId !== sessionId ? rootId : undefined);
+  const isChild = Boolean(parentConversationId || topDepth > 0 || metaDepth > 0 || hasSubagentSpec);
+  return { isChild, ...(parentConversationId ? { parentConversationId } : {}) };
+}
+
+function extractRowProjectId(source: Payload | undefined): string | undefined {
+  if (!source) return undefined;
+  const metaPid = typeof source.trajectoryMetadata?.projectId === "string"
+    ? source.trajectoryMetadata.projectId.trim()
+    : "";
+  if (metaPid) return metaPid;
+  const topPid = typeof source.projectId === "string" ? source.projectId.trim() : "";
+  return topPid || undefined;
+}
 
 function awaitSignal<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
   if (!signal) return promise;
@@ -135,6 +193,7 @@ export class NativeRuntime {
   private readonly handoff: Handoff;
   // Drafts survive a session/close + load cycle, but cease to override history after send.
   private readonly draftModels = new Map<string, string>();
+  private readonly createdCwds = new Map<string, string>();
   private lastPolicy?: AgyPermissionPreset[];
   private lastGlobalMode?: AgyPermissionPreset;
   private readonly sessions = new Map<string, Session>();
@@ -149,10 +208,15 @@ export class NativeRuntime {
   constructor(private readonly options: RuntimeOptions) {
     const { appDataDir, geminiDir, native, defaultCwd, env } = options;
     const shared = appDataDir === "antigravity";
+    const desktopDisabled = isDesktopIntegrationDisabled(native);
     this.handoff = new Handoff({
-      desktop: shared ? native.desktop ?? (() => findSidecar(native.pluginDirectory ?? join(geminiDir, ".aap"))) :
-        async () => undefined,
+      desktop: shared && !desktopDisabled
+        ? (typeof native.desktop === "function"
+            ? native.desktop
+            : () => findSidecar(native.pluginDirectory ?? join(geminiDir, ".aap")))
+        : async () => undefined,
       running: shared ? native.desktopRunning ?? desktopRunning : async () => false,
+      desktopDisabled: shared && desktopDisabled,
       managed: () => {
         if (native.managed) return native.managed(appDataDir);
         if (appDataDir === "antigravity-cli" && !(native.serverPath || env?.AGY_LANGUAGE_SERVER || process.env.AGY_LANGUAGE_SERVER || serverPath())) {
@@ -167,6 +231,10 @@ export class NativeRuntime {
     });
     this.children = new ChildTimelines(this.handoff, this.stop.signal,
       params => this.emit("session/update", params), (...args) => this.ask(...args));
+  }
+
+  private homeDir(): string {
+    return this.options.env?.HOME || this.options.env?.USERPROFILE || homedir();
   }
 
   onClose(fn: (reason?: string) => void) { this.closing.add(fn); return () => { this.closing.delete(fn); }; }
@@ -277,7 +345,64 @@ export class NativeRuntime {
   private commandsInFlight = new WeakMap<Backend, Map<string, Promise<Map<string, Payload>>>>();
   private knownModes = new WeakMap<Backend, Map<string, { mode: AgyPermissionPreset; expires: number }>>();
   private modesInFlight = new WeakMap<Backend, Promise<Map<string, AgyPermissionPreset>>>();
+  private projectsCache = new WeakMap<Backend, { expires: number; folders: Map<string, string[]>; missing: Set<string> }>();
+  private projectsInFlight = new WeakMap<Backend, Promise<Map<string, string[]>>>();
+  private metadataSummaryCache = new WeakMap<Backend, Map<string, CachedMetadataSummary>>();
   private liveSummariesBackend?: Backend;
+
+  private async getProjectFolders(server: Backend, signal?: AbortSignal, fresh = false): Promise<Map<string, string[]>> {
+    if (!fresh) {
+      const cached = this.projectsCache.get(server);
+      if (cached && cached.expires > Date.now()) return cached.folders;
+      let pending = this.projectsInFlight.get(server);
+      if (!pending) {
+        pending = readProjectFolders(server, this.stop.signal)
+          .then(folders => {
+            this.projectsCache.set(server, { folders, missing: new Set(), expires: Date.now() + PROJECTS_CACHE_MS });
+            return folders;
+          })
+          .catch(() => new Map<string, string[]>())
+          .finally(() => {
+            if (this.projectsInFlight.get(server) === pending) this.projectsInFlight.delete(server);
+          });
+        this.projectsInFlight.set(server, pending);
+      }
+      return awaitSignal(pending, signal);
+    }
+    try {
+      const folders = await readProjectFolders(server, signal);
+      this.projectsCache.set(server, { folders, missing: new Set(), expires: Date.now() + PROJECTS_CACHE_MS });
+      return folders;
+    } catch {
+      signal?.throwIfAborted();
+      return this.projectsCache.get(server)?.folders ?? new Map<string, string[]>();
+    }
+  }
+
+  private async ensureProjectFoldersForIds(
+    server: Backend,
+    projectFolders: Map<string, string[]>,
+    projectIds: Iterable<string | undefined>,
+    signal?: AbortSignal,
+  ): Promise<Map<string, string[]>> {
+    const entry = this.projectsCache.get(server);
+    const missing = entry?.missing;
+    const unknown: string[] = [];
+    for (const pid of projectIds) {
+      if (!pid || pid === "outside-of-project" || pid === "default-cli-project") continue;
+      if (projectFolders.has(pid) || missing?.has(pid)) continue;
+      unknown.push(pid);
+    }
+    if (!unknown.length) return projectFolders;
+    const refreshed = await this.getProjectFolders(server, signal, true);
+    const refreshedEntry = this.projectsCache.get(server);
+    if (refreshedEntry) {
+      for (const pid of unknown) {
+        if (!refreshed.has(pid)) refreshedEntry.missing.add(pid);
+      }
+    }
+    return refreshed;
+  }
 
   private async getModels(server: Backend, signal?: AbortSignal, requireReady = false): Promise<Catalog> {
     const cached = this.modelsCache.get(server);
@@ -470,39 +595,175 @@ export class NativeRuntime {
 
   private async list(signal?: AbortSignal) {
     return this.handoff.inspect(async backend => {
-      const [{ trajectorySummaries = {} }, fallback] = await Promise.all([
+      const [{ trajectorySummaries = {} }, fallback, initialProjectFolders] = await Promise.all([
         backend.call("GetAllCascadeTrajectories", {}, signal),
         this.globalMode(backend, signal),
+        this.getProjectFolders(backend, signal),
       ]);
-      const sessions = this.summaries(trajectorySummaries, false, fallback);
+      const projectFolders = await this.ensureProjectFoldersForIds(
+        backend,
+        initialProjectFolders,
+        Object.values(trajectorySummaries as Record<string, Payload>).map(row => extractRowProjectId(row)),
+        signal,
+      );
+      const sessions = this.summaries(trajectorySummaries, false, fallback, projectFolders);
+      await this.enrichAmbiguousSummaries(
+        backend,
+        trajectorySummaries,
+        sessions,
+        projectFolders,
+        signal,
+        METADATA_BACKFILL_BATCH_LIMIT,
+      );
       this.recordModes(backend, sessions);
       return { sessions };
     });
   }
 
-  private summaries(rows: Record<string, Payload>, partial = false, fallback: AgyPermissionPreset = "default") {
+  private summaries(
+    rows: Record<string, Payload>,
+    partial = false,
+    fallback: AgyPermissionPreset = "default",
+    projectFolders: ReadonlyMap<string, readonly string[]> = new Map(),
+  ) {
+    const homeDir = this.homeDir();
     return Object.entries(rows).map(([sessionId, row]) => {
-      const rootId = typeof row.trajectoryMetadata?.rootConversationId === "string"
-        ? row.trajectoryMetadata.rootConversationId
-        : undefined;
-      const isChild = Boolean(
-        row.parentConversationId ||
-        (typeof row.nestingDepth === "number" && row.nestingDepth > 0) ||
-        (rootId && rootId !== sessionId),
-      );
+      let { isChild, parentConversationId } = extractChildMetadata(sessionId, row);
+      const title = row.annotations?.title || row.summary;
+      if ((!isChild || !parentConversationId) && !title) {
+        const transcriptParent = readTranscriptSubagentParentSync(
+          this.options.geminiDir,
+          this.options.appDataDir,
+          sessionId,
+        );
+        if (transcriptParent) {
+          parentConversationId = transcriptParent;
+          isChild = true;
+        }
+      }
+      const projectId = extractRowProjectId(row);
+      const workspaceFolders = extractWorkspaceFolders(row);
+      let cwd = resolveRowCwd({ projectId, workspaceFolders, projectFolders, homeDir });
+      const createdCwd = this.createdCwds.get(sessionId);
+      if (createdCwd && (!cwd || (isHomeFolder(cwd, homeDir) && !isHomeFolder(createdCwd, homeDir)))) {
+        cwd = createdCwd;
+      }
       return {
         sessionId,
         nativeMode: partial && row.annotations === undefined ? undefined : nativePreset(row.annotations?.permissionPreset, fallback),
-        title: row.annotations?.title || row.summary,
-        parentConversationId: row.parentConversationId || (rootId !== sessionId ? rootId : undefined),
+        title,
+        parentConversationId,
         archived: partial && row.annotations === undefined ? undefined : !!row.annotations?.archived,
         stepCount: typeof row.stepCount === "number" ? row.stepCount : 0,
         ...(isChild ? { isChild: true } : {}),
-        cwd: localFolder(row.workspaces?.[0]?.workspaceFolderAbsoluteUri),
+        cwd,
         updatedAt: row.lastModifiedTime || row.createdTime,
         createdAt: row.createdTime,
       };
     });
+  }
+
+  private async enrichAmbiguousSummaries(
+    backend: Backend,
+    rows: Record<string, Payload>,
+    sessions: ReturnType<NativeRuntime["summaries"]>,
+    projectFolders: Map<string, string[]>,
+    signal: AbortSignal | undefined,
+    fetchLimit: number,
+  ): Promise<void> {
+    const homeDir = this.homeDir();
+    const now = Date.now();
+    let cache = this.metadataSummaryCache.get(backend);
+    if (!cache) {
+      cache = new Map();
+      this.metadataSummaryCache.set(backend, cache);
+    }
+
+    const toFetch: Array<{ entry: (typeof sessions)[number]; row: Payload }> = [];
+    const applyMeta = (
+      entry: (typeof sessions)[number],
+      row: Payload,
+      meta: CachedMetadataSummary,
+      folders: ReadonlyMap<string, readonly string[]>,
+    ) => {
+      if (meta.isChild) {
+        entry.isChild = true;
+        if (meta.parentConversationId && !entry.parentConversationId) {
+          entry.parentConversationId = meta.parentConversationId;
+        }
+        return;
+      }
+      const workspaceFolders = meta.workspaces.length ? meta.workspaces : extractWorkspaceFolders(row);
+      const resolved = resolveRowCwd({
+        projectId: meta.projectId,
+        workspaceFolders,
+        projectFolders: folders,
+        homeDir,
+      });
+      const createdCwd = this.createdCwds.get(entry.sessionId);
+      if (createdCwd && (!resolved || (isHomeFolder(resolved, homeDir) && !isHomeFolder(createdCwd, homeDir)))) {
+        entry.cwd = createdCwd;
+      } else if (resolved) {
+        entry.cwd = resolved;
+      }
+    };
+
+    for (const entry of sessions) {
+      if (entry.isChild || entry.archived) continue;
+      const createdCwd = this.createdCwds.get(entry.sessionId);
+      if (createdCwd && !isHomeFolder(createdCwd, homeDir)) continue;
+      const row = rows[entry.sessionId];
+      if (!row || extractRowProjectId(row)) continue;
+      if (entry.cwd && !isHomeFolder(entry.cwd, homeDir)) continue;
+
+      const hit = cache.get(entry.sessionId);
+      if (hit && hit.expires > now) {
+        applyMeta(entry, row, hit, projectFolders);
+      } else if (fetchLimit > 0) {
+        toFetch.push({ entry, row });
+      }
+    }
+
+    if (!toFetch.length) return;
+    toFetch.sort((a, b) => (b.entry.updatedAt ?? "").localeCompare(a.entry.updatedAt ?? ""));
+    const batch = toFetch.slice(0, fetchLimit);
+
+    const fetched = await mapConcurrent(batch, METADATA_BACKFILL_CONCURRENCY, async ({ entry, row }) => {
+      const timeout = AbortSignal.timeout(2000);
+      const combined = signal ? AbortSignal.any([signal, timeout]) : timeout;
+      const res = await backend
+        .call("GetConversationMetadata", { conversationId: entry.sessionId }, combined)
+        .catch(() => undefined);
+      if (!res?.metadata) return undefined;
+      const m = res.metadata as Payload;
+      const child = extractChildMetadata(entry.sessionId, m);
+      const pid = typeof m.projectId === "string" && m.projectId.trim() ? m.projectId.trim() : undefined;
+      const record: CachedMetadataSummary = {
+        expires: Date.now() + METADATA_SUMMARY_CACHE_MS,
+        ...(pid ? { projectId: pid } : {}),
+        workspaces: extractWorkspaceFolders(m),
+        ...(child.isChild ? { isChild: true } : {}),
+        ...(child.parentConversationId ? { parentConversationId: child.parentConversationId } : {}),
+      };
+      if (cache!.size >= METADATA_SUMMARY_CACHE_MAX) {
+        const oldest = cache!.keys().next().value;
+        if (oldest !== undefined) cache!.delete(oldest);
+      }
+      cache!.set(entry.sessionId, record);
+      return { entry, row, record };
+    });
+
+    const activeProjectFolders = await this.ensureProjectFoldersForIds(
+      backend,
+      projectFolders,
+      fetched.map(item => item?.record.projectId),
+      signal,
+    );
+
+    for (const item of fetched) {
+      if (!item) continue;
+      applyMeta(item.entry, item.row, item.record, activeProjectFolders);
+    }
   }
 
   private subscription?: AbortController;
@@ -527,10 +788,28 @@ export class NativeRuntime {
             signal.throwIfAborted();
             activeServer = server;
             this.liveSummariesBackend = server;
-            const fallback = await this.globalMode(server, signal).catch(
-              () => readConfigPermissionPreset(this.options.geminiDir, this.options.native.configDir) ?? "default",
+            const [fallback, initialProjectFolders] = await Promise.all([
+              this.globalMode(server, signal).catch(
+                () => readConfigPermissionPreset(this.options.geminiDir, this.options.native.configDir) ?? "default",
+              ),
+              this.getProjectFolders(server, signal),
+            ]);
+            const updates = (reply.updates ?? {}) as Record<string, Payload>;
+            const projectFolders = await this.ensureProjectFoldersForIds(
+              server,
+              initialProjectFolders,
+              Object.values(updates).map(row => extractRowProjectId(row)),
+              signal,
             );
-            const sessions = this.summaries(reply.updates ?? {}, true, fallback);
+            const sessions = this.summaries(updates, true, fallback, projectFolders);
+            await this.enrichAmbiguousSummaries(
+              server,
+              updates,
+              sessions,
+              projectFolders,
+              signal,
+              sessions.length <= METADATA_STREAM_BACKFILL_LIMIT ? METADATA_STREAM_BACKFILL_LIMIT : 0,
+            );
             this.recordModes(server, sessions);
             const deletes: string[] = reply.deletes ?? [];
             if (deletes.length) {
@@ -570,6 +849,9 @@ export class NativeRuntime {
       selectCreationModel(catalog, draft);
       const projectId = await projectFor(server, cwd, signal);
       if (!projectId) throw new AapError("invalid_argument", "Antigravity project unavailable");
+      if (!this.projectsCache.get(server)?.folders.has(projectId)) {
+        this.projectsCache.delete(server);
+      }
       const { cascadeId } = await server.call("StartCascade", {
         source: "CORTEX_TRAJECTORY_SOURCE_JETBOX",
         projectEnvConfig: { projectId, defaultProjectEnvironment: {} }, requestedModel: catalog.currentModelId,
@@ -581,9 +863,10 @@ export class NativeRuntime {
       return cascadeId as string;
     });
     this.session(id).catalog = catalog;
+    this.createdCwds.set(id, cwd);
     this.setKnownMode(createdOn ?? this.handoff.owner(id), id, hostDefault);
     if ((draft.model || draft.thought_level) && catalog.currentModelId) this.draftModels.set(id, catalog.currentModelId);
-    return { ...setup(id, catalog), nativeMode: hostDefault, allowedModes, availableCommands, supportsRevert: this.handoff.owner(id)?.supportsRevert !== false };
+    return { ...setup(id, catalog), cwd, nativeMode: hostDefault, allowedModes, availableCommands, supportsRevert: this.handoff.owner(id)?.supportsRevert !== false };
   }
 
   private recordEditDiffs(state: Session, view: RecordView, index: number, edits: Payload[]): Payload[] {
@@ -785,10 +1068,25 @@ export class NativeRuntime {
     state.reader?.close();
     state.reader = lease.reader;
     try {
-      const [catalog, allowedModes] = await Promise.all([
+      const [catalog, allowedModes, projectFolders] = await Promise.all([
         this.getModels(lease.backend, signal),
         this.permissionPolicy(lease.backend, signal),
+        this.getProjectFolders(lease.backend, signal),
       ]);
+      const homeDir = this.homeDir();
+      const viewWorkspaces = (lease.view.workspaceUris ?? [])
+        .map(uri => localFolder(uri))
+        .filter((folder): folder is string => Boolean(folder));
+      let resolvedCwd = resolveRowCwd({
+        projectId: lease.view.project,
+        workspaceFolders: viewWorkspaces,
+        projectFolders,
+        homeDir,
+      });
+      const createdCwd = this.createdCwds.get(id);
+      if (createdCwd && (!resolvedCwd || (isHomeFolder(resolvedCwd, homeDir) && !isHomeFolder(createdCwd, homeDir)))) {
+        resolvedCwd = createdCwd;
+      }
       state.catalog = catalog;
       let selected: string | undefined;
       for (let i = lease.view.steps.length - 1; i >= (lease.view.startIndex ?? 0); i--) {
@@ -828,6 +1126,7 @@ export class NativeRuntime {
       const availableCommands = commandList(rawCommands);
       return {
         ...setup(id, state.catalog),
+        ...(resolvedCwd ? { cwd: resolvedCwd } : {}),
         nativeMode,
         allowedModes,
         availableCommands,
@@ -855,6 +1154,8 @@ export class NativeRuntime {
       if (onlyEmpty && lease.view.steps.length) throw new AapError("busy", "The conversation already has content");
       await lease.backend.call("DeleteCascadeTrajectory", { cascadeId: id }, signal);
       this.knownModes.get(lease.backend)?.delete(id);
+      this.metadataSummaryCache.get(lease.backend)?.delete(id);
+      this.createdCwds.delete(id);
       this.draftModels.delete(id);
       this.handoff.forget(id);
       this.forget(id);

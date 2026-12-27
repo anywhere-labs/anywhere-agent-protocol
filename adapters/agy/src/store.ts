@@ -1,4 +1,4 @@
-import { existsSync, readdirSync, readFileSync, statSync, watch, type FSWatcher } from "node:fs";
+import { closeSync, existsSync, openSync, readdirSync, readFileSync, readSync, statSync, watch, type FSWatcher } from "node:fs";
 import * as fs from "node:fs/promises";
 import os from "node:os";
 import * as path from "node:path";
@@ -454,10 +454,22 @@ export function readStoreIndex(
     try {
       const stat = statSync(info.filePath);
       const ann = readAnnotationSync(geminiDir, info.dir, sessionId);
+      const inferredParent = ann?.title?.trim()
+        ? undefined
+        : readTranscriptSubagentParentSync(geminiDir, info.dir, sessionId);
       let precompactEntries = precompactByDir.get(info.dir);
       if (!precompactEntries) {
         precompactEntries = listPrecompactEntriesSync(geminiDir, info.dir);
         precompactByDir.set(info.dir, precompactEntries);
+      }
+      if (inferredParent) {
+        index.parentByChild.set(sessionId, inferredParent);
+        let children = index.childrenByParent.get(inferredParent);
+        if (!children) {
+          children = new Set();
+          index.childrenByParent.set(inferredParent, children);
+        }
+        children.add(sessionId);
       }
       index.summaries.set(sessionId, {
         sessionId,
@@ -465,7 +477,8 @@ export function readStoreIndex(
         title: ann?.title,
         updatedAt: stat.mtime.toISOString(),
         stepCount: 0,
-        nestingDepth: 0,
+        ...(inferredParent ? { parentConversationId: inferredParent } : {}),
+        nestingDepth: inferredParent ? 1 : 0,
         notFullyIdle: false,
         killed: false,
         archived: ann?.archived === true,
@@ -965,6 +978,141 @@ export function readTranscriptFileSizeSync(transcriptPath: string | null): numbe
   } catch {
     return 0;
   }
+}
+
+const SUBAGENT_HEAD_MAX_BYTES = 8192;
+const SUBAGENT_HEAD_MAX_LINES = 6;
+const SUBAGENT_CACHE_MAX_ENTRIES = 2048;
+const SUBAGENT_SENDER_RE =
+  /\[Message\][^\n\\]*\bsender=([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}|(?=[0-9a-f-]*\d)[0-9a-f-]{8,})\b/iu;
+
+const transcriptSubagentParentCache = new Map<
+  string,
+  { mtimeMs: number; size: number; parentConversationId: string | null }
+>();
+
+function parseTranscriptSubagentParentHead(head: string, sessionId: string): string | null {
+  const rawLines = head.split("\n");
+  const limit = Math.min(rawLines.length, SUBAGENT_HEAD_MAX_LINES);
+  let candidateParent: string | null = null;
+
+  for (let i = 0; i < limit; i++) {
+    const line = rawLines[i]!.trim();
+    if (!line) continue;
+    let parsed: Record<string, unknown> | null = null;
+    try {
+      const value = JSON.parse(line) as unknown;
+      if (value && typeof value === "object" && !Array.isArray(value)) {
+        parsed = value as Record<string, unknown>;
+      }
+    } catch {
+      parsed = null;
+    }
+
+    if (parsed) {
+      if (parsed.source === "USER_EXPLICIT" || parsed.type === "USER_INPUT") {
+        return null;
+      }
+      if (parsed.source === "SYSTEM" && parsed.type === "SYSTEM_MESSAGE" && typeof parsed.content === "string") {
+        const match = SUBAGENT_SENDER_RE.exec(parsed.content);
+        if (match && match[1] && match[1] !== sessionId) {
+          candidateParent = match[1];
+        }
+        continue;
+      }
+      if (parsed.type === "EPHEMERAL_MESSAGE") {
+        continue;
+      }
+      break;
+    }
+
+    // Line exceeded the bounded read window (e.g. a large initial subagent prompt): inspect the
+    // structured header before `"content"` so user prompts quoting `[Message] sender=...` never match.
+    const contentIdx = line.indexOf('"content"');
+    const header = contentIdx >= 0 ? line.slice(0, contentIdx) : line.slice(0, 512);
+    if (/"source"\s*:\s*"USER_EXPLICIT"/u.test(header) || /"type"\s*:\s*"USER_INPUT"/u.test(header)) {
+      return null;
+    }
+    if (
+      /"source"\s*:\s*"SYSTEM"/u.test(header) &&
+      /"type"\s*:\s*"SYSTEM_MESSAGE"/u.test(header) &&
+      contentIdx >= 0
+    ) {
+      const body = line.slice(contentIdx, contentIdx + 2048);
+      const match = SUBAGENT_SENDER_RE.exec(body);
+      if (match && match[1] && match[1] !== sessionId) {
+        candidateParent = match[1];
+      }
+    }
+    break;
+  }
+
+  return candidateParent;
+}
+
+/**
+ * Lightweight, bounded, mtime-cached disk check to detect subagent transcripts whose summary row
+ * lacks explicit parent metadata (`SYSTEM_MESSAGE` containing `[Message] ... sender=<parent-uuid>`
+ * with no preceding `USER_EXPLICIT` / `USER_INPUT` step).
+ */
+export function readTranscriptSubagentParentSync(
+  geminiDir: string,
+  appDataDir: string,
+  sessionId: string,
+  extraAppDataDirs: readonly string[] = [],
+): string | undefined {
+  const transcriptPath = resolveTranscriptPathSync(geminiDir, appDataDir, sessionId, extraAppDataDirs);
+  if (!transcriptPath) return undefined;
+
+  let stat;
+  try {
+    stat = statSync(transcriptPath);
+  } catch {
+    transcriptSubagentParentCache.delete(transcriptPath);
+    return undefined;
+  }
+  const cached = transcriptSubagentParentCache.get(transcriptPath);
+  if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) {
+    return cached.parentConversationId ?? undefined;
+  }
+
+  let fd: number | undefined;
+  let parentConversationId: string | null = null;
+  try {
+    fd = openSync(transcriptPath, "r");
+    const toRead = Math.min(stat.size, SUBAGENT_HEAD_MAX_BYTES);
+    if (toRead > 0) {
+      const buf = Buffer.allocUnsafe(toRead);
+      const bytesRead = readSync(fd, buf, 0, toRead, 0);
+      if (bytesRead > 0) {
+        parentConversationId = parseTranscriptSubagentParentHead(
+          buf.subarray(0, bytesRead).toString("utf8"),
+          sessionId,
+        );
+      }
+    }
+  } catch {
+    return undefined;
+  } finally {
+    if (fd !== undefined) {
+      try {
+        closeSync(fd);
+      } catch {
+        // ignore close errors
+      }
+    }
+  }
+
+  if (transcriptSubagentParentCache.size >= SUBAGENT_CACHE_MAX_ENTRIES) {
+    const oldest = transcriptSubagentParentCache.keys().next().value;
+    if (oldest !== undefined) transcriptSubagentParentCache.delete(oldest);
+  }
+  transcriptSubagentParentCache.set(transcriptPath, {
+    mtimeMs: stat.mtimeMs,
+    size: stat.size,
+    parentConversationId,
+  });
+  return parentConversationId ?? undefined;
 }
 
 function checkpointPreTokens(step: TranscriptStep): number | undefined {

@@ -2301,3 +2301,565 @@ test("windowed native replay tracks priorTurns in session.turn_count, unlocks re
     assert.notEqual(olderTurn.items[1]?.ext?.["aap/created_at"], olderTurn.items[0]?.ext?.["aap/created_at"]);
   });
 });
+
+test("Bug 1: subagent trajectories are filtered via trajectoryMetadata fields and bounded cached transcript fallback", async t => {
+  const { readStoreIndex, readTranscriptSubagentParentSync } = await import("../src/store.js");
+  const { NativeRuntime } = await import("../src/native/runtime.js");
+  const dir = await mkdtemp(join(tmpdir(), "aap-bug1-subagents-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  const appDir = "antigravity";
+  const parentId = "ab3b5040-1a7f-4116-a1bf-b57ace615019";
+  const subNormal = "85e82163-6a1d-4de9-839a-95040d425102";
+  const subLargePrompt = "00a165b2-80a9-475b-8b2f-97312ca9e49a";
+  const subAfterEphemeral = "341428aa-e371-4f8c-9fd3-68fb15fa873f";
+  const userQuotingSender = "ad61eef8-2497-49d0-b5a9-a9d20114b202";
+  const userLargeQuotingSender = "391c6169-1111-4111-8111-111111111111";
+  const sysThenUser = "44444444-2222-4222-8222-222222222222";
+
+  const writeConv = async (id: string, lines: unknown[], title?: string) => {
+    await mkdir(join(dir, appDir, "conversations"), { recursive: true });
+    await writeFile(join(dir, appDir, "conversations", `${id}.db`), "stub");
+    if (title) {
+      await mkdir(join(dir, appDir, "annotations"), { recursive: true });
+      await writeFile(join(dir, appDir, "annotations", `${id}.pbtxt`), `title:"${title}"`);
+    }
+    const logDir = join(dir, appDir, "brain", id, ".system_generated", "logs");
+    await mkdir(logDir, { recursive: true });
+    await writeFile(join(logDir, "transcript.jsonl"), lines.map(l => JSON.stringify(l)).join("\n") + "\n");
+  };
+
+  await writeConv(parentId, [
+    { step_index: 0, source: "USER_EXPLICIT", type: "USER_INPUT", content: "<USER_REQUEST>\nHello\n</USER_REQUEST>" },
+  ], "Parent Chat");
+  await writeConv(subNormal, [
+    {
+      step_index: 0,
+      source: "SYSTEM",
+      type: "SYSTEM_MESSAGE",
+      content: `The following is a <SYSTEM_MESSAGE>.\n\n<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-26T20:40:09Z sender=${parentId} priority=MESSAGE_PRIORITY_HIGH content=Inspect code`,
+    },
+    { step_index: 1, source: "MODEL", type: "PLANNER_RESPONSE", response: "Done" },
+  ]);
+  // >8KB first line (exceeds bounded read buffer) must still identify subagent via structured header.
+  await writeConv(subLargePrompt, [
+    {
+      step_index: 0,
+      source: "SYSTEM",
+      type: "SYSTEM_MESSAGE",
+      content: `[Message] timestamp=2026-12-26T20:25:40Z sender=${parentId} priority=MESSAGE_PRIORITY_HIGH content=${"x".repeat(12_000)}`,
+    },
+  ]);
+  // Step 0 EPHEMERAL_MESSAGE followed by Step 1 SYSTEM_MESSAGE sender=<parent>.
+  await writeConv(subAfterEphemeral, [
+    { step_index: 0, source: "SYSTEM", type: "EPHEMERAL_MESSAGE" },
+    {
+      step_index: 1,
+      source: "SYSTEM",
+      type: "SYSTEM_MESSAGE",
+      content: `[Message] timestamp=2026-10-14T15:26:24Z sender=${parentId} content=Open page`,
+    },
+    { step_index: 2, source: "MODEL", type: "PLANNER_RESPONSE", response: "OK" },
+  ]);
+  // Real untitled user conversations quoting `[Message] ... sender=<uuid>` must NEVER be misclassified.
+  await writeConv(userQuotingSender, [
+    {
+      step_index: 0,
+      source: "USER_EXPLICIT",
+      type: "USER_INPUT",
+      content: `<USER_REQUEST>\nInvestigate [Message] timestamp=2026-12-26T20:25:40Z sender=${parentId}\n</USER_REQUEST>`,
+    },
+  ]);
+  await writeConv(userLargeQuotingSender, [
+    {
+      step_index: 0,
+      source: "USER_EXPLICIT",
+      type: "USER_INPUT",
+      content: `<USER_REQUEST>\n[Message] timestamp=2026-12-26T20:25:40Z sender=${parentId} ${"y".repeat(12_000)}\n</USER_REQUEST>`,
+    },
+  ]);
+  // SYSTEM_MESSAGE followed immediately by USER_EXPLICIT must not be treated as a subagent.
+  await writeConv(sysThenUser, [
+    {
+      step_index: 0,
+      source: "SYSTEM",
+      type: "SYSTEM_MESSAGE",
+      content: `[Message] timestamp=2026-12-26T20:25:40Z sender=${parentId} content=Notice`,
+    },
+    { step_index: 1, source: "USER_EXPLICIT", type: "USER_INPUT", content: "<USER_REQUEST>\nHi\n</USER_REQUEST>" },
+  ]);
+
+  // 1. Disk readStoreIndex detects all 3 subagent variants without false positives.
+  const index = readStoreIndex(dir, [appDir]);
+  for (const child of [subNormal, subLargePrompt, subAfterEphemeral]) {
+    assert.equal(index.parentByChild.get(child), parentId);
+    assert.equal(index.summaries.get(child)?.nestingDepth, 1);
+    assert.equal(index.summaries.get(child)?.parentConversationId, parentId);
+  }
+  for (const top of [parentId, userQuotingSender, userLargeQuotingSender, sysThenUser]) {
+    assert.equal(index.parentByChild.has(top), false);
+    assert.equal(index.summaries.get(top)?.nestingDepth, 0);
+  }
+
+  // 2. Cache invalidates cleanly when transcript changes on disk.
+  assert.equal(readTranscriptSubagentParentSync(dir, appDir, userQuotingSender), undefined);
+  const mutatePath = join(dir, appDir, "brain", userQuotingSender, ".system_generated", "logs", "transcript.jsonl");
+  await writeFile(
+    mutatePath,
+    JSON.stringify({
+      step_index: 0,
+      source: "SYSTEM",
+      type: "SYSTEM_MESSAGE",
+      content: `[Message] timestamp=2026-12-27T00:00:00Z sender=${parentId} content=mutated`,
+    }) + "\n",
+  );
+  assert.equal(readTranscriptSubagentParentSync(dir, appDir, userQuotingSender), parentId);
+  // Restore original user conversation before adapter check.
+  await writeFile(
+    mutatePath,
+    JSON.stringify({
+      step_index: 0,
+      source: "USER_EXPLICIT",
+      type: "USER_INPUT",
+      content: `<USER_REQUEST>\nInvestigate [Message] sender=${parentId}\n</USER_REQUEST>`,
+    }) + "\n",
+  );
+
+  // 3. Native RPC list + summaries filter subagents via trajectoryMetadata fields AND disk transcript fallback.
+  const server = new FakeBackend("desktop", "d-bug1");
+  const call = server.call.bind(server);
+  server.call = async (method, body = {}) => {
+    if (method === "GetAllCascadeTrajectories") {
+      return {
+        trajectorySummaries: {
+          [parentId]: { summary: "Parent Chat", stepCount: 4, trajectoryMetadata: { rootConversationId: parentId } },
+          // Nested trajectoryMetadata.parentConversationId / nestingDepth / subagentSpec (real Antigravity shape)
+          "child-meta-parent": {
+            stepCount: 10,
+            trajectoryMetadata: {
+              parentConversationId: "mid-parent",
+              rootConversationId: parentId,
+              nestingDepth: 2,
+              subagentSpec: { typeName: "research", role: "Auditor" },
+            },
+          },
+          "child-meta-depth-only": {
+            stepCount: 3,
+            trajectoryMetadata: { nestingDepth: 1, rootConversationId: "child-meta-depth-only" },
+          },
+          "child-meta-spec-only": {
+            stepCount: 5,
+            trajectoryMetadata: { subagentSpec: { typeName: "research" } },
+          },
+          // Legacy summary row with zero protobuf parent fields -> caught by disk transcript fallback
+          [subNormal]: { stepCount: 55 },
+          [subLargePrompt]: { stepCount: 115 },
+          [subAfterEphemeral]: { stepCount: 9 },
+          [userQuotingSender]: { stepCount: 2 },
+        },
+      };
+    }
+    return call(method, body);
+  };
+
+  const adapter = await AgyAgentAdapter.connect({
+    geminiDir: dir,
+    primaryAppDataDir: appDir,
+    secondaryAppDataDirs: [],
+    native: { desktop: async () => server, desktopRunning: async () => true, managed: async () => server },
+  });
+  t.after(() => adapter.close());
+
+  const { sessions } = await adapter.getSessions({}, {});
+  assert.deepEqual(sessions.map(s => s.id).sort(), [parentId, userQuotingSender].sort());
+  assert.equal(adapter["subagentParentMap"].get("child-meta-parent"), "mid-parent");
+  assert.equal(adapter["subagentParentMap"].get(subNormal), parentId);
+  assert.equal(adapter["subagentParentMap"].get(subLargePrompt), parentId);
+  assert.equal(adapter["subagentParentMap"].get(subAfterEphemeral), parentId);
+
+  // Also verify streaming native/summaries drops disk-detected untitled subagents.
+  const worker = await adapter["pool"].ensureWorker(appDir);
+  assert.ok(worker.rpc instanceof NativeRuntime);
+  adapter["handleWorkerNotification"](worker, "native/summaries", {
+    sessions: worker.rpc["summaries"]({
+      [subNormal]: { stepCount: 55 },
+      "stream-spec-child": { stepCount: 8, trajectoryMetadata: { subagentSpec: { typeName: "self" } } },
+    }, true),
+  });
+  const afterStream = adapter["engine"].listSessions({}).filter(s => adapter["isListedAndVisible"](s.id));
+  assert.deepEqual(afterStream.map(s => s.id).sort(), [parentId, userQuotingSender].sort());
+});
+
+test("Bug 2: cwd resolves from cached ReadProjects, skips $HOME in multi-workspace rows, backfills metadata, updates engine, and preserves createSession cwd", async t => {
+  const { realpathSync } = await import("node:fs");
+  const rawDir = await mkdtemp(join(tmpdir(), "aap-bug2-cwd-"));
+  const dir = realpathSync(rawDir);
+  const fakeHome = join(dir, "home");
+  const projConnect = join(fakeHome, "code", "local", "CONNECT");
+  const projAA = join(fakeHome, "code", "github", "Agents-Anywhere");
+  const projOther = join(fakeHome, "code", "github", "other");
+  await mkdir(projConnect, { recursive: true });
+  await mkdir(projAA, { recursive: true });
+  await mkdir(projOther, { recursive: true });
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  const byProjectId = "ac3c07a8-a56a-4cbe-8ff2-4f2612a30304";
+  const server = new FakeBackend("desktop", "d-bug2");
+  const call = server.call.bind(server);
+  let metaCalls = 0;
+  let readProjectsCalls = 0;
+  let createdId: string | undefined;
+
+  server.call = async (method, body = {}) => {
+    if (method === "ListProjects") {
+      server.calls.push(method);
+      return { projectIds: ["outside-of-project", "default-cli-project", "proj-connect", "proj-multi", "proj-aa"] };
+    }
+    if (method === "ReadProjects") {
+      server.calls.push(method);
+      readProjectsCalls += 1;
+      return {
+        projects: [
+          { id: "default-cli-project", name: "CLI Project", projectResources: {} },
+          { id: "proj-connect", name: "CONNECT", projectResources: { resources: [{ folderUri: pathToFileURL(projConnect).href }] } },
+          { id: "proj-aa", name: "Agents-Anywhere", projectResources: { resources: [{ gitFolder: { folderUri: pathToFileURL(projAA).href } }] } },
+          {
+            id: "proj-multi",
+            name: "Multi",
+            projectResources: {
+              resources: [
+                { folderUri: pathToFileURL(fakeHome).href },
+                { folderUri: pathToFileURL(projOther).href },
+              ],
+            },
+          },
+        ],
+        failedIds: [],
+      };
+    }
+    if (method === "StartCascade") {
+      server.calls.push(method);
+      createdId = "created-connect";
+      return { cascadeId: createdId };
+    }
+    if (method === "GetConversationMetadata") {
+      server.calls.push(method);
+      metaCalls += 1;
+      const cid = body.conversationId;
+      if (cid === "s-backfill-project") {
+        return { trajectoryId: "t-bf", metadata: { projectId: "proj-connect" } };
+      }
+      if (cid === "s-backfill-home-only") {
+        return { trajectoryId: "t-bf2", metadata: { projectId: "proj-aa", workspaces: [{ workspaceFolderAbsoluteUri: pathToFileURL(fakeHome).href }] } };
+      }
+      if (cid === "s-backfill-child") {
+        return { trajectoryId: "t-bfc", metadata: { parentConversationId: byProjectId, nestingDepth: 1 } };
+      }
+      if (cid === "created-connect") {
+        return { trajectoryId: server.track, metadata: { projectId: "proj-connect" } };
+      }
+      return { trajectoryId: "t-other", metadata: { projectId: "outside-of-project" } };
+    }
+    if (method === "GetAllCascadeTrajectories") {
+      server.calls.push(method);
+      return {
+        trajectorySummaries: {
+          // 1. projectId resolves directly even when workspaces is empty or [$HOME].
+          [byProjectId]: {
+            summary: "This Is Where",
+            stepCount: 6,
+            workspaces: [{ workspaceFolderAbsoluteUri: pathToFileURL(fakeHome).href }],
+            trajectoryMetadata: { projectId: "proj-connect" },
+          },
+          // 2. Multi-workspace default-cli-project with $HOME at workspaces[0] skips $HOME.
+          "s-multi-ws-home-first": {
+            summary: "Mochi Compose",
+            stepCount: 218,
+            workspaces: [
+              { workspaceFolderAbsoluteUri: pathToFileURL(fakeHome).href },
+              { workspaceFolderAbsoluteUri: pathToFileURL(projAA).href },
+            ],
+            trajectoryMetadata: { projectId: "default-cli-project" },
+          },
+          // 3. Multi-folder project containing $HOME + concrete dir prefers concrete dir.
+          "s-multi-project": {
+            summary: "Multi Project",
+            stepCount: 3,
+            trajectoryMetadata: { projectId: "proj-multi" },
+          },
+          // 4. Summary omits projectId & workspaces -> GetConversationMetadata backfills proj-connect.
+          "s-backfill-project": {
+            summary: "Needs Metadata",
+            stepCount: 4,
+            lastModifiedTime: "2026-12-27T08:00:00Z",
+          },
+          // 5. Summary omits projectId & only has $HOME -> GetConversationMetadata backfills proj-aa.
+          "s-backfill-home-only": {
+            summary: "Home Only Row",
+            stepCount: 4,
+            workspaces: [{ workspaceFolderAbsoluteUri: pathToFileURL(fakeHome).href }],
+            lastModifiedTime: "2026-12-27T07:59:00Z",
+          },
+          // 6. Summary omits parent & workspaces -> GetConversationMetadata reveals it is a child!
+          "s-backfill-child": {
+            summary: "Hidden Child",
+            stepCount: 2,
+            lastModifiedTime: "2026-12-27T07:58:00Z",
+          },
+          // 7. outside-of-project with empty workspaces stays at defaultCwd.
+          "s-outside": {
+            summary: "Outside Chat",
+            stepCount: 2,
+            trajectoryMetadata: { projectId: "outside-of-project" },
+          },
+          // 8. Created session later returns empty/HOME summary -> must not overwrite createSession cwd.
+          ...(createdId ? {
+            [createdId]: {
+              summary: "Created Chat",
+              stepCount: 1,
+              workspaces: [{ workspaceFolderAbsoluteUri: pathToFileURL(fakeHome).href }],
+              trajectoryMetadata: { projectId: "outside-of-project" },
+            },
+          } : {}),
+        },
+      };
+    }
+    return call(method, body);
+  };
+
+  // Seed disk file for byProjectId so we can verify disk-first registration gets its cwd updated in engine!
+  await mkdir(join(dir, "antigravity", "conversations"), { recursive: true });
+  await mkdir(join(dir, "antigravity", "annotations"), { recursive: true });
+  await writeFile(join(dir, "antigravity", "conversations", `${byProjectId}.db`), "stub");
+  await writeFile(join(dir, "antigravity", "annotations", `${byProjectId}.pbtxt`), 'title:"This Is Where"');
+
+  const adapter = await AgyAgentAdapter.connect({
+    geminiDir: dir,
+    primaryAppDataDir: "antigravity",
+    secondaryAppDataDirs: [],
+    defaultCwd: fakeHome,
+    env: { ...process.env, HOME: fakeHome },
+    native: { desktop: async () => server, desktopRunning: async () => true, managed: async () => server },
+  });
+  t.after(() => adapter.close());
+
+  // First do a disk-only refresh (simulating store watcher before server list), so byProjectId starts at fakeHome.
+  await adapter.refreshSessionIndex(undefined, { includeServerList: false });
+  assert.equal(adapter["engine"].getSession(byProjectId).cwd, canonicalFolder(fakeHome));
+
+  // Now run full server list: engine session cwd must update to projConnect (persistSessionHeader writes cwd).
+  const firstList = await adapter.getSessions({}, {});
+  const byId = new Map(firstList.sessions.map(s => [s.id, s]));
+  assert.equal(byId.get(byProjectId)?.cwd, canonicalFolder(projConnect));
+  assert.equal(byId.get("s-multi-ws-home-first")?.cwd, canonicalFolder(projAA));
+  assert.equal(byId.get("s-multi-project")?.cwd, canonicalFolder(projOther));
+  assert.equal(byId.get("s-backfill-project")?.cwd, canonicalFolder(projConnect));
+  assert.equal(byId.get("s-backfill-home-only")?.cwd, canonicalFolder(projAA));
+  assert.equal(byId.get("s-outside")?.cwd, canonicalFolder(fakeHome));
+  assert.equal(byId.has("s-backfill-child"), false);
+
+  const metaAfterFirst = metaCalls;
+  const readProjectsAfterFirst = readProjectsCalls;
+  assert.equal(metaAfterFirst, 3);
+  assert.equal(readProjectsAfterFirst, 1);
+
+  // Second getSessions reuses both ReadProjects cache and GetConversationMetadata cache.
+  await adapter.getSessions({}, {});
+  assert.equal(metaCalls, metaAfterFirst);
+  assert.equal(readProjectsCalls, readProjectsAfterFirst);
+
+  // createSession pins explicit cwd so a subsequent empty/$HOME summary never overwrites it.
+  const { session: created } = await adapter.createSession({ cwd: projConnect, title: "Created Chat" }, {});
+  assert.equal(created.cwd, canonicalFolder(projConnect));
+  const afterCreate = await adapter.getSessions({}, {});
+  assert.equal(afterCreate.sessions.find(s => s.id === created.id)?.cwd, canonicalFolder(projConnect));
+});
+
+test("Bug 3: explicit desktopIntegration: false isolates CLI from running Desktop while enabled mode keeps graceful offline fallback", async t => {
+  const dir = await mkdtemp(join(tmpdir(), "aap-bug3-desktop-isolation-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  // Populate desktop (~/.gemini/antigravity) with a titled conversation + an untitled subagent.
+  const desktopChatId = "ac3c07a8-a56a-4cbe-8ff2-4f2612a30304";
+  const desktopSubId = "85e82163-6a1d-4de9-839a-95040d425102";
+  await mkdir(join(dir, "antigravity", "conversations"), { recursive: true });
+  await mkdir(join(dir, "antigravity", "annotations"), { recursive: true });
+  await writeFile(join(dir, "antigravity", "conversations", `${desktopChatId}.db`), "stub");
+  await writeFile(join(dir, "antigravity", "annotations", `${desktopChatId}.pbtxt`), 'title:"Desktop Only"');
+  const desktopLog = join(dir, "antigravity", "brain", desktopChatId, ".system_generated", "logs");
+  await mkdir(desktopLog, { recursive: true });
+  await writeFile(
+    join(desktopLog, "transcript.jsonl"),
+    JSON.stringify({ step_index: 0, source: "USER_EXPLICIT", type: "USER_INPUT", content: "<USER_REQUEST>\nDesktop msg\n</USER_REQUEST>" }) + "\n",
+  );
+  await writeFile(join(dir, "antigravity", "conversations", `${desktopSubId}.db`), "stub");
+  const desktopSubLog = join(dir, "antigravity", "brain", desktopSubId, ".system_generated", "logs");
+  await mkdir(desktopSubLog, { recursive: true });
+  await writeFile(
+    join(desktopSubLog, "transcript.jsonl"),
+    JSON.stringify({
+      step_index: 0,
+      source: "SYSTEM",
+      type: "SYSTEM_MESSAGE",
+      content: `[Message] timestamp=2026-12-26T20:40:09Z sender=${desktopChatId} content=subtask`,
+    }) + "\n",
+  );
+
+  // CLI managed backend (~/.gemini/antigravity-cli) serving a native session with mode & contextWindowUsage.
+  const cliBackend = new FakeBackend("managed", "cli-managed");
+  const cliCall = cliBackend.call.bind(cliBackend);
+  cliBackend.auth = true;
+  cliBackend.call = async (method, body = {}) => {
+    if (method === "GetAllCascadeTrajectories") {
+      return {
+        trajectorySummaries: {
+          "cli-chat": {
+            summary: "CLI Session",
+            stepCount: 2,
+            annotations: { permissionPreset: "AGENT_PERMISSION_PRESET_AUTO" },
+            workspaces: [{ workspaceFolderAbsoluteUri: pathToFileURL(process.cwd()).href }],
+          },
+        },
+      };
+    }
+    if (method === "GetCascadeTrajectory") {
+      return {
+        status: "CASCADE_RUN_STATUS_IDLE",
+        trajectory: {
+          trajectoryId: cliBackend.track,
+          steps: [
+            prompt,
+            { ...response, metadata: { modelUsage: { inputTokens: 1200, outputTokens: 80 } } },
+          ],
+          generatorMetadata: [{ chatModel: { chatStartMetadata: { contextWindowMetadata: { estimatedTokensUsed: 1280, maxContextTokens: 200000 } } } }],
+        },
+      };
+    }
+    return cliCall(method, body);
+  };
+
+  let desktopProbes = 0;
+  const managedDirs: string[] = [];
+
+  // Part A: Explicit desktopIntegration: false (even with stale createAppDataDir: "antigravity" and running Desktop)
+  const isolated = await AgyAgentAdapter.connect({
+    geminiDir: dir,
+    createAppDataDir: "antigravity",
+    native: {
+      desktopIntegration: false,
+      desktopRunning: async () => true,
+      desktop: async () => { desktopProbes += 1; return undefined; },
+      managed: async (appDataDir) => {
+        managedDirs.push(appDataDir);
+        if (appDataDir !== "antigravity-cli") throw new Error("should never spawn desktop backend: " + appDataDir);
+        return cliBackend;
+      },
+      idleMs: 0,
+    },
+  });
+  t.after(() => isolated.close());
+
+  assert.equal(isolated.createAppDataDir, "antigravity-cli");
+  isolated.setCreateAppDataDir("antigravity");
+  assert.equal(isolated.createAppDataDir, "antigravity-cli");
+
+  const { agents } = await isolated.getAgents({}, {});
+  assert.equal(agents[0]?.capabilities.create_session.available, true);
+  assert.equal(agents[0]?.ext?.["agy/desktop_integration"], false);
+  assert.deepEqual(agents[0]?.ext?.["agy/app_data_dirs"], ["antigravity-cli"]);
+
+  const inspected = await isolated.inspectContext({ cwd: process.cwd() }, {});
+  assert.equal(inspected.capabilities.send.available, true);
+  assert.ok(inspected.selections.some(s => s.id === "mode"));
+
+  const { sessions: isolatedSessions } = await isolated.getSessions({}, {});
+  assert.deepEqual(isolatedSessions.map(s => s.id), ["cli-chat"]);
+  assert.equal(desktopProbes, 0);
+  assert.deepEqual(managedDirs, ["antigravity-cli"]);
+
+  // Opening the CLI session succeeds natively with mode selection + context usage (no transcriptFallback).
+  const cliSnap = await isolated.getSnapshot({ session_id: "cli-chat" }, {});
+  assert.equal(cliSnap.session.ext?.["agy/hydrated_from"], undefined);
+  assert.equal(cliSnap.session.selections.find(s => s.id === "mode")?.value, "auto");
+  assert.equal(cliSnap.session.usage?.context_used_tokens, 1280);
+  assert.equal(cliSnap.session.usage?.context_limit_tokens, 200000);
+
+  // watchSessions must not spawn an "antigravity" worker when desktop integration is disabled.
+  const watchIt = isolated.watchSessions({}, { signal: AbortSignal.timeout(1000) })[Symbol.asyncIterator]();
+  try {
+    const firstEv = (await watchIt.next()).value;
+    assert.equal(firstEv.type, "sessions_snapshot");
+    assert.deepEqual(firstEv.sessions.map((s: { id: string }) => s.id), ["cli-chat"]);
+  } finally {
+    await watchIt.return?.();
+  }
+  assert.deepEqual(managedDirs, ["antigravity-cli"]);
+  assert.equal(desktopProbes, 0);
+
+  // Shorthand `native.desktop: false` also isolates cleanly.
+  const shorthand = await AgyAgentAdapter.connect({
+    geminiDir: dir,
+    native: {
+      desktop: false,
+      desktopRunning: async () => true,
+      managed: async (appDataDir) => {
+        if (appDataDir !== "antigravity-cli") throw new Error("unexpected dir: " + appDataDir);
+        return cliBackend;
+      },
+      idleMs: 0,
+    },
+  });
+  t.after(() => shorthand.close());
+  assert.equal(shorthand.createAppDataDir, "antigravity-cli");
+  assert.deepEqual((await shorthand.getSessions({}, {})).sessions.map(s => s.id), ["cli-chat"]);
+
+  // Part B: Desktop integration ENABLED, Desktop running, Sidecar temporarily unreachable -> graceful degradation
+  // keeps desktop chats readable via transcriptFallback while STILL filtering out disk subagents!
+  const degraded = await AgyAgentAdapter.connect({
+    geminiDir: dir,
+    native: {
+      desktopRunning: async () => true,
+      desktop: async () => undefined,
+      managed: async (appDataDir) => {
+        if (appDataDir === "antigravity-cli") return cliBackend;
+        throw new Error("should not spawn managed backend on antigravity while desktop is running");
+      },
+      idleMs: 0,
+    },
+  });
+  t.after(() => degraded.close());
+
+  assert.equal(degraded.createAppDataDir, "antigravity");
+  const degradedAgents = await degraded.getAgents({}, {});
+  assert.equal(degradedAgents.agents[0]?.capabilities.create_session.available, false);
+  assert.equal(degradedAgents.agents[0]?.ext?.["agy/desktop_integration"], true);
+
+  const { sessions: degradedSessions } = await degraded.getSessions({}, {});
+  assert.deepEqual(degradedSessions.map(s => s.id).sort(), ["cli-chat", desktopChatId].sort());
+  // Subagent on disk in desktop dir is NOT leaked as top-level Untitled session.
+  assert.equal(degradedSessions.some(s => s.id === desktopSubId), false);
+  // Desktop session gracefully degrades to transcriptFallback while Sidecar is unreachable.
+  const fallbackSnap = await degraded.getSnapshot({ session_id: desktopChatId }, {});
+  assert.equal(fallbackSnap.session.ext?.["agy/hydrated_from"], "transcript");
+  assert.equal(fallbackSnap.turns.length, 1);
+
+  // Part C: Explicitly targeting primaryAppDataDir="antigravity" with desktopIntegration: false while Desktop runs
+  // refuses to corrupt desktop storage and does NOT inject degraded offline desktop fallback sessions.
+  const explicitBlocked = await AgyAgentAdapter.connect({
+    geminiDir: dir,
+    primaryAppDataDir: "antigravity",
+    secondaryAppDataDirs: [],
+    native: {
+      desktopIntegration: false,
+      desktopRunning: async () => true,
+      managed: async () => { throw new Error("should not spawn managed while desktop is running"); },
+      idleMs: 0,
+    },
+  });
+  t.after(() => explicitBlocked.close());
+  assert.deepEqual((await explicitBlocked.getSessions({}, {})).sessions, []);
+  await assert.rejects(
+    explicitBlocked.getSnapshot({ session_id: desktopChatId }, {}),
+    /desktop integration is disabled/i,
+  );
+});

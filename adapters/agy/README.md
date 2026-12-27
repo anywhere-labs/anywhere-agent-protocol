@@ -30,7 +30,7 @@ serveStdio(adapter);
 - 安装了桌面版时，新会话默认写入 `antigravity`。适配器按本地文件夹匹配真实项目，找不到时创建项目，存在多个匹配时暂停创建。桌面未运行时，适配器按需启动包内后台，无需打开图形窗口。
 - 桌面已运行时，通过已启用的插件连接桌面后台。首次使用须明确选择 `--install-plugin` 或 `native.installPlugin`。它调用官方 `agy plugin install` 安装或更新本地插件，保留手动禁用的状态。Electron 宿主需用 `native.node` 指定可独立运行的 Node 可执行文件。可用 `agy plugin disable agents-anywhere` 或 `agy plugin uninstall agents-anywhere` 停用或卸载。
 - 插件通过用户私有的 Unix 套接字或 Windows 命名管道提供有限的操作，后台授权保留在插件进程中。本机发现文件默认位于 `~/.gemini/.aap/desktop.json`。仅在受信任的本机用户配置目录中使用，不要共享该文件。检测到桌面运行但无法连接插件时，等待恢复，避免启动另一份桌面数据写入进程。
-- 仅有 CLI 时，使用 `agy --hub`，其数据保存在 `antigravity-cli`。该模式需要默认的 `.gemini` 目录，无法与桌面目录自动交接。已有 CLI 和桌面历史仍按原数据目录读取。宿主显式指定的 `createAppDataDir`、`primaryAppDataDir` 或 `--app-data-dir` 优先。旧的 `acpArgs` 不再传递给后台。
+- 仅有 CLI 时，使用 `agy --hub`，其数据保存在 `antigravity-cli`。该模式需要默认的 `.gemini` 目录，无法与桌面目录自动交接。已有 CLI 和桌面历史仍按原数据目录读取。宿主显式指定的 `createAppDataDir`、`primaryAppDataDir` 或 `--app-data-dir` 优先。若需显式关闭桌面联动并隔离桌面数据目录，可传入 `native.desktopIntegration: false`（或 `native.desktop: false` / `--no-desktop`），此时适配器仅管理 CLI 数据目录且不会注入桌面端离线回退记录。旧的 `acpArgs` 不再传递给后台。
 
 再次安装时，适配器会检查 Node 路径和插件使用的目录。如果配置有变化，会更新插件。已停用的插件保持停用。桌面端正在运行且插件无法连接时，暂时无法在共享目录新建对话。请打开插件后重试。
 

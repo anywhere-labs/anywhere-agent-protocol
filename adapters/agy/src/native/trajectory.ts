@@ -28,16 +28,112 @@ export function localFolder(uri: unknown) {
   } catch { /* Ignore a malformed workspace without losing unrelated projects. */ }
 }
 
+export function isHomeFolder(folder: string, homeDir: string): boolean {
+  return canonicalFolder(folder) === canonicalFolder(homeDir);
+}
+
+export function projectFolderPaths(project: Payload): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const resource of project?.projectResources?.resources ?? []) {
+    const folder = localFolder(resource?.folderUri ?? resource?.gitFolder?.folderUri);
+    if (!folder) continue;
+    const key = canonicalFolder(folder);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(folder);
+  }
+  return out;
+}
+
+export async function readProjectFolders(server: Backend, signal?: AbortSignal): Promise<Map<string, string[]>> {
+  const map = new Map<string, string[]>();
+  const { projectIds } = await server.call("ListProjects", {}, signal);
+  const ids = (Array.isArray(projectIds) ? projectIds : []).filter(
+    (id): id is string => typeof id === "string" && id.length > 0 && id !== "outside-of-project",
+  );
+  if (!ids.length) return map;
+  const { projects = [] } = await server.call("ReadProjects", { ids }, signal);
+  for (const project of projects as Payload[]) {
+    if (typeof project?.id !== "string" || !project.id) continue;
+    const folders = projectFolderPaths(project);
+    if (folders.length) map.set(project.id, folders);
+  }
+  return map;
+}
+
+export function extractWorkspaceFolders(source: Payload | undefined): string[] {
+  if (!source) return [];
+  const rawUris: unknown[] = [];
+  if (Array.isArray(source.workspaces)) {
+    for (const w of source.workspaces) rawUris.push(w?.workspaceFolderAbsoluteUri);
+  }
+  if (!rawUris.length && Array.isArray(source.trajectoryMetadata?.workspaces)) {
+    for (const w of source.trajectoryMetadata.workspaces) rawUris.push(w?.workspaceFolderAbsoluteUri);
+  }
+  if (!rawUris.length && Array.isArray(source.trajectoryMetadata?.workspaceUris)) {
+    for (const uri of source.trajectoryMetadata.workspaceUris) rawUris.push(uri);
+  }
+  if (!rawUris.length && Array.isArray(source.workspaceUris)) {
+    for (const uri of source.workspaceUris) rawUris.push(uri);
+  }
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const uri of rawUris) {
+    const folder = localFolder(uri);
+    if (!folder) continue;
+    const key = canonicalFolder(folder);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(folder);
+  }
+  return out;
+}
+
+/**
+ * Picks the best workspace folder from a candidate list. When `$HOME` is mixed with concrete
+ * project folders in a multi-workspace session, prefers the first concrete folder over `$HOME`.
+ */
+export function pickWorkspaceFolder(folders: readonly string[], homeDir: string): string | undefined {
+  if (!folders.length) return undefined;
+  if (folders.length === 1) return folders[0];
+  const nonHome = folders.find(folder => !isHomeFolder(folder, homeDir));
+  return nonHome ?? folders[0];
+}
+
+/**
+ * Resolves a conversation's working directory from its bound `projectId` (via `ReadProjects`) and
+ * workspace list, preferring a concrete project directory over `$HOME` while preserving
+ * `outside-of-project` fallback to `workspaces` / caller default.
+ */
+export function resolveRowCwd(params: {
+  projectId?: string;
+  workspaceFolders: readonly string[];
+  projectFolders: ReadonlyMap<string, readonly string[]>;
+  homeDir: string;
+}): string | undefined {
+  const { projectId, workspaceFolders, projectFolders, homeDir } = params;
+  if (projectId && projectId !== "outside-of-project") {
+    const projDirs = projectFolders.get(projectId);
+    if (projDirs && projDirs.length > 0) {
+      if (projDirs.length === 1) return projDirs[0];
+      const projKeys = new Set(projDirs.map(dir => canonicalFolder(dir)));
+      const matchingWorkspace = workspaceFolders.find(
+        folder => !isHomeFolder(folder, homeDir) && projKeys.has(canonicalFolder(folder)),
+      );
+      return matchingWorkspace ?? pickWorkspaceFolder(projDirs, homeDir);
+    }
+  }
+  return pickWorkspaceFolder(workspaceFolders, homeDir);
+}
+
 export async function projectFor(server: Backend, cwd: string, signal?: AbortSignal) {
   const { projectIds } = await server.call("ListProjects", {}, signal);
   const ids = (projectIds ?? []).filter((id: string) => id !== "outside-of-project");
   const { projects = [], failedIds = [] } = ids.length ? await server.call("ReadProjects", { ids }, signal) : {};
   const target = canonicalFolder(cwd);
   const matches = (projects as Payload[]).filter(project => !project.archived &&
-    project.projectResources?.resources?.some((resource: Payload) => {
-      const folder = localFolder(resource.folderUri ?? resource.gitFolder?.folderUri);
-      return folder && canonicalFolder(folder) === target;
-    }));
+    projectFolderPaths(project).some(folder => canonicalFolder(folder) === target));
   if (matches.length === 1) return matches[0]!.id;
   if (matches.length || failedIds.length) throw new AapError("busy", "Cannot uniquely match the Antigravity project");
   const id = randomUUID();

@@ -18,10 +18,24 @@ export interface NativeOptions {
   installPlugin?: boolean;
   node?: string;
   idleMs?: number;
-  /** Optional supervisor hooks for alternate installations and isolated profiles. */
+  /**
+   * Whether native mode integrates with Antigravity Desktop (`~/.gemini/antigravity` and its
+   * Sidecar). Set to `false` to explicitly disable desktop integration and isolate the adapter to
+   * CLI data directories without probing the Sidecar or injecting offline desktop transcripts.
+   * Defaults to `true`.
+   */
+  desktopIntegration?: boolean;
+  /**
+   * Optional supervisor hooks for alternate installations and isolated profiles.
+   * Passing `desktop: false` or `desktop: null` is equivalent to `desktopIntegration: false`.
+   */
   desktopRunning?: () => Promise<boolean>;
-  desktop?: () => Promise<Backend | undefined>;
+  desktop?: (() => Promise<Backend | undefined>) | false | null;
   managed?: (appDataDir: string) => Promise<Backend>;
+}
+
+export function isDesktopIntegrationDisabled(native?: NativeOptions): boolean {
+  return native?.desktopIntegration === false || native?.desktop === false || native?.desktop === null;
 }
 
 export function desktopProcess(line: string, platform = process.platform) {

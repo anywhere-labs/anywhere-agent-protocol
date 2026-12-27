@@ -1,7 +1,7 @@
 import { boundWatchSnapshot, type HistoryWindow } from "./native/pages.js";
 import { modeSelection } from "./native/mode.js";
 import { families } from "./native/models.js";
-import { serverPath } from "./native/server.js";
+import { isDesktopIntegrationDisabled, serverPath } from "./native/server.js";
 import { NativeRuntime } from "./native/runtime.js";
 import { installAgySidecar } from "./native/plugin.js";
 import type { NativeOptions } from "./native/server.js";
@@ -103,6 +103,7 @@ import {
   readTranscriptFileSizeSync,
   readTranscriptLastModel,
   readTranscriptMetadata,
+  readTranscriptSubagentParentSync,
   resolveTranscriptPathSync,
   watchDirectoriesDebounced,
   writeAgySettingsPreset,
@@ -392,6 +393,8 @@ interface ManagedSessionState {
   appDataDir: string;
   agentPersona?: string;
   cwd: string;
+  /** True when `cwd` came from explicit `createSession` and must not be downgraded by summary frames. */
+  cwdPinned?: boolean;
   title: string;
   createdAt: string;
   hydrated: boolean;
@@ -433,6 +436,7 @@ interface ManagedSessionState {
 interface CreateSessionMeta {
   appDataDir: string;
   cwd?: string;
+  cwdPinned?: boolean;
   title?: string;
   createdAt?: string;
   updatedAt?: string;
@@ -574,24 +578,50 @@ export class AgyAgentAdapter implements AapHandler {
   protected flushTimer: NodeJS.Timeout | null = null;
 
   private readonly acp: boolean;
+  private readonly desktopDisabled: boolean;
+  private readonly explicitDesktopDir: boolean;
+  private readonly homeDir: string;
   protected constructor(protected readonly options: AgyAdapterOptions) {
     this.acp = options.transport ? options.transport === "acp" : !!options.spawner;
+    this.desktopDisabled = !this.acp && isDesktopIntegrationDisabled(options.native);
+    this.explicitDesktopDir =
+      options.primaryAppDataDir === DEFAULT_SECONDARY_APP_DATA_DIR ||
+      Boolean(options.secondaryAppDataDirs?.includes(DEFAULT_SECONDARY_APP_DATA_DIR));
     this.agentId = options.agentId ?? "antigravity";
     this.agentTitle = options.agentTitle ?? "Antigravity";
     this.defaultCwd = tryCanonicalizeCwd(options.defaultCwd ?? process.cwd());
+    this.homeDir = tryCanonicalizeCwd(options.env?.HOME || options.env?.USERPROFILE || os.homedir());
     this.geminiDir = options.geminiDir ?? path.join(os.homedir(), ".gemini");
     this.primaryAppDataDir = options.primaryAppDataDir ?? DEFAULT_PRIMARY_APP_DATA_DIR;
     this.secondaryAppDataDirs =
       options.secondaryAppDataDirs ??
-      (options.primaryAppDataDir
-        ? options.primaryAppDataDir === DEFAULT_SECONDARY_APP_DATA_DIR
-          ? [DEFAULT_PRIMARY_APP_DATA_DIR]
-          : []
-        : [DEFAULT_SECONDARY_APP_DATA_DIR]);
-    const supportsDesktop = options.native?.managed || options.native?.desktop || options.native?.serverPath ||
-      options.env?.AGY_LANGUAGE_SERVER || process.env.AGY_LANGUAGE_SERVER || serverPath();
-    this.createAppDataDirValue = options.createAppDataDir?.trim() ||
-      (this.acp || options.primaryAppDataDir || !supportsDesktop ? this.primaryAppDataDir : DEFAULT_SECONDARY_APP_DATA_DIR);
+      (this.desktopDisabled
+        ? []
+        : options.primaryAppDataDir
+          ? options.primaryAppDataDir === DEFAULT_SECONDARY_APP_DATA_DIR
+            ? [DEFAULT_PRIMARY_APP_DATA_DIR]
+            : []
+          : [DEFAULT_SECONDARY_APP_DATA_DIR]);
+    const supportsDesktop =
+      !this.desktopDisabled &&
+      Boolean(
+        options.native?.managed ||
+          typeof options.native?.desktop === "function" ||
+          options.native?.serverPath ||
+          options.env?.AGY_LANGUAGE_SERVER ||
+          process.env.AGY_LANGUAGE_SERVER ||
+          serverPath(),
+      );
+    const requestedCreateDir = options.createAppDataDir?.trim();
+    const defaultCreateDir =
+      this.acp || this.desktopDisabled || options.primaryAppDataDir || !supportsDesktop
+        ? this.primaryAppDataDir
+        : DEFAULT_SECONDARY_APP_DATA_DIR;
+    this.createAppDataDirValue =
+      requestedCreateDir &&
+      !(this.desktopDisabled && requestedCreateDir === DEFAULT_SECONDARY_APP_DATA_DIR && !this.explicitDesktopDir)
+        ? requestedCreateDir
+        : defaultCreateDir;
     this.permissionPreset = readAgySettingsPresetSync(this.geminiDir, this.primaryAppDataDir, options.acpArgs);
     // The catalog only changes when the account gains or loses models; fetching it costs a network
     // round trip or a language-server start, so keep it for minutes, not seconds.
@@ -628,7 +658,7 @@ export class AgyAgentAdapter implements AapHandler {
   }
 
   protected async start(): Promise<void> {
-    if (this.options.native?.installPlugin && !this.acp) {
+    if (this.options.native?.installPlugin && !this.acp && !this.desktopDisabled) {
       await installAgySidecar({
         directory: this.options.native.pluginDirectory ?? path.join(this.geminiDir, ".aap"),
         agyCommand: this.options.agyCommand ?? process.env.AGY_BIN,
@@ -662,7 +692,11 @@ export class AgyAgentAdapter implements AapHandler {
   }
 
   setCreateAppDataDir(appDataDir: string): void {
-    const normalized = appDataDir.trim() || this.primaryAppDataDir;
+    const raw = appDataDir.trim() || this.primaryAppDataDir;
+    const normalized =
+      this.desktopDisabled && raw === DEFAULT_SECONDARY_APP_DATA_DIR && !this.explicitDesktopDir
+        ? this.primaryAppDataDir
+        : raw;
     if (this.createAppDataDirValue === normalized) return;
     this.createAppDataDirValue = normalized;
     this.syncAgentDescriptor();
@@ -816,7 +850,13 @@ export class AgyAgentAdapter implements AapHandler {
 
   private desktopBlocked = false;
   private async checkDesktop() {
-    if (this.acp || this.createAppDataDirValue !== "antigravity") return;
+    if (this.acp || this.createAppDataDirValue !== DEFAULT_SECONDARY_APP_DATA_DIR) {
+      if (this.desktopBlocked) {
+        this.desktopBlocked = false;
+        this.syncAgentDescriptor();
+      }
+      return;
+    }
     const worker = await this.pool.ensureWorker(this.createAppDataDirValue);
     if (!(worker.rpc instanceof NativeRuntime)) return;
     const blocked = !await worker.rpc.canCreate().catch(() => false);
@@ -847,7 +887,9 @@ export class AgyAgentAdapter implements AapHandler {
         inspect_context: cap(true, true),
       },
       ext: {
-        ...(this.acp ? { "agy/acp_protocol_version": this.init.protocolVersion } : { "agy/transport": "connect" }),
+        ...(this.acp
+          ? { "agy/acp_protocol_version": this.init.protocolVersion }
+          : { "agy/transport": "connect", "agy/desktop_integration": !this.desktopDisabled }),
         "agy/primary_app_data_dir": this.primaryAppDataDir,
         "agy/create_app_data_dir": this.createAppDataDirValue,
         "agy/app_data_dirs": this.appDataDirs(),
@@ -1129,6 +1171,17 @@ export class AgyAgentAdapter implements AapHandler {
     return previewTitle(preview);
   }
 
+  protected shouldAcceptIncomingCwd(existing: ManagedSessionState, incomingRaw: string | undefined): string | undefined {
+    if (!incomingRaw?.trim()) return undefined;
+    const incoming = tryCanonicalizeCwd(incomingRaw);
+    if (incoming === existing.cwd) return undefined;
+    if (existing.cwdPinned) return undefined;
+    // Never downgrade a concrete project directory to `$HOME` on a weaker summary.
+    const existingIsConcrete = existing.cwd !== this.defaultCwd && existing.cwd !== this.homeDir;
+    if (existingIsConcrete && incoming === this.homeDir) return undefined;
+    return incoming;
+  }
+
   protected ensureManagedSession(sessionId: ID, meta: CreateSessionMeta): ManagedSessionState {
     const existing = this.managedSessions.get(sessionId);
     if (existing) {
@@ -1140,9 +1193,19 @@ export class AgyAgentAdapter implements AapHandler {
           changed = true;
         }
       }
-      if (!existing.hydrated && meta.cwd && tryCanonicalizeCwd(meta.cwd) !== existing.cwd) {
-        existing.cwd = tryCanonicalizeCwd(meta.cwd);
-        changed = true;
+      if (meta.cwdPinned && meta.cwd) {
+        const pinned = tryCanonicalizeCwd(meta.cwd);
+        existing.cwdPinned = true;
+        if (pinned !== existing.cwd) {
+          existing.cwd = pinned;
+          changed = true;
+        }
+      } else if (!existing.hydrated || existing.transcriptFallback) {
+        const nextCwd = this.shouldAcceptIncomingCwd(existing, meta.cwd);
+        if (nextCwd) {
+          existing.cwd = nextCwd;
+          changed = true;
+        }
       }
       if (meta.title && meta.title.trim() && meta.title !== existing.title) {
         existing.title = meta.title;
@@ -1162,6 +1225,7 @@ export class AgyAgentAdapter implements AapHandler {
       appDataDir: meta.appDataDir,
       ...(meta.agentPersona ? { agentPersona: meta.agentPersona } : {}),
       cwd: meta.cwd ? tryCanonicalizeCwd(meta.cwd) : this.defaultCwd,
+      ...(meta.cwdPinned ? { cwdPinned: true } : {}),
       title: meta.title?.trim() ? meta.title.trim() : "Untitled session",
       createdAt: meta.createdAt ?? meta.updatedAt ?? now,
       hydrated: Boolean(meta.hydrated),
@@ -1217,6 +1281,7 @@ export class AgyAgentAdapter implements AapHandler {
       return {
         ...cur,
         title: st.title,
+        cwd: st.cwd,
         status: status ?? cur.status,
         updated_at: nextUpdatedAt,
         capabilities: this.buildSessionCapabilities(st),
@@ -1272,6 +1337,12 @@ export class AgyAgentAdapter implements AapHandler {
 
   protected async doRefreshSessionIndex(signal?: AbortSignal, includeServerList = true): Promise<void> {
     const index = this.readIndex();
+    for (const [childId, parentId] of index.parentByChild) {
+      this.subagentParentMap.set(childId, parentId);
+      this.childIds.add(childId);
+      const existing = this.managedSessions.get(childId);
+      if (existing && !existing.running) this.removeManagedSession(childId);
+    }
     const seen = new Set<string>();
 
     const listed = new Set<string>();
@@ -1299,13 +1370,24 @@ export class AgyAgentAdapter implements AapHandler {
               seen.add(id);
               if (entry.archived === true) this.archivedIds.add(id);
               if (entry.archived === false) this.archivedIds.delete(id);
-              if (entry.isChild || entry.parentConversationId) {
-                if (entry.parentConversationId) this.subagentParentMap.set(id, entry.parentConversationId);
+              const serverTitle = typeof entry.title === "string" ? entry.title.trim() : undefined;
+              let parentConversationId = entry.parentConversationId;
+              let isChild = Boolean(entry.isChild || parentConversationId);
+              if (!isChild && !serverTitle && !entry.summary?.trim() && !summary?.title) {
+                const transcriptParent = readTranscriptSubagentParentSync(this.geminiDir, listDir, id);
+                if (transcriptParent) {
+                  parentConversationId = transcriptParent;
+                  isChild = true;
+                }
+              }
+              if (isChild) {
+                if (parentConversationId) this.subagentParentMap.set(id, parentConversationId);
                 this.childIds.add(id);
+                const existing = this.managedSessions.get(id);
+                if (existing && !existing.running) this.removeManagedSession(id);
                 continue;
               }
               if (this.childIds.has(id) || this.archivedIds.has(id) || this.deletedIds.has(id)) continue;
-              const serverTitle = typeof entry.title === "string" ? entry.title.trim() : undefined;
               if (entry.stepCount === 0 && !summary?.title && !entry.summary?.trim() && !serverTitle &&
                   !hasSessionContentSync(this.geminiDir, [listDir], id) && !this.engine.hasSession(id)) continue;
               const title = this.listTitleFor(id, (!this.acp && serverTitle) || summary?.title || serverTitle, entry.summary ?? undefined);
@@ -1340,6 +1422,12 @@ export class AgyAgentAdapter implements AapHandler {
     // Older agents can be signed out or omit local conversations. Use only
     // file metadata and annotations for offline discovery, never a turn source.
     for (const [id, summary] of index.summaries) {
+      if (this.desktopDisabled && summary.appDataDir === DEFAULT_SECONDARY_APP_DATA_DIR) continue;
+      if (summary.parentConversationId || summary.nestingDepth > 0) {
+        if (summary.parentConversationId) this.subagentParentMap.set(id, summary.parentConversationId);
+        this.childIds.add(id);
+        continue;
+      }
       if (seen.has(id) || this.childIds.has(id) || this.deletedIds.has(id)) continue;
       if (summary.archived) this.archivedIds.add(id);
       if (this.archivedIds.has(id)) continue;
@@ -2543,7 +2631,8 @@ export class AgyAgentAdapter implements AapHandler {
         this.authenticated = false;
         this.syncAgentDescriptor();
       }
-      const parsed = await this.readTranscriptFallback(st);
+      const allowTranscriptFallback = !(this.desktopDisabled && st.appDataDir === DEFAULT_SECONDARY_APP_DATA_DIR);
+      const parsed = allowTranscriptFallback ? await this.readTranscriptFallback(st) : null;
       if (!parsed) {
         st.hydrated = false;
         this.engine.setLoadState(sessionId, { state: "failed", error: classifyAgyDomainError(err) });
@@ -2652,7 +2741,10 @@ export class AgyAgentAdapter implements AapHandler {
     st.mimeTypes = res.mimeTypes;
     if (res.nativeMode) st.nativeMode = res.nativeMode;
     st.allowedModes = res.allowedModes;
-    if (typeof res.cwd === "string" && res.cwd.trim()) st.cwd = tryCanonicalizeCwd(res.cwd);
+    if (typeof res.cwd === "string" && res.cwd.trim()) {
+      const nextCwd = this.shouldAcceptIncomingCwd(st, res.cwd);
+      if (nextCwd) st.cwd = nextCwd;
+    }
 
     const annotation = readAnnotationSync(this.geminiDir, st.appDataDir, st.sessionId);
     if (annotation?.title?.trim()) st.title = annotation.title.trim();
@@ -3073,7 +3165,11 @@ export class AgyAgentAdapter implements AapHandler {
     await this.refreshSessionIndex(ctx.signal).catch((err: unknown) => {
       if (err instanceof AapError && err.code === "cancelled") throw err;
     });
-    const rpc = !this.acp ? (await this.pool.ensureWorker(DEFAULT_SECONDARY_APP_DATA_DIR)).rpc : undefined;
+    const watchDesktop =
+      !this.acp &&
+      !this.desktopDisabled &&
+      this.appDataDirs().includes(DEFAULT_SECONDARY_APP_DATA_DIR);
+    const rpc = watchDesktop ? (await this.pool.ensureWorker(DEFAULT_SECONDARY_APP_DATA_DIR)).rpc : undefined;
     const stopSummaries = rpc instanceof NativeRuntime ? rpc.watchSummaries() : undefined;
     const stop = this.startStoreWatcher();
     try {
@@ -3152,6 +3248,7 @@ export class AgyAgentAdapter implements AapHandler {
     const st = this.ensureManagedSession(sessionId, {
       appDataDir,
       cwd,
+      cwdPinned: true,
       ...(params.title?.trim() ? { title: params.title.trim() } : {}),
       ...(agentPersona ? { agentPersona } : {}),
       hydrated: true,
@@ -4706,9 +4803,19 @@ export class AgyAgentAdapter implements AapHandler {
       for (const row of params.sessions as AgySessionListEntry[]) {
         const id = row.sessionId;
         if (!id || this.deletedIds.has(id)) continue;
-        if (row.isChild || row.parentConversationId) {
+        const rawTitle = typeof row.title === "string" ? row.title.trim() : "";
+        let parentConversationId = row.parentConversationId;
+        let isChild = Boolean(row.isChild || parentConversationId);
+        if (!isChild && !rawTitle) {
+          const transcriptParent = readTranscriptSubagentParentSync(this.geminiDir, _worker.appDataDir, id);
+          if (transcriptParent) {
+            parentConversationId = transcriptParent;
+            isChild = true;
+          }
+        }
+        if (isChild) {
           this.childIds.add(id);
-          if (row.parentConversationId) this.subagentParentMap.set(id, row.parentConversationId);
+          if (parentConversationId) this.subagentParentMap.set(id, parentConversationId);
           remove(id);
           continue;
         }
@@ -4716,7 +4823,6 @@ export class AgyAgentAdapter implements AapHandler {
         if (row.archived) { this.archivedIds.add(id); remove(id); continue; }
         if (row.archived === false) this.archivedIds.delete(id);
         if (this.archivedIds.has(id)) continue;
-        const rawTitle = typeof row.title === "string" ? row.title.trim() : "";
         // Drop empty 0-step placeholders streamed by JetboxSubscribeToSummaries so they never surface as "Untitled session".
         if (
           (row.stepCount ?? 0) === 0 &&

@@ -16,6 +16,8 @@ export type RecordView = {
   track: string;
   idle: boolean;
   steps: Payload[];
+  /** Workspace URIs reported on `GetConversationMetadata`, when present. */
+  workspaceUris?: string[];
   /** First populated index in `steps` when older steps were omitted for a huge trajectory. */
   startIndex?: number;
   /** Number of user turns strictly preceding `startIndex`, when known from `turnsUpdate`. */
@@ -171,6 +173,7 @@ export async function readView(backend: Backend, id: string, signal?: AbortSigna
   const meta = await backend.call("GetConversationMetadata", { conversationId: id }, signal);
   const track = meta.trajectoryId;
   const project = meta.metadata?.projectId;
+  const workspaceUris = extractMetadataWorkspaceUris(meta.metadata);
   const metaTotal = Number(meta.numSteps ?? 0);
   if (!track) {
     throw new AapError("busy", "Cannot verify the Antigravity trajectory");
@@ -182,6 +185,7 @@ export async function readView(backend: Backend, id: string, signal?: AbortSigna
     const reader = new StepWindow(backend, id, track);
     try {
       const view = await reader.open(project, signal, anchor !== undefined && anchor < metaTotal ? anchor : undefined);
+      if (workspaceUris.length) view.workspaceUris = workspaceUris;
       if (keep && view.idle) keep(reader);
       else reader.close();
       return view;
@@ -203,6 +207,7 @@ export async function readView(backend: Backend, id: string, signal?: AbortSigna
         project,
         track,
         steps: tail.steps,
+        ...(workspaceUris.length ? { workspaceUris } : {}),
         ...(tail.startIndex > 0 ? { startIndex: tail.startIndex } : {}),
         ...(tail.priorTurns !== undefined ? { priorTurns: tail.priorTurns } : {}),
         ...(tail.context ? { context: tail.context } : {}),
@@ -240,6 +245,7 @@ export async function readView(backend: Backend, id: string, signal?: AbortSigna
         project,
         track,
         steps: tail.steps,
+        ...(workspaceUris.length ? { workspaceUris } : {}),
         ...(tail.startIndex > 0 ? { startIndex: tail.startIndex } : {}),
         ...(tail.priorTurns !== undefined ? { priorTurns: tail.priorTurns } : {}),
         context: tail.context ?? context,
@@ -253,9 +259,28 @@ export async function readView(backend: Backend, id: string, signal?: AbortSigna
 
   return {
     project, track, steps,
+    ...(workspaceUris.length ? { workspaceUris } : {}),
     context,
     idle: statusIdle && steps.every(step => isIdleCompatibleStep(step)),
   };
+}
+
+function extractMetadataWorkspaceUris(meta: Payload | undefined): string[] {
+  if (!meta) return [];
+  const out: string[] = [];
+  if (Array.isArray(meta.workspaces)) {
+    for (const w of meta.workspaces) {
+      if (typeof w?.workspaceFolderAbsoluteUri === "string" && w.workspaceFolderAbsoluteUri) {
+        out.push(w.workspaceFolderAbsoluteUri);
+      }
+    }
+  }
+  if (!out.length && Array.isArray(meta.workspaceUris)) {
+    for (const uri of meta.workspaceUris) {
+      if (typeof uri === "string" && uri) out.push(uri);
+    }
+  }
+  return out;
 }
 
 function fingerprint(view: RecordView) {
@@ -309,6 +334,7 @@ export interface Sources {
   managed(): Promise<Backend>;
   desktop(): Promise<Backend | undefined>;
   running(): Promise<boolean>;
+  desktopDisabled?: boolean;
   idleMs?: number;
 }
 
@@ -397,7 +423,14 @@ export class Handoff {
       if (!desktop || !(await this.retire())) return this.managed!;
     }
     if (desktop) return desktop;
-    if (await this.sources.running()) throw new AapError("busy", "Antigravity is running. Reconnect its Sidecar before writing.");
+    if (await this.sources.running()) {
+      throw new AapError(
+        "busy",
+        this.sources.desktopDisabled
+          ? "Antigravity Desktop is running while desktop integration is disabled."
+          : "Antigravity is running. Reconnect its Sidecar before writing.",
+      );
+    }
     return this.managed ??= await this.sources.managed();
   }
 

@@ -17,6 +17,7 @@ Options:
   --transport <type>       native (default) or acp
   --server <path>          Path to Antigravity language_server
   --install-plugin         Install or update the local desktop Sidecar
+  --no-desktop             Disable Antigravity Desktop integration and isolate CLI data
   --init-timeout-ms <n>    Initialization timeout (default: 180000)
   -h, --help               Show this help
 `;
@@ -46,6 +47,9 @@ function parseArgs(argv: string[]): { options: AgyAdapterOptions; help: boolean 
       }
       case "--install-plugin":
         options.native.installPlugin = true;
+        break;
+      case "--no-desktop":
+        options.native.desktopIntegration = false;
         break;
       case "--server":
         options.native.serverPath = takeValue();
