@@ -310,7 +310,11 @@ export function mergeToolCallIntoItem(
 const EFFORT_LEVEL_ORDER = ["off", "none", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
 
 function effortLevelRank(value: string): number {
-  const idx = EFFORT_LEVEL_ORDER.indexOf(value.toLowerCase() as (typeof EFFORT_LEVEL_ORDER)[number]);
+  const normalized = value.toLowerCase();
+  // "default" asks the agent to use its own default rather than a level of its
+  // own, so it sorts ahead of the ordered levels instead of after the strongest one.
+  if (normalized === "default") return -1;
+  const idx = EFFORT_LEVEL_ORDER.indexOf(normalized as (typeof EFFORT_LEVEL_ORDER)[number]);
   return idx === -1 ? EFFORT_LEVEL_ORDER.length : idx;
 }
 

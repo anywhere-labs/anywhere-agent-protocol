@@ -2956,3 +2956,30 @@ test("mapAcpSelections sorts effort options monotonically weak-to-strong and omi
     ["low", "medium", "high", "xhigh"],
   );
 });
+
+test("mapAcpSelections keeps the default effort option ahead of the ranked levels", async () => {
+  const { mapAcpSelections } = await import("../src/mapper.js");
+  const mapped = mapAcpSelections([
+    {
+      id: "effort",
+      name: "Effort",
+      category: "thought_level",
+      type: "select",
+      currentValue: "default",
+      options: [
+        { value: "low", name: "Low" },
+        { value: "high", name: "High" },
+        { value: "xhigh", name: "Extra" },
+        { value: "max", name: "Max" },
+        { value: "none", name: "None" },
+        { value: "default", name: "Default" },
+      ],
+    },
+  ]);
+  assert.equal(mapped.length, 1);
+  assert.equal(mapped[0]?.value, "default");
+  assert.deepEqual(
+    mapped[0]?.options?.map((o) => o.value),
+    ["default", "none", "low", "high", "xhigh", "max"],
+  );
+});
