@@ -12,7 +12,7 @@ import { AgyAgentAdapter, type AgyAdapterOptions } from "../src/adapter.js";
 import type { AgyCliRunner } from "../src/cli-runner.js";
 import { parseAgyAgentsOutput, parseAgyModelsOutput } from "../src/cli-runner.js";
 import { DEFAULT_SECONDARY_APP_DATA_DIR, inferSessionAppDataDir } from "../src/store.js";
-import { FakeAgy, FakeRpcError } from "./fake-agy.js";
+import { FakeAgy, FakeRpcError, type FakeAgyPeer } from "./fake-agy.js";
 
 const ctx: CallOptions = { signal: new AbortController().signal };
 
@@ -69,14 +69,18 @@ interface Harness {
   };
 }
 
-async function setup(options: { adapter?: Partial<AgyAdapterOptions>; cli?: Partial<AgyCliRunner> } = {}): Promise<Harness> {
+async function setup(options: {
+  adapter?: Partial<AgyAdapterOptions>;
+  cli?: Partial<AgyCliRunner>;
+  onPeer?: (peer: FakeAgyPeer) => void;
+} = {}): Promise<Harness> {
   const root = mkdtempSync(path.join(os.tmpdir(), "agy-adapter-"));
   const geminiDir = path.join(root, "gemini");
   const cwd = path.join(root, "cwd");
   mkdirSync(geminiDir, { recursive: true });
   mkdirSync(cwd, { recursive: true });
 
-  const fake = new FakeAgy();
+  const fake = new FakeAgy(options.onPeer);
   const cliCalls = {
     cleanConversation: [] as string[],
     compactConversationDb: [] as Array<{ sessionId: string; mode: string }>,
@@ -889,6 +893,17 @@ describe("AgyAgentAdapter — catalog disk cache", () => {
             defaultThoughtLevel: "medium",
           },
         ],
+        commandsAt: new Date().toISOString(),
+        commands: [
+          {
+            id: "lwm",
+            name: "lwm",
+            description: "Personal LWM skill",
+            source: "skill",
+            execution: "turn",
+            args: { mode: "optional" },
+          },
+        ],
       }),
     );
     cleanups.push(() => {
@@ -911,8 +926,94 @@ describe("AgyAgentAdapter — catalog disk cache", () => {
     const model = res.selections.find((selection) => selection.id === "model");
     assert.ok(model);
     assert.deepEqual(model.options?.map((option) => option.value), ["gemini-4-neon"]);
+    assert.deepEqual(res.commands.map((command) => command.name), ["lwm"]);
     assert.equal(cliModelCalls, 0);
     assert.equal(fake.peers.some((peer) => peer.appDataDir === "antigravity-catalog-probe"), false);
+  });
+});
+
+describe("AgyAgentAdapter — slash command catalog", () => {
+  it("learns personal skills from the catalog probe's async available_commands_update", async () => {
+    const personalSkills = [
+      { name: "goal", description: "Goal" },
+      { name: "lwm", description: "Personal LWM skill" },
+    ];
+    const { adapter, fake } = await setup({
+      onPeer: (peer) => {
+        if (peer.appDataDir !== "antigravity-catalog-probe") return;
+        peer.on("session/new", async (params) => {
+          const sessionId = "probe-1";
+          // Real `agy acp` reports commands through a session/update notification after session/new.
+          setTimeout(() => {
+            peer.update(sessionId, {
+              sessionUpdate: "available_commands_update",
+              availableCommands: personalSkills,
+            });
+          }, 10);
+          return {
+            sessionId,
+            cwd: params.cwd,
+            models: {
+              availableModels: [{ modelId: "gemini-3-pro", name: "Gemini 3 Pro" }],
+              currentModelId: "gemini-3-pro",
+            },
+          };
+        });
+      },
+    });
+
+    const res = await adapter.inspectContext({}, ctx);
+    assert.deepEqual(res.commands.map((command) => command.name), ["goal", "lwm"]);
+    const skill = res.commands.find((command) => command.name === "lwm");
+    assert.equal(skill?.source, "skill");
+    assert.equal(skill?.execution, "turn");
+
+    // Once observed, later pre-session inspects reuse the real list without opening another probe.
+    await adapter.inspectContext({}, ctx);
+    assert.equal(fake.peerFor("antigravity-catalog-probe").requestsOf("session/new").length, 1);
+  });
+
+  it("does not fabricate command defaults before the agent reports them, and reuses observed commands", async () => {
+    const { adapter, fake, cwd } = await setup({
+      onPeer: (peer) => {
+        let counter = 0;
+        // The backend reports no commands in session/new; they only arrive through available_commands_update.
+        peer.on("session/new", async (params) => {
+          counter += 1;
+          return {
+            sessionId: `sess-${counter}`,
+            cwd: params.cwd,
+            models: {
+              availableModels: [{ modelId: "gemini-3-pro", name: "Gemini 3 Pro" }],
+              currentModelId: "gemini-3-pro",
+            },
+          };
+        });
+      },
+    });
+
+    const created = await adapter.createSession({ cwd, title: "No commands yet" }, ctx);
+    assert.deepEqual(created.session.commands, []);
+    assert.deepEqual((await adapter.getCommands({ session_id: created.session.id }, ctx)).commands, []);
+
+    fake.primary().update(created.session.id, {
+      sessionUpdate: "available_commands_update",
+      availableCommands: [
+        { name: "goal", description: "Goal" },
+        { name: "lwm", description: "Personal LWM skill" },
+      ],
+    });
+    const reported = await waitFor(
+      () => adapter.getCommands({ session_id: created.session.id }, ctx),
+      (value) => value.commands.some((command) => command.name === "lwm"),
+      "command update",
+    );
+    assert.deepEqual(reported.commands.map((command) => command.name), ["goal", "lwm"]);
+
+    // New conversations and pre-session inspect reuse the real list instead of static defaults.
+    assert.deepEqual((await adapter.inspectContext({}, ctx)).commands.map((command) => command.name), ["goal", "lwm"]);
+    const createdAfter = await adapter.createSession({ cwd, title: "Observed commands" }, ctx);
+    assert.deepEqual(createdAfter.session.commands.map((command) => command.name), ["goal", "lwm"]);
   });
 });
 
