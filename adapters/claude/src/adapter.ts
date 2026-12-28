@@ -70,6 +70,11 @@ import type {
 } from "@anthropic-ai/claude-agent-sdk";
 
 import {
+  BackgroundTaskTracker,
+  SESSION_BACKGROUND_ACTIVE_EXT,
+  withBackgroundActiveExt,
+} from "./background-tasks.js";
+import {
   AGENT_TOOL_NAMES,
   CLAUDE_MODES,
   COMPACTION_MARKER,
@@ -112,6 +117,8 @@ export interface ClaudeAdapterOptions {
   onStderr?: (line: string) => void;
   /** Close an idle Claude process after this long (default 10 minutes). */
   idleCloseMs?: number;
+  /** Maximum time an idle Claude process stays alive while waiting on background tasks (default 6 hours). */
+  maxBackgroundIdleMs?: number;
   /** Grace delay after top-level `message_stop` (`stop_reason === "end_turn"`) before marking the turn idle if `result` is delayed (default 150ms). */
   earlyIdleDelayMs?: number;
   /** How many stored sessions to list (default 300). */
@@ -228,6 +235,8 @@ interface LiveQuery {
   q: Query;
   input: InputQueue<SDKUserMessage>;
   abort: AbortController;
+  /** Per-process background task activity & bounded idle keep-alive tracker. */
+  bgTasks: BackgroundTaskTracker;
 }
 
 interface Target {
@@ -316,7 +325,7 @@ interface SessionState {
   messageUserUuids: Map<string, string[]>;
   streamed: Set<string>;
   tools: Map<string, ToolRef>;
-  agentCalls: Map<string, { description: string; subagentType?: string }>;
+  agentCalls: Map<string, { description: string; subagentType?: string; background?: boolean }>;
   slots: Map<ID, TimelineSlot>;
   toolSlots: Map<string, ID>;
   taskSlots: Map<string, ID>;
@@ -629,15 +638,21 @@ export class ClaudeAgentAdapter implements AapHandler {
 
   /** Re-derives capabilities, selections and commands from the adapter's state and publishes the header. */
   protected syncHeader(st: SessionState, patch: Partial<Session> = {}): Session {
-    return this.engine.updateSession(st.id, (cur) => ({
-      ...cur,
-      ...patch,
-      status: st.turn ? "running" : cur.status === "error" ? "error" : "idle",
-      capabilities: buildClaudeCapabilities({ running: Boolean(st.turn), checkpointing: true }),
-      selections: this.selectionsFor(st),
-      commands: this.catalog?.commands ?? cur.commands,
-      actions: this.sessionActions(st),
-    }));
+    const backgroundActive = this.hasActiveBackgroundTasks(st);
+    return this.engine.updateSession(st.id, (cur) => {
+      const merged = { ...cur, ...patch };
+      const ext = withBackgroundActiveExt(merged.ext, backgroundActive);
+      const { ext: _drop, ...rest } = merged;
+      return {
+        ...rest,
+        ...(ext ? { ext } : {}),
+        status: st.turn ? "running" : cur.status === "error" ? "error" : "idle",
+        capabilities: buildClaudeCapabilities({ running: Boolean(st.turn), checkpointing: true }),
+        selections: this.selectionsFor(st),
+        commands: this.catalog?.commands ?? cur.commands,
+        actions: this.sessionActions(st),
+      };
+    });
   }
 
   /**
@@ -960,6 +975,10 @@ export class ClaudeAgentAdapter implements AapHandler {
     for (const slot of this.engine.getSnapshot(st.id, 0).slots) this.engine.deleteSlot(st.id, slot.id);
     st.slots.clear();
     st.toolSlots.clear();
+    st.taskSlots.clear();
+    st.logSlots.clear();
+    st.background.clear();
+    st.subPrompted.clear();
     st.lastUuid.clear();
     st.compactionNotice = undefined;
     for (const turn of built.turns) {
@@ -1258,8 +1277,11 @@ export class ClaudeAgentAdapter implements AapHandler {
     next.mode = st.mode;
     const now = new Date().toISOString();
     next.seenModified = Date.now();
+    const forkedExt = withBackgroundActiveExt(source.ext, false);
+    const { ext: _sourceExt, ...sourceRest } = source;
     this.engine.registerSession({
-      ...source,
+      ...sourceRest,
+      ...(forkedExt ? { ext: forkedExt } : {}),
       id: forked.sessionId,
       native_session_id: forked.sessionId,
       title,
@@ -1503,7 +1525,12 @@ export class ClaudeAgentAdapter implements AapHandler {
             this.onElicitation(st, request, opts),
         } as sdk.Options,
       });
-      const live: LiveQuery = { q, input, abort };
+      const live: LiveQuery = {
+        q,
+        input,
+        abort,
+        bgTasks: new BackgroundTaskTracker(),
+      };
       st.live = live;
       st.resumeAt = undefined;
       void this.pump(st, live);
@@ -1530,7 +1557,12 @@ export class ClaudeAgentAdapter implements AapHandler {
     }
     // A process that was closed on purpose (rewind, delete, idle) must not fail a turn that a newer process now owns.
     const current = st.live === live;
-    if (current) st.live = null;
+    if (current) {
+      st.live = null;
+      this.clearIdleTimer(st);
+      this.settleLiveTasksOnExit(st);
+      this.syncBackgroundActiveExt(st);
+    }
     if (st.turn && (current || this.closed)) {
       const message = failure instanceof Error ? failure.message : failure ? String(failure) : "Claude exited before the turn finished";
       this.finishTurn(st, st.turn.interrupted || this.closed ? "interrupted" : "error", {
@@ -1541,6 +1573,56 @@ export class ClaudeAgentAdapter implements AapHandler {
     }
   }
 
+  protected clearIdleTimer(st: SessionState): void {
+    if (st.idleTimer) clearTimeout(st.idleTimer);
+    st.idleTimer = null;
+  }
+
+  /**
+   * Any running background tasks belong to the live Claude process; when that process exits or is
+   * closed, settle their slots and drop process-scoped tracking so a restarted process starts clean.
+   */
+  protected settleLiveTasksOnExit(st: SessionState): void {
+    const hasSession = this.engine.hasSession(st.id);
+    for (const [slotId, slot] of st.slots) {
+      if (slot.status !== "running") continue;
+      if (hasSession && !this.closed) this.finishSlot(st, slotId, "cancelled");
+      else st.slots.set(slotId, { ...slot, status: "cancelled" });
+    }
+    for (const [slotId, slot] of st.logSlots) {
+      if (slot.status !== "running") continue;
+      if (hasSession && !this.closed) this.patchLog(st, slotId, { status: "cancelled" });
+      else st.logSlots.set(slotId, { ...slot, status: "cancelled" });
+    }
+    st.background.clear();
+    st.taskSlots.clear();
+  }
+
+  protected activeBackgroundTaskCount(st: SessionState): number {
+    return st.live?.bgTasks.activeCount ?? 0;
+  }
+
+  protected hasActiveBackgroundTasks(st: SessionState): boolean {
+    return st.live?.bgTasks.isActive ?? false;
+  }
+
+  /**
+   * Mirrors in-process non-ambient background activity into `Session.ext["aap/background_active"]`
+   * without touching foreground `status` or `updated_at` / list ordering.
+   */
+  protected syncBackgroundActiveExt(st: SessionState): void {
+    if (!this.engine.hasSession(st.id)) return;
+    const active = this.hasActiveBackgroundTasks(st);
+    const cur = this.engine.getSession(st.id);
+    const had = cur.ext?.[SESSION_BACKGROUND_ACTIVE_EXT] === true;
+    if (had === active) return;
+    this.engine.updateSession(st.id, (session) => {
+      const ext = withBackgroundActiveExt(session.ext, active);
+      const { ext: _drop, ...rest } = session;
+      return ext ? { ...rest, ext } : rest;
+    });
+  }
+
   protected closeLive(st: SessionState): void {
     this.flush(st);
     this.cancelEndTurnTimer(st);
@@ -1548,11 +1630,12 @@ export class ClaudeAgentAdapter implements AapHandler {
     st.earlyFinishedUuids.clear();
     st.messageStopReason.clear();
     st.messageUserUuids.clear();
-    if (st.idleTimer) clearTimeout(st.idleTimer);
-    st.idleTimer = null;
+    this.clearIdleTimer(st);
     const live = st.live;
     if (!live) return;
     st.live = null;
+    this.settleLiveTasksOnExit(st);
+    this.syncBackgroundActiveExt(st);
     live.input.close();
     try {
       live.q.close();
@@ -1562,11 +1645,45 @@ export class ClaudeAgentAdapter implements AapHandler {
   }
 
   protected armIdleClose(st: SessionState): void {
-    if (st.idleTimer) clearTimeout(st.idleTimer);
+    this.clearIdleTimer(st);
+    const live = st.live;
+    if (!live || this.closed || st.turn || this.engine.getQueued(st.id).length > 0) return;
+
+    const plan = live.bgTasks.computeIdleDelay({
+      idleCloseMs: this.options.idleCloseMs,
+      maxBackgroundIdleMs: this.options.maxBackgroundIdleMs,
+    });
     st.idleTimer = setTimeout(() => {
-      if (!st.turn && this.engine.getQueued(st.id).length === 0) this.closeLive(st);
-    }, this.options.idleCloseMs ?? 10 * 60_000);
+      st.idleTimer = null;
+      if (this.closed || st.live !== live || st.turn || this.engine.getQueued(st.id).length > 0) return;
+      const active = live.bgTasks.activeCount;
+      if (plan.mode === "idle") {
+        if (active > 0) {
+          this.armIdleClose(st);
+          return;
+        }
+        this.closeLive(st);
+        return;
+      }
+      if (active === 0) {
+        this.armIdleClose(st);
+        return;
+      }
+      this.options.onStderr?.(
+        `claude adapter: closing idle session ${st.id} after ${plan.capMs}ms background keep-alive cap with ${active} unfinished task(s)`,
+      );
+      this.closeLive(st);
+    }, plan.delayMs);
     st.idleTimer.unref?.();
+  }
+
+  protected syncBackgroundState(st: SessionState, wasActive: boolean): void {
+    this.syncBackgroundActiveExt(st);
+    const isActive = this.hasActiveBackgroundTasks(st);
+    if (!st.live || this.closed || st.turn || this.engine.getQueued(st.id).length > 0) return;
+    if (wasActive !== isActive || st.idleTimer === null) {
+      this.armIdleClose(st);
+    }
   }
 
   // ── AapHandler: send, queue, interrupt ────────────────────────────────────────────────────────
@@ -1634,17 +1751,26 @@ export class ClaudeAgentAdapter implements AapHandler {
     st: SessionState,
     input: { client_msg_id: string; parts: ContentPart[]; command?: CommandInvocation },
   ): Promise<SendResult> {
+    this.clearIdleTimer(st);
     const uuid = randomUUID();
-    const message = await this.userMessage(st, uuid, input);
-    const live = await this.ensureLive(st);
+    let live: LiveQuery;
+    let message: SDKUserMessage;
+    try {
+      message = await this.userMessage(st, uuid, input);
+      live = await this.ensureLive(st);
+    } catch (err) {
+      if (st.live && !st.turn && this.engine.getQueued(st.id).length === 0) this.armIdleClose(st);
+      throw err;
+    }
     const seq = this.engine.allocateTurnSeq(st.id);
     const now = new Date().toISOString();
     this.cancelEndTurnTimer(st);
+    live.bgTasks.resetKeepAlive();
     st.turn = { id: uuid, interrupted: false };
     st.outstanding.add(uuid);
     st.sent.add(uuid);
     st.lastUuid.set(uuid, uuid);
-    if (st.idleTimer) clearTimeout(st.idleTimer);
+    this.clearIdleTimer(st);
     this.engine.upsertTurn(st.id, {
       id: uuid,
       seq,
@@ -1724,6 +1850,7 @@ export class ClaudeAgentAdapter implements AapHandler {
     const next = queued.filter((q) => q.id !== params.queue_id);
     if (next.length === queued.length) throw new AapError("not_found", `Queued message not found: ${params.queue_id}`);
     this.engine.setQueued(st.id, next);
+    if (next.length === 0 && !st.turn && st.live && !st.idleTimer) this.armIdleClose(st);
     return { ok: true };
   }
 
@@ -2256,7 +2383,8 @@ export class ClaudeAgentAdapter implements AapHandler {
     st.earlyFinishedUuids.clear();
     const id = `c_${randomUUID()}`;
     st.turn = { id, interrupted: false };
-    if (st.idleTimer) clearTimeout(st.idleTimer);
+    st.live?.bgTasks.resetKeepAlive();
+    this.clearIdleTimer(st);
     this.engine.upsertTurn(st.id, {
       id,
       seq: this.engine.allocateTurnSeq(st.id),
@@ -2641,9 +2769,24 @@ export class ClaudeAgentAdapter implements AapHandler {
     if (AGENT_TOOL_NAMES.has(ref.name) && isRec(input)) {
       const description = typeof input.description === "string" && input.description ? input.description : "Subagent";
       const subagentType = typeof input.subagent_type === "string" ? input.subagent_type : undefined;
-      st.agentCalls.set(ref.item.id, { description, ...(subagentType ? { subagentType } : {}) });
+      const background = input.run_in_background === true;
+      st.agentCalls.set(ref.item.id, {
+        description,
+        ...(subagentType ? { subagentType } : {}),
+        ...(background ? { background: true } : {}),
+      });
       const slotId = st.toolSlots.get(ref.item.id);
-      if (slotId) this.patchSlot(st, slotId, { title: description });
+      if (slotId) {
+        if (background && st.slots.get(slotId)?.status === "running") {
+          const wasActive = this.hasActiveBackgroundTasks(st);
+          st.background.add(slotId);
+          const taskId = [...st.taskSlots.entries()].find(([, sid]) => sid === slotId)?.[0];
+          if (taskId && st.live && st.live.bgTasks.onEdgeBackgrounded(taskId) === "accepted") {
+            this.syncBackgroundState(st, wasActive);
+          }
+        }
+        this.patchSlot(st, slotId, { title: description });
+      }
     }
   }
 
@@ -2725,7 +2868,10 @@ export class ClaudeAgentAdapter implements AapHandler {
         ref.item = { ...ref.item, status: block.is_error === true ? "failed" : "completed", ...(output ? { output } : {}) };
         this.upsert(st, ref.target, ref.item);
         const slotId = st.toolSlots.get(block.tool_use_id);
-        if (slotId && !st.background.has(slotId)) this.finishSlot(st, slotId, block.is_error === true ? "failed" : "completed");
+        if (slotId && !st.background.has(slotId)) {
+          if (st.slots.has(slotId)) this.finishSlot(st, slotId, block.is_error === true ? "failed" : "completed");
+          else if (st.logSlots.has(slotId)) this.patchLog(st, slotId, { status: block.is_error === true ? "failed" : "completed" });
+        }
       }
     }
     if (sawToolResult && !parent) this.cancelEndTurnTimer(st);
@@ -2805,32 +2951,50 @@ export class ClaudeAgentAdapter implements AapHandler {
         }
         return;
       }
+      case "background_tasks_changed": {
+        const live = st.live;
+        if (!live || !Array.isArray(m.tasks)) return;
+        const wasActive = this.hasActiveBackgroundTasks(st);
+        if (!live.bgTasks.applyLevelSnapshot(m.tasks)) return;
+        this.syncBackgroundState(st, wasActive);
+        return;
+      }
       case "task_started": {
         if (m.ambient === true || m.skip_transcript === true || typeof m.task_id !== "string") return;
+        const taskId = m.task_id;
+        const runId = typeof m.run_id === "string" && m.run_id ? m.run_id : undefined;
         const toolUseId = typeof m.tool_use_id === "string" ? m.tool_use_id : undefined;
         const description = typeof m.description === "string" && m.description ? m.description : "Task";
+        const call = toolUseId ? st.agentCalls.get(toolUseId) : undefined;
         const isAgent =
           typeof m.subagent_type === "string" ||
           (typeof m.task_type === "string" && m.task_type.includes("agent")) ||
-          (toolUseId !== undefined && st.agentCalls.has(toolUseId));
+          call !== undefined;
+        const isBackground = isAgent
+          ? m.is_backgrounded === true || (m.is_backgrounded !== false && (call?.background === true || toolUseId === undefined))
+          : m.is_backgrounded !== false;
+        const wasActive = this.hasActiveBackgroundTasks(st);
+        if (st.live && st.live.bgTasks.onEdgeStarted(taskId, { runId, isBackground }) !== "accepted") return;
         if (isAgent) {
-          const slotId = this.ensureSubagentSlot(st, toolUseId ?? `task_${m.task_id}`, description);
-          st.taskSlots.set(m.task_id, slotId);
-          if (m.is_backgrounded === true) st.background.add(slotId);
+          const slotId = this.ensureSubagentSlot(st, toolUseId ?? `task_${taskId}`, description);
+          st.taskSlots.set(taskId, slotId);
+          if (isBackground) st.background.add(slotId);
           const parentSlot = typeof m.parent_task_id === "string" ? st.taskSlots.get(m.parent_task_id) : undefined;
           this.patchSlot(st, slotId, {
             title: description,
+            status: "running",
             capabilities: { interrupt: cap(true, true) },
             ext: {
-              "claude/task_id": m.task_id,
+              "claude/task_id": taskId,
               ...(typeof m.subagent_type === "string" ? { "claude/subagent_type": m.subagent_type } : {}),
               ...(parentSlot ? { "claude/parent_slot_id": parentSlot } : {}),
               ...(typeof m.spawn_depth === "number" ? { "claude/spawn_depth": m.spawn_depth } : {}),
             },
           });
+          this.syncBackgroundState(st, wasActive);
           return;
         }
-        const slotId = `task_${m.task_id}`;
+        const slotId = `task_${taskId}`;
         const summary: SlotSummary & { kind: "log" } = {
           id: slotId,
           kind: "log",
@@ -2841,15 +3005,21 @@ export class ClaudeAgentAdapter implements AapHandler {
           ...(toolUseId ? { parent_item_id: toolUseId } : {}),
           capabilities: { interrupt: cap(true, true) },
           updated_at: now,
-          ext: { "claude/task_id": m.task_id },
+          ext: { "claude/task_id": taskId },
         };
         st.logSlots.set(slotId, summary);
-        st.taskSlots.set(m.task_id, slotId);
+        st.taskSlots.set(taskId, slotId);
+        if (toolUseId) st.toolSlots.set(toolUseId, slotId);
+        if (isBackground) st.background.add(slotId);
         this.engine.upsertLogSlot(st.id, summary, "");
+        this.syncBackgroundState(st, wasActive);
         return;
       }
       case "task_progress": {
-        const slotId = typeof m.task_id === "string" ? st.taskSlots.get(m.task_id) : undefined;
+        if (typeof m.task_id !== "string") return;
+        const runId = typeof m.run_id === "string" && m.run_id ? m.run_id : undefined;
+        if (st.live && !st.live.bgTasks.onEdgePatch(m.task_id, runId)) return;
+        const slotId = st.taskSlots.get(m.task_id);
         if (!slotId) return;
         const text =
           (typeof m.summary === "string" && m.summary) ||
@@ -2860,26 +3030,54 @@ export class ClaudeAgentAdapter implements AapHandler {
         return;
       }
       case "task_updated": {
-        const slotId = typeof m.task_id === "string" ? st.taskSlots.get(m.task_id) : undefined;
+        if (typeof m.task_id !== "string") return;
+        const taskId = m.task_id;
+        const runId = typeof m.run_id === "string" && m.run_id ? m.run_id : undefined;
         const patch = isRec(m.patch) ? m.patch : {};
-        if (!slotId) return;
-        if (patch.is_backgrounded === true) st.background.add(slotId);
         const status =
           patch.status === "completed" ? "completed" : patch.status === "failed" ? "failed" : patch.status === "killed" ? "cancelled" : undefined;
-        const title = typeof patch.description === "string" && patch.description ? { title: patch.description } : {};
-        if (st.slots.has(slotId)) {
-          if (status) this.finishSlot(st, slotId, status, typeof patch.error === "string" ? patch.error : undefined);
-          else this.patchSlot(st, slotId, title);
-        } else this.patchLog(st, slotId, { ...title, ...(status ? { status } : {}) }, typeof patch.error === "string" ? patch.error : undefined);
+        const wasActive = this.hasActiveBackgroundTasks(st);
+        const tracker = st.live?.bgTasks;
+        let movedToBackground = false;
+        if (status) {
+          if (tracker && tracker.onEdgeEnded(taskId, { runId }) === "stale") return;
+        } else if (patch.is_backgrounded === true) {
+          const outcome = tracker ? tracker.onEdgeBackgrounded(taskId, runId) : "accepted";
+          if (outcome !== "accepted") return;
+          movedToBackground = true;
+        } else if (tracker && !tracker.onEdgePatch(taskId, runId)) {
+          return;
+        }
+        const slotId = st.taskSlots.get(taskId);
+        if (slotId) {
+          if (movedToBackground) st.background.add(slotId);
+          const title = typeof patch.description === "string" && patch.description ? { title: patch.description } : {};
+          const reopen = movedToBackground ? { status: "running" as const, capabilities: { interrupt: cap(true, true) } } : {};
+          if (st.slots.has(slotId)) {
+            if (status) this.finishSlot(st, slotId, status, typeof patch.error === "string" ? patch.error : undefined);
+            else this.patchSlot(st, slotId, { ...title, ...reopen });
+          } else {
+            this.patchLog(st, slotId, { ...title, ...reopen, ...(status ? { status } : {}) }, typeof patch.error === "string" ? patch.error : undefined);
+          }
+        }
+        this.syncBackgroundState(st, wasActive);
         return;
       }
       case "task_notification": {
-        const slotId = typeof m.task_id === "string" ? st.taskSlots.get(m.task_id) : undefined;
-        if (!slotId) return;
-        const status = m.status === "completed" ? "completed" : m.status === "failed" ? "failed" : "cancelled";
-        const summary = typeof m.summary === "string" ? m.summary : undefined;
-        if (st.slots.has(slotId)) this.finishSlot(st, slotId, status, summary);
-        else this.patchLog(st, slotId, { status, ...(summary ? { summary: clip(summary, 200) } : {}) }, summary);
+        if (typeof m.task_id !== "string") return;
+        const taskId = m.task_id;
+        const runId = typeof m.run_id === "string" && m.run_id ? m.run_id : undefined;
+        const reason = typeof m.reason === "string" ? m.reason : undefined;
+        const wasActive = this.hasActiveBackgroundTasks(st);
+        if (st.live && st.live.bgTasks.onEdgeEnded(taskId, { runId, reason }) === "stale") return;
+        const slotId = st.taskSlots.get(taskId);
+        if (slotId) {
+          const status = m.status === "completed" ? "completed" : m.status === "failed" ? "failed" : "cancelled";
+          const summary = typeof m.summary === "string" ? m.summary : undefined;
+          if (st.slots.has(slotId)) this.finishSlot(st, slotId, status, summary);
+          else this.patchLog(st, slotId, { status, ...(summary ? { summary: clip(summary, 200) } : {}) }, summary);
+        }
+        this.syncBackgroundState(st, wasActive);
         return;
       }
       default:
@@ -3161,6 +3359,11 @@ export class ClaudeAgentAdapter implements AapHandler {
     for (const [slotId, slot] of st.slots) {
       if (slot.status === "running" && !st.background.has(slotId)) {
         this.finishSlot(st, slotId, status === "completed" ? "completed" : "cancelled");
+      }
+    }
+    for (const [slotId, slot] of st.logSlots) {
+      if (slot.status === "running" && !st.background.has(slotId)) {
+        this.patchLog(st, slotId, { status: status === "completed" ? "completed" : "cancelled" });
       }
     }
     const turn = this.engine.getTurn(st.id, active.id);

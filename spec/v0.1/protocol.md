@@ -144,6 +144,8 @@ interface CapabilityState {
 | `forked_from` | `{ session_id: ID, turn_id?: ID }` | 否 | 分叉来源会话及截止轮次 ID |
 | `ext` | `ExtMap` | 否 | 命名空间扩展字段 |
 
+当会话所属的活跃底层进程内存在正在运行的非环境（non-ambient）后台任务（如后台命令或后台子代理）时，适配器可在 `Session.ext` 中提供可选布尔键 `"aap/background_active": true`，在最后一个后台任务结束或进程关闭、断开时移除该键。该信号经由 `sessions.get_session`、`sessions.get_sessions`、`sessions.watch_sessions` 与 `sessions.watch` 实时同步，供宿主协调空闲回收策略，且不改变前台 `status` 与 `updated_at` 排序，也不跨进程重启或历史水合泄漏。
+
 ### 3.3 标准生命周期方法与扩展会话动作（`SessionAction`）
 
 AAP 将高频生命周期操作定义为强类型一元方法，同时通过声明式 `Session.actions` 支持特定 Agent 的自定义会话级操作（如导出归档、清理缓存或固定上下文）：
