@@ -2,6 +2,8 @@
 
 ## 未发布
 
+- 修复 Claude Code 前台轮次结束后仍有后台命令或子代理运行时被空闲超时提前关闭的问题：真实后台任务运行期间保持进程存活（异常滞留设有 6 小时兜底上限），任务全部结束后重新按空闲间隔回收，并向宿主同步后台活跃信号而不改变前台状态与会话排序。
+
 - Codex 分叉对话保留原有消息，子代理的审批和提问只发给所属对话，已跳过的问题不会在分叉中再次弹出。（[#29](https://github.com/anywhere-labs/anywhere-agent-protocol/pull/29)）
 
 - Claude Code 新对话会沿用本机和项目的模型与思考设置，同时更改多项设置时会先检查所有选项。回退对话需要至少保留一轮，无法回退时不会先改动文件。（[#27](https://github.com/anywhere-labs/anywhere-agent-protocol/pull/27)）
