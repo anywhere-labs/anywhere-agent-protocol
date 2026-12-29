@@ -2,6 +2,8 @@
 
 ## 未发布
 
+- 修复 Antigravity 会话同步滞后、项目归属错落到主目录、内部子轨迹泄漏为无标题会话，以及外部续聊后消息未刷新和截断正文为空的问题：磁盘索引改为读取 `cache/conversation_metadata.json` 与 WAL 变更时间（不打开 SQLite），正确解析工作区目录与内部/归档标记；支持已加载的默认目录会话升级到真实项目目录；ACP 与离线转录回退模式支持外部消息增量刷新及从 `transcript_full.jsonl` 补全被截断字段；原生模式重开订阅自动拉取桌面新增轮次，并在列表瞬态不全时保留磁盘有效会话。
+
 - Codex 分叉对话保留原有消息，子代理的审批和提问只发给所属对话，已跳过的问题不会在分叉中再次弹出。（[#29](https://github.com/anywhere-labs/anywhere-agent-protocol/pull/29)）
 
 - Claude Code 新对话会沿用本机和项目的模型与思考设置，同时更改多项设置时会先检查所有选项。回退对话需要至少保留一轮，无法回退时不会先改动文件。（[#27](https://github.com/anywhere-labs/anywhere-agent-protocol/pull/27)）

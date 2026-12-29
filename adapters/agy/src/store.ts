@@ -418,11 +418,269 @@ interface DiskConversationFileInfo {
   filePath: string;
 }
 
-/** File names, mtimes and annotation files only. Titles, turn counts, parent
- * links and activity come from the agent. */
+interface DiskConversationMetaEntry {
+  isInternal: boolean;
+  title?: string;
+  preview?: string;
+  workspaceUris: string[];
+  projectId?: string;
+  updatedAt?: string;
+  stepCount?: number;
+  archived?: boolean;
+  appDataDir?: string;
+}
+
+const METADATA_JSON_CACHE_MAX = 32;
+const conversationMetadataJsonCache = new Map<
+  string,
+  { mtimeMs: number; size: number; entries: Map<string, DiskConversationMetaEntry> }
+>();
+
+function localFolderFromUri(uri: unknown): string | undefined {
+  if (typeof uri !== "string" || !uri.startsWith("file:")) return undefined;
+  try {
+    const parsed = new URL(uri);
+    if (!parsed.hostname) return fileURLToPath(parsed);
+  } catch {
+    // Ignore malformed workspace URI
+  }
+  return undefined;
+}
+
+function canonicalFolderKey(folder: string): string {
+  const normalized = path.resolve(folder).replaceAll("\\", "/").replace(/\/+$/u, "");
+  return process.platform === "win32" ? normalized.toLowerCase() : normalized;
+}
+
+function pickPreferredWorkspaceFolder(rawUris: readonly string[], homeDir: string): string | undefined {
+  const folders: string[] = [];
+  const seen = new Set<string>();
+  for (const uri of rawUris) {
+    const folder = localFolderFromUri(uri);
+    if (!folder) continue;
+    const key = canonicalFolderKey(folder);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    folders.push(folder);
+  }
+  if (folders.length === 0) return undefined;
+  if (folders.length === 1) return folders[0];
+  const homeKey = canonicalFolderKey(homeDir);
+  return folders.find((f) => canonicalFolderKey(f) !== homeKey) ?? folders[0];
+}
+
+function parseValidTimestampIso(raw: unknown): string | undefined {
+  if (typeof raw !== "string") return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.startsWith("0001-01-01")) return undefined;
+  const normalized = trimmed.includes("T") ? trimmed : trimmed.replace(" ", "T");
+  const ms = Date.parse(normalized);
+  if (!Number.isFinite(ms) || ms <= 0) return undefined;
+  return new Date(ms).toISOString();
+}
+
+function readConversationMetadataCacheSync(
+  geminiDir: string,
+  appDataDir: string,
+): Map<string, DiskConversationMetaEntry> {
+  const filePath = path.join(geminiDir, appDataDir, "cache", "conversation_metadata.json");
+  let stat;
+  try {
+    stat = statSync(filePath);
+  } catch {
+    conversationMetadataJsonCache.delete(filePath);
+    return new Map();
+  }
+  const cached = conversationMetadataJsonCache.get(filePath);
+  if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) {
+    return cached.entries;
+  }
+
+  const entries = new Map<string, DiskConversationMetaEntry>();
+  try {
+    const parsed = JSON.parse(readFileSync(filePath, "utf8")) as unknown;
+    const convs =
+      parsed && typeof parsed === "object" && !Array.isArray(parsed)
+        ? (parsed as { conversations?: unknown }).conversations
+        : undefined;
+    if (convs && typeof convs === "object" && !Array.isArray(convs)) {
+      for (const [id, raw] of Object.entries(convs as Record<string, unknown>)) {
+        if (!raw || typeof raw !== "object" || Array.isArray(raw)) continue;
+        const rec = raw as Record<string, unknown>;
+        const summary =
+          rec.summary && typeof rec.summary === "object" && !Array.isArray(rec.summary)
+            ? (rec.summary as Record<string, unknown>)
+            : undefined;
+        const isInternal = rec.is_internal === true || summary?.Internal === true;
+        const rawUris = Array.isArray(summary?.WorkspaceURIs)
+          ? summary.WorkspaceURIs.filter((u): u is string => typeof u === "string" && u.trim().length > 0)
+          : [];
+        const title = typeof summary?.Title === "string" && summary.Title.trim() ? summary.Title.trim() : undefined;
+        const preview =
+          typeof summary?.Preview === "string" && summary.Preview.trim() ? summary.Preview.trim() : undefined;
+        const projectId =
+          typeof summary?.ProjectID === "string" && summary.ProjectID.trim() ? summary.ProjectID.trim() : undefined;
+        const updatedAt =
+          parseValidTimestampIso(summary?.UpdatedAt) ?? parseValidTimestampIso(rec.last_modified_time);
+        const stepCount =
+          typeof summary?.NumSteps === "number" && Number.isFinite(summary.NumSteps)
+            ? Math.max(0, Math.trunc(summary.NumSteps))
+            : undefined;
+        const archived = summary?.Archived === true ? true : summary?.Archived === false ? false : undefined;
+        const entryAppDir =
+          typeof summary?.AppDataDir === "string" && summary.AppDataDir.trim()
+            ? summary.AppDataDir.trim()
+            : undefined;
+        entries.set(id, {
+          isInternal,
+          ...(title ? { title } : {}),
+          ...(preview ? { preview } : {}),
+          workspaceUris: rawUris,
+          ...(projectId ? { projectId } : {}),
+          ...(updatedAt ? { updatedAt } : {}),
+          ...(stepCount !== undefined ? { stepCount } : {}),
+          ...(archived !== undefined ? { archived } : {}),
+          ...(entryAppDir ? { appDataDir: entryAppDir } : {}),
+        });
+      }
+    }
+  } catch {
+    // Malformed or concurrently rewritten JSON cache — ignore without caching the failure.
+    return cached?.entries ?? new Map();
+  }
+
+  if (conversationMetadataJsonCache.size >= METADATA_JSON_CACHE_MAX) {
+    const oldest = conversationMetadataJsonCache.keys().next().value;
+    if (oldest !== undefined) conversationMetadataJsonCache.delete(oldest);
+  }
+  conversationMetadataJsonCache.set(filePath, {
+    mtimeMs: stat.mtimeMs,
+    size: stat.size,
+    entries,
+  });
+  return entries;
+}
+
+function mergeConversationMetadataEntry(
+  prev: DiskConversationMetaEntry | undefined,
+  next: DiskConversationMetaEntry,
+): DiskConversationMetaEntry {
+  if (!prev) return next;
+  const isInternal = prev.isInternal || next.isInternal;
+  const prevUpdated = prev.updatedAt ? Date.parse(prev.updatedAt) : 0;
+  const nextUpdated = next.updatedAt ? Date.parse(next.updatedAt) : 0;
+  const newer = nextUpdated > prevUpdated ? next : prev;
+  const older = newer === next ? prev : next;
+  return {
+    isInternal,
+    ...(newer.title ?? older.title ? { title: newer.title ?? older.title } : {}),
+    ...(newer.preview ?? older.preview ? { preview: newer.preview ?? older.preview } : {}),
+    workspaceUris: newer.workspaceUris.length > 0 ? newer.workspaceUris : older.workspaceUris,
+    ...(newer.projectId ?? older.projectId ? { projectId: newer.projectId ?? older.projectId } : {}),
+    ...(newer.updatedAt ?? older.updatedAt ? { updatedAt: newer.updatedAt ?? older.updatedAt } : {}),
+    ...(Math.max(prev.stepCount ?? 0, next.stepCount ?? 0) > 0
+      ? { stepCount: Math.max(prev.stepCount ?? 0, next.stepCount ?? 0) }
+      : prev.stepCount !== undefined || next.stepCount !== undefined
+        ? { stepCount: Math.max(prev.stepCount ?? 0, next.stepCount ?? 0) }
+        : {}),
+    ...(newer.archived !== undefined
+      ? { archived: newer.archived }
+      : older.archived !== undefined
+        ? { archived: older.archived }
+        : {}),
+    ...(newer.appDataDir ?? older.appDataDir ? { appDataDir: newer.appDataDir ?? older.appDataDir } : {}),
+  };
+}
+
+/**
+ * Fast, mtime-cached JSON lookup to detect internal/subagent trajectories recorded in
+ * `cache/conversation_metadata.json` (`is_internal: true`), including internal trajectories whose
+ * first transcript step is `USER_INPUT`. Never opens any Antigravity SQLite database.
+ */
+export function isConversationInternalSync(
+  geminiDir: string,
+  appDataDir: string,
+  sessionId: string,
+  extraAppDataDirs: readonly string[] = [],
+): boolean {
+  const dirs = [appDataDir, ...extraAppDataDirs.filter((d) => d && d !== appDataDir)];
+  for (const dir of dirs) {
+    const entry = readConversationMetadataCacheSync(geminiDir, dir).get(sessionId);
+    if (entry?.isInternal) return true;
+  }
+  return false;
+}
+
+/**
+ * Fast, mtime-cached JSON lookup for a conversation's concrete workspace folder from
+ * `cache/conversation_metadata.json` (used as a zero-RPC fallback when summaries omit workspaces).
+ */
+export function readConversationWorkspaceFolderSync(
+  geminiDir: string,
+  appDataDir: string,
+  sessionId: string,
+  homeDir: string = os.homedir(),
+  extraAppDataDirs: readonly string[] = [],
+): string | undefined {
+  const dirs = [appDataDir, ...extraAppDataDirs.filter((d) => d && d !== appDataDir)];
+  for (const dir of dirs) {
+    const entry = readConversationMetadataCacheSync(geminiDir, dir).get(sessionId);
+    if (!entry || entry.workspaceUris.length === 0) continue;
+    const folder = pickPreferredWorkspaceFolder(entry.workspaceUris, homeDir);
+    if (folder) return folder;
+  }
+  return undefined;
+}
+
+function statMtimeMsSync(filePath: string): number {
+  try {
+    return statSync(filePath).mtimeMs;
+  } catch {
+    return 0;
+  }
+}
+
+/**
+ * Lightweight, stat-only stamp combining conversation file, SQLite WAL file, and transcript mtime/size.
+ * Used to detect external Desktop/CLI writes to an already-hydrated session without reading files.
+ */
+export function readSessionDiskStampSync(
+  geminiDir: string,
+  appDataDir: string,
+  sessionId: string,
+  extraAppDataDirs: readonly string[] = [],
+): string {
+  let maxMtime = 0;
+  let totalSize = 0;
+  const dirs = [appDataDir, ...extraAppDataDirs.filter((d) => d && d !== appDataDir)];
+  const record = (p: string) => {
+    try {
+      const st = statSync(p);
+      if (st.mtimeMs > maxMtime) maxMtime = st.mtimeMs;
+      totalSize += st.size;
+    } catch {
+      // file absent
+    }
+  };
+  for (const dir of dirs) {
+    const convDir = path.join(geminiDir, dir, "conversations");
+    for (const ext of ["db", "pb", "sqlite"] as const) {
+      const base = path.join(convDir, `${sessionId}.${ext}`);
+      record(base);
+      if (ext === "db" || ext === "sqlite") record(`${base}-wal`);
+    }
+  }
+  const transcriptPath = resolveTranscriptPathSync(geminiDir, appDataDir, sessionId, extraAppDataDirs);
+  if (transcriptPath) record(transcriptPath);
+  return maxMtime > 0 || totalSize > 0 ? `${Math.trunc(maxMtime)}:${totalSize}` : "";
+}
+
+/** File names, mtimes, annotation files, and Antigravity's JSON metadata cache (never opens
+ * Antigravity SQLite databases). Authoritative live state still comes from the agent. */
 export function readStoreIndex(
   geminiDir: string = path.join(os.homedir(), ".gemini"),
   appDataDirs: readonly string[] = [DEFAULT_PRIMARY_APP_DATA_DIR, DEFAULT_SECONDARY_APP_DATA_DIR],
+  homeDir: string = os.homedir(),
 ): StoreIndexSnapshot {
   const index: StoreIndexSnapshot = {
     summaries: new Map(),
@@ -449,14 +707,42 @@ export function readStoreIndex(
     }
   }
 
+  // Merge plain-JSON `cache/conversation_metadata.json` across active appDataDirs (no SQLite).
+  const mergedMeta = new Map<string, DiskConversationMetaEntry>();
+  for (const dir of appDataDirs) {
+    for (const [id, entry] of readConversationMetadataCacheSync(geminiDir, dir)) {
+      mergedMeta.set(id, mergeConversationMetadataEntry(mergedMeta.get(id), entry));
+    }
+  }
+  const projectWorkspaces = new Map<string, string[]>();
+  for (const entry of mergedMeta.values()) {
+    if (
+      entry.isInternal ||
+      !entry.projectId ||
+      entry.projectId === "outside-of-project" ||
+      entry.projectId === "default-cli-project" ||
+      entry.workspaceUris.length === 0
+    ) {
+      continue;
+    }
+    if (!projectWorkspaces.has(entry.projectId)) {
+      projectWorkspaces.set(entry.projectId, entry.workspaceUris);
+    }
+  }
+
   const precompactByDir = new Map<string, string[]>();
   for (const [sessionId, info] of diskFilesById) {
     try {
       const stat = statSync(info.filePath);
+      const walMtimeMs = statMtimeMsSync(`${info.filePath}-wal`);
       const ann = readAnnotationSync(geminiDir, info.dir, sessionId);
-      const inferredParent = ann?.title?.trim()
-        ? undefined
-        : readTranscriptSubagentParentSync(geminiDir, info.dir, sessionId);
+      const meta = mergedMeta.get(sessionId);
+      const isInternal = Boolean(meta?.isInternal);
+      const title = ann?.title?.trim() || meta?.title?.trim() || undefined;
+      const inferredParent =
+        isInternal || title
+          ? undefined
+          : readTranscriptSubagentParentSync(geminiDir, info.dir, sessionId);
       let precompactEntries = precompactByDir.get(info.dir);
       if (!precompactEntries) {
         precompactEntries = listPrecompactEntriesSync(geminiDir, info.dir);
@@ -471,17 +757,34 @@ export function readStoreIndex(
         }
         children.add(sessionId);
       }
+
+      const rawUris =
+        meta && meta.workspaceUris.length > 0
+          ? meta.workspaceUris
+          : meta?.projectId
+            ? (projectWorkspaces.get(meta.projectId) ?? [])
+            : [];
+      const cwd = rawUris.length > 0 ? pickPreferredWorkspaceFolder(rawUris, homeDir) : undefined;
+      const metaUpdatedMs = meta?.updatedAt ? Date.parse(meta.updatedAt) : 0;
+      const bestUpdatedMs = Math.max(stat.mtimeMs, walMtimeMs, Number.isFinite(metaUpdatedMs) ? metaUpdatedMs : 0);
+      const archived = ann?.archived !== undefined ? ann.archived === true : meta?.archived === true;
+
       index.summaries.set(sessionId, {
         sessionId,
         appDataDir: info.dir,
-        title: ann?.title,
-        updatedAt: stat.mtime.toISOString(),
-        stepCount: 0,
+        ...(title ? { title } : {}),
+        ...(meta?.preview ? { preview: meta.preview } : {}),
+        ...(cwd ? { cwd } : {}),
+        ...(meta?.projectId ? { projectId: meta.projectId } : {}),
+        updatedAt: new Date(bestUpdatedMs).toISOString(),
+        stepCount: meta?.stepCount ?? 0,
         ...(inferredParent ? { parentConversationId: inferredParent } : {}),
         nestingDepth: inferredParent ? 1 : 0,
         notFullyIdle: false,
         killed: false,
-        archived: ann?.archived === true,
+        archived,
+        ...(isInternal ? { isInternal: true } : {}),
+        ...(meta ? { fromMetadataCache: true } : {}),
         hasPrecompactBackup: hasPrecompactEntry(precompactEntries, sessionId),
       });
     } catch {
@@ -548,6 +851,7 @@ interface TranscriptStep {
   tool_calls?: TranscriptToolCall[];
   media?: Array<{ mime_type?: string; uri?: string }>;
   exit_code?: number;
+  truncated_fields?: string[];
 }
 
 export interface DiscoveredSubagentRef {
@@ -1373,6 +1677,86 @@ export async function readTranscriptMetadata(
   return null;
 }
 
+/**
+ * Hydrates compact `transcript.jsonl` lines that declare `truncated_fields` from the sibling
+ * `transcript_full.jsonl` file, parsing only matching `step_index` lines from the full file.
+ */
+export function hydrateTruncatedTranscriptJsonl(compactJsonl: string, fullJsonl: string): string {
+  if (!compactJsonl.includes('"truncated_fields"') || !fullJsonl) return compactJsonl;
+  const compactLines = compactJsonl.split("\n");
+  const neededStepIndices = new Set<number>();
+  const parsedCompact = new Map<number, Record<string, unknown>>();
+
+  for (let i = 0; i < compactLines.length; i++) {
+    const trimmed = compactLines[i]!.trim();
+    if (!trimmed || !trimmed.includes('"truncated_fields"')) continue;
+    try {
+      const obj = JSON.parse(trimmed) as Record<string, unknown>;
+      if (
+        obj &&
+        typeof obj === "object" &&
+        !Array.isArray(obj) &&
+        typeof obj.step_index === "number" &&
+        Array.isArray(obj.truncated_fields) &&
+        obj.truncated_fields.length > 0
+      ) {
+        neededStepIndices.add(obj.step_index);
+        parsedCompact.set(i, obj);
+      }
+    } catch {
+      // ignore malformed line
+    }
+  }
+  if (neededStepIndices.size === 0) return compactJsonl;
+
+  const fullByStepIndex = new Map<number, Record<string, unknown>>();
+  for (const rawLine of fullJsonl.split("\n")) {
+    const trimmed = rawLine.trim();
+    if (!trimmed) continue;
+    const match = /"step_index"\s*:\s*(\d+)/u.exec(trimmed.slice(0, 128));
+    if (match) {
+      const idx = Number.parseInt(match[1]!, 10);
+      if (!neededStepIndices.has(idx)) continue;
+    }
+    try {
+      const obj = JSON.parse(trimmed) as Record<string, unknown>;
+      if (
+        obj &&
+        typeof obj === "object" &&
+        !Array.isArray(obj) &&
+        typeof obj.step_index === "number" &&
+        neededStepIndices.has(obj.step_index)
+      ) {
+        fullByStepIndex.set(obj.step_index, obj);
+      }
+    } catch {
+      // ignore malformed full line
+    }
+  }
+  if (fullByStepIndex.size === 0) return compactJsonl;
+
+  for (const [lineIdx, compactObj] of parsedCompact) {
+    const stepIdx = compactObj.step_index as number;
+    const fullObj = fullByStepIndex.get(stepIdx);
+    if (!fullObj) continue;
+    const truncatedFields = compactObj.truncated_fields as unknown[];
+    const merged: Record<string, unknown> = { ...compactObj };
+    const remaining: string[] = [];
+    for (const field of truncatedFields) {
+      if (typeof field !== "string" || !field) continue;
+      if (Object.prototype.hasOwnProperty.call(fullObj, field)) {
+        merged[field] = fullObj[field];
+      } else {
+        remaining.push(field);
+      }
+    }
+    if (remaining.length === 0) delete merged.truncated_fields;
+    else merged.truncated_fields = remaining;
+    compactLines[lineIdx] = JSON.stringify(merged);
+  }
+  return compactLines.join("\n");
+}
+
 export async function readTranscriptFile(
   geminiDir: string,
   appDataDir: string,
@@ -1382,7 +1766,13 @@ export async function readTranscriptFile(
   for (const transcriptPath of candidateTranscriptPaths(geminiDir, appDataDir, sessionId, extraAppDataDirs)) {
     try {
       const [raw, stat] = await Promise.all([fs.readFile(transcriptPath, "utf8"), fs.stat(transcriptPath)]);
-      return parseTranscriptJsonl(raw, stat.mtime.toISOString());
+      let hydrated = raw;
+      if (raw.includes('"truncated_fields"')) {
+        const fullPath = path.join(path.dirname(transcriptPath), "transcript_full.jsonl");
+        const fullRaw = await fs.readFile(fullPath, "utf8").catch(() => "");
+        if (fullRaw) hydrated = hydrateTruncatedTranscriptJsonl(raw, fullRaw);
+      }
+      return parseTranscriptJsonl(hydrated, stat.mtime.toISOString());
     } catch {
       // try next layout
     }
@@ -1676,6 +2066,7 @@ export function watchDirectoriesDebounced(
   dirs: readonly string[],
   onChange: () => void,
   debounceMs = 250,
+  filter?: (dir: string, filename: string | null) => boolean,
 ): () => void {
   const watchers: FSWatcher[] = [];
   let timer: NodeJS.Timeout | null = null;
@@ -1694,7 +2085,11 @@ export function watchDirectoriesDebounced(
   for (const dir of dirs) {
     if (!existsSync(dir)) continue;
     try {
-      const watcher = watch(dir, { persistent: false }, schedule);
+      const watcher = watch(dir, { persistent: false }, (_eventType, filename) => {
+        const name = typeof filename === "string" ? filename : filename ? String(filename) : null;
+        if (filter && !filter(dir, name)) return;
+        schedule();
+      });
       watcher.on("error", () => {
         // ignore transient directory deletion/rename errors
       });

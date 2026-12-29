@@ -2863,3 +2863,134 @@ test("Bug 3: explicit desktopIntegration: false isolates CLI from running Deskto
     /desktop integration is disabled/i,
   );
 });
+
+test("native mode preserves on-disk sessions across transient partial GetAllCascadeTrajectories, filters metadata is_internal, and refreshes watchSession on reopen", async t => {
+  const { realpathSync } = await import("node:fs");
+  const rawDir = await mkdtemp(join(tmpdir(), "aap-native-sync-"));
+  const dir = realpathSync(rawDir);
+  const fakeHome = join(dir, "home");
+  const projZdc = join(dir, "Volumes", "Hu SSD", "zdc-hub");
+  await mkdir(fakeHome, { recursive: true });
+  await mkdir(projZdc, { recursive: true });
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  const idKeep = "aaaaaaaa-1111-4111-8111-000000000001";
+  const idPinned = "aaaaaaaa-1111-4111-8111-000000000002";
+  const idInternal = "aaaaaaaa-1111-4111-8111-000000000003";
+  const convDir = join(dir, "antigravity", "conversations");
+  const cacheDir = join(dir, "antigravity", "cache");
+  await mkdir(convDir, { recursive: true });
+  await mkdir(cacheDir, { recursive: true });
+  for (const id of [idKeep, idPinned, idInternal]) {
+    await writeFile(join(convDir, `${id}.db`), "stub");
+  }
+  await writeFile(
+    join(cacheDir, "conversation_metadata.json"),
+    JSON.stringify({
+      conversations: {
+        [idKeep]: {
+          is_internal: false,
+          summary: {
+            ID: idKeep,
+            Title: "Active Chat",
+            NumSteps: 4,
+            UpdatedAt: "2026-12-29T10:00:00Z",
+            WorkspaceURIs: [pathToFileURL(projZdc).href],
+            ProjectID: "proj-zdc",
+            Archived: false,
+          },
+        },
+        [idPinned]: {
+          is_internal: false,
+          summary: {
+            ID: idPinned,
+            Title: "Pinned Chat",
+            NumSteps: 10,
+            UpdatedAt: "2026-12-29T09:00:00Z",
+            WorkspaceURIs: [pathToFileURL(projZdc).href],
+            ProjectID: "proj-zdc",
+            Archived: false,
+          },
+        },
+        [idInternal]: {
+          is_internal: true,
+          last_modified_time: "2026-12-29T09:30:00Z",
+        },
+      },
+    }),
+  );
+
+  const server = new FakeBackend("desktop", "d-sync");
+  const baseCall = server.call.bind(server);
+  let partialList = false;
+  let extraTurn = false;
+  server.call = async (method, body = {}) => {
+    if (method === "GetAllCascadeTrajectories") {
+      // Omit workspaces/projectId to prove conversation_metadata.json fallback resolves cwd cleanly,
+      // and include idInternal to prove is_internal filtering in native summaries.
+      if (partialList) {
+        return {
+          trajectorySummaries: {
+            [idKeep]: { summary: "Active Chat", stepCount: 4 },
+          },
+        };
+      }
+      return {
+        trajectorySummaries: {
+          [idKeep]: { summary: "Active Chat", stepCount: 4 },
+          [idPinned]: { summary: "Pinned Chat", stepCount: 10 },
+          [idInternal]: { stepCount: 20 },
+        },
+      };
+    }
+    if (method === "GetConversationMetadata") {
+      return { trajectoryId: server.track, metadata: { projectId: "outside-of-project" } };
+    }
+    if (method === "GetCascadeTrajectory") {
+      const steps = extraTurn
+        ? [prompt, response, { ...prompt, userInput: { items: [{ text: "second" }] } }, { ...response, plannerResponse: { response: "second reply" } }]
+        : [prompt, response];
+      return { status: "CASCADE_RUN_STATUS_IDLE", trajectory: { trajectoryId: server.track, cascadeId: body.cascadeId, steps } };
+    }
+    return baseCall(method, body);
+  };
+
+  const adapter = await AgyAgentAdapter.connect({
+    geminiDir: dir,
+    primaryAppDataDir: "antigravity",
+    secondaryAppDataDirs: [],
+    defaultCwd: fakeHome,
+    env: { ...process.env, HOME: fakeHome },
+    native: { desktop: async () => server, desktopRunning: async () => true, managed: async () => server },
+  });
+  t.after(() => adapter.close());
+
+  const initial = await adapter.getSessions({}, {});
+  const byId = new Map(initial.sessions.map(s => [s.id, s]));
+  assert.deepEqual([...byId.keys()].sort(), [idKeep, idPinned].sort());
+  assert.equal(byId.get(idKeep)?.cwd, projZdc);
+  assert.equal(byId.get(idPinned)?.cwd, projZdc);
+
+  // Transient partial GetAllCascadeTrajectories (1 session instead of 2) must NOT evict idPinned while its .db remains on disk.
+  partialList = true;
+  const afterPartial = await adapter.getSessions({}, {});
+  assert.deepEqual(afterPartial.sessions.map(s => s.id).sort(), [idKeep, idPinned].sort());
+
+  // Reopening watchSession after Desktop appended a turn while unwatched must deliver the fresh turn in the initial snapshot.
+  const firstSnap = await adapter.getSnapshot({ session_id: idKeep }, {});
+  assert.equal(firstSnap.turns.length, 1);
+  extraTurn = true;
+  const watchIt = adapter.watchSession({ session_id: idKeep }, { signal: AbortSignal.timeout(2000) })[Symbol.asyncIterator]();
+  try {
+    const ev = (await watchIt.next()).value;
+    assert.equal(ev.type, "snapshot");
+    assert.equal(ev.snapshot.turns.length, 2);
+  } finally {
+    await watchIt.return?.();
+  }
+
+  // Deleting idPinned on disk removes it cleanly on the next refresh.
+  await rm(join(convDir, `${idPinned}.db`), { force: true });
+  const afterDiskDelete = await adapter.getSessions({}, {});
+  assert.deepEqual(afterDiskDelete.sessions.map(s => s.id), [idKeep]);
+});
