@@ -2,7 +2,13 @@ import { slice, type StepWindow } from "./window.js";
 import { historyPage, type HistoryWindow } from "./pages.js";
 import { setTimeout as wait } from "node:timers/promises";
 import { changeMode, nativePreset, policyFor, readConfigPermissionPreset, readGlobalMode, readModes } from "./mode.js";
-import { isAgyPermissionPreset, readTranscriptSubagentParentSync, type AgyPermissionPreset } from "../store.js";
+import {
+  isAgyPermissionPreset,
+  isConversationInternalSync,
+  readConversationWorkspaceFolderSync,
+  readTranscriptSubagentParentSync,
+  type AgyPermissionPreset,
+} from "../store.js";
 import { MediaCache } from "./media.js";
 import { selectCreationModel, selectedModel, setup } from "./models.js";
 import { followSteps } from "./feed.js";
@@ -630,6 +636,9 @@ export class NativeRuntime {
     return Object.entries(rows).map(([sessionId, row]) => {
       let { isChild, parentConversationId } = extractChildMetadata(sessionId, row);
       const title = row.annotations?.title || row.summary;
+      if (!isChild && isConversationInternalSync(this.options.geminiDir, this.options.appDataDir, sessionId)) {
+        isChild = true;
+      }
       if ((!isChild || !parentConversationId) && !title) {
         const transcriptParent = readTranscriptSubagentParentSync(
           this.options.geminiDir,
@@ -644,6 +653,17 @@ export class NativeRuntime {
       const projectId = extractRowProjectId(row);
       const workspaceFolders = extractWorkspaceFolders(row);
       let cwd = resolveRowCwd({ projectId, workspaceFolders, projectFolders, homeDir });
+      if (!cwd || isHomeFolder(cwd, homeDir)) {
+        const diskFolder = readConversationWorkspaceFolderSync(
+          this.options.geminiDir,
+          this.options.appDataDir,
+          sessionId,
+          homeDir,
+        );
+        if (diskFolder && (!cwd || !isHomeFolder(diskFolder, homeDir))) {
+          cwd = diskFolder;
+        }
+      }
       const createdCwd = this.createdCwds.get(sessionId);
       if (createdCwd && (!cwd || (isHomeFolder(cwd, homeDir) && !isHomeFolder(createdCwd, homeDir)))) {
         cwd = createdCwd;

@@ -359,6 +359,7 @@ export interface AgyStoredSummary {
   title?: string;
   preview?: string;
   cwd?: string;
+  projectId?: string;
   updatedAt?: string;
   stepCount: number;
   parentConversationId?: string;
@@ -366,6 +367,8 @@ export interface AgyStoredSummary {
   notFullyIdle: boolean;
   killed: boolean;
   archived: boolean;
+  isInternal?: boolean;
+  fromMetadataCache?: boolean;
   hasPrecompactBackup: boolean;
 }
 

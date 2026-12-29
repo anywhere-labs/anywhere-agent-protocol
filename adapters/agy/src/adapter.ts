@@ -2,6 +2,7 @@ import { boundWatchSnapshot, type HistoryWindow } from "./native/pages.js";
 import { modeSelection } from "./native/mode.js";
 import { families } from "./native/models.js";
 import { isDesktopIntegrationDisabled, serverPath } from "./native/server.js";
+import { isHomeFolder } from "./native/trajectory.js";
 import { NativeRuntime } from "./native/runtime.js";
 import { installAgySidecar } from "./native/plugin.js";
 import type { NativeOptions } from "./native/server.js";
@@ -91,12 +92,14 @@ import {
   hasTranscriptFileSync,
   inferSessionAppDataDir,
   isAgyPermissionPreset,
+  isConversationInternalSync,
   readAgySettingsPresetSync,
   readAnnotationSync,
   readBrainDocumentSlot,
   readBrainLogSlot,
   readBrainSlotSummaries,
   readBrainSubagentSlot,
+  readSessionDiskStampSync,
   readStoreIndex,
   readTranscriptCheckpointsTail,
   readTranscriptFile,
@@ -398,6 +401,16 @@ interface ManagedSessionState {
   title: string;
   createdAt: string;
   hydrated: boolean;
+  /** A newer external update arrived after the last replay (ACP or transcript fallback). */
+  historyStale?: boolean;
+  /** Number of active `watchSession` streams currently observing this session. */
+  timelineReaders?: number;
+  /** Stat-only disk stamp (`mtime:size`) captured when history was last hydrated. */
+  lastHydratedDiskStamp?: string;
+  /** Debounced timer for reloading an open ACP / transcriptFallback session after disk changes. */
+  externalRefreshTimer?: ReturnType<typeof setTimeout> | null;
+  /** Active per-session disk watcher while `timelineReaders > 0` in ACP or transcriptFallback mode. */
+  externalWatchStop?: (() => void) | null;
   resumed: boolean;
   everHydratedOnce: boolean;
   /** History came from `transcript.jsonl` because `session/load` was unavailable (busy / foreign app). */
@@ -563,6 +576,7 @@ export class AgyAgentAdapter implements AapHandler {
   protected readonly pendingInteractions = new Map<ID, PendingReverseInteraction>();
   protected readonly archivedIds = new Set<ID>();
   protected readonly deletedIds = new Set<ID>();
+  protected readonly streamDeletedIds = new Set<ID>();
   protected readonly childIds = new Set<ID>();
   protected readonly listedIds = new Set<ID>();
   protected readonly createRequestCache = new Map<string, CreateSessionResponse>();
@@ -702,6 +716,7 @@ export class AgyAgentAdapter implements AapHandler {
     this.syncAgentDescriptor();
     if (!this.closed) {
       void this.ensureAndWarmWorker(normalized);
+      void this.refreshSessionIndex(undefined, { force: true }).catch(() => undefined);
     }
   }
 
@@ -733,6 +748,7 @@ export class AgyAgentAdapter implements AapHandler {
     this.discardPendingDeltas();
     for (const st of this.managedSessions.values()) {
       this.stopLiveCompactionWatcher(st);
+      this.disposeExternalWatcher(st);
       this.disposeSlotWatcher(st);
     }
     this.closed = true;
@@ -1200,7 +1216,12 @@ export class AgyAgentAdapter implements AapHandler {
           existing.cwd = pinned;
           changed = true;
         }
-      } else if (!existing.hydrated || existing.transcriptFallback) {
+      } else if (
+        !existing.hydrated ||
+        existing.transcriptFallback ||
+        existing.cwd === this.defaultCwd ||
+        isHomeFolder(existing.cwd, this.homeDir)
+      ) {
         const nextCwd = this.shouldAcceptIncomingCwd(existing, meta.cwd);
         if (nextCwd) {
           existing.cwd = nextCwd;
@@ -1213,9 +1234,27 @@ export class AgyAgentAdapter implements AapHandler {
       }
       if (meta.updatedAt && this.engine.hasSession(sessionId)) {
         const current = this.engine.getSession(sessionId).updated_at;
-        if (meta.updatedAt > current) changed = true;
+        if (meta.updatedAt > current) {
+          changed = true;
+          if (
+            (this.acp || existing.transcriptFallback) &&
+            existing.hydrated &&
+            !existing.replaying &&
+            Date.parse(meta.updatedAt) > Date.parse(current) &&
+            this.canRefreshHistory(existing)
+          ) {
+            existing.historyStale = true;
+          }
+        }
       }
       if (changed) this.persistSessionHeader(existing, meta.updatedAt);
+      if (existing.historyStale && (existing.timelineReaders ?? 0) > 0 && !existing.hydrating) {
+        if (this.refreshingIncludesServer) {
+          void this.ensureHydrated(sessionId).catch(() => undefined);
+        } else {
+          this.scheduleExternalHistoryRefresh(existing);
+        }
+      }
       return existing;
     }
 
@@ -1309,15 +1348,23 @@ export class AgyAgentAdapter implements AapHandler {
   }
 
   protected readIndex() {
-    return readStoreIndex(this.geminiDir, this.appDataDirs());
+    return readStoreIndex(this.geminiDir, this.appDataDirs(), this.homeDir);
+  }
+
+  protected pickListingCwd(serverCwd: string | undefined, summaryCwd: string | undefined): string | undefined {
+    const s = serverCwd?.trim();
+    const d = summaryCwd?.trim();
+    if (s && !isHomeFolder(s, this.homeDir)) return s;
+    if (d && !isHomeFolder(d, this.homeDir)) return d;
+    return s || d || undefined;
   }
 
   async refreshSessionIndex(
     signal?: AbortSignal,
-    options: { includeServerList?: boolean } = {},
+    options: { includeServerList?: boolean; force?: boolean } = {},
   ): Promise<void> {
     const includeServerList = options.includeServerList !== false;
-    if (this.refreshing && (!includeServerList || this.refreshingIncludesServer)) {
+    if (!options.force && this.refreshing && (!includeServerList || this.refreshingIncludesServer)) {
       return this.refreshing;
     }
     const prior = this.refreshing;
@@ -1342,6 +1389,14 @@ export class AgyAgentAdapter implements AapHandler {
       this.childIds.add(childId);
       const existing = this.managedSessions.get(childId);
       if (existing && !existing.running) this.removeManagedSession(childId);
+    }
+    for (const [id, summary] of index.summaries) {
+      if (summary.isInternal || summary.parentConversationId || summary.nestingDepth > 0) {
+        if (summary.parentConversationId) this.subagentParentMap.set(id, summary.parentConversationId);
+        this.childIds.add(id);
+        const existing = this.managedSessions.get(id);
+        if (existing && !existing.running) this.removeManagedSession(id);
+      }
     }
     const seen = new Set<string>();
 
@@ -1368,11 +1423,17 @@ export class AgyAgentAdapter implements AapHandler {
               const summary = index.summaries.get(id);
               if (summary && summary.appDataDir !== listDir) continue;
               seen.add(id);
+              this.streamDeletedIds.delete(id);
               if (entry.archived === true) this.archivedIds.add(id);
               if (entry.archived === false) this.archivedIds.delete(id);
               const serverTitle = typeof entry.title === "string" ? entry.title.trim() : undefined;
               let parentConversationId = entry.parentConversationId;
-              let isChild = Boolean(entry.isChild || parentConversationId);
+              let isChild = Boolean(
+                entry.isChild ||
+                parentConversationId ||
+                summary?.isInternal ||
+                isConversationInternalSync(this.geminiDir, listDir, id, this.appDataDirs()),
+              );
               if (!isChild && !serverTitle && !entry.summary?.trim() && !summary?.title) {
                 const transcriptParent = readTranscriptSubagentParentSync(this.geminiDir, listDir, id);
                 if (transcriptParent) {
@@ -1390,12 +1451,20 @@ export class AgyAgentAdapter implements AapHandler {
               if (this.childIds.has(id) || this.archivedIds.has(id) || this.deletedIds.has(id)) continue;
               if (entry.stepCount === 0 && !summary?.title && !entry.summary?.trim() && !serverTitle &&
                   !hasSessionContentSync(this.geminiDir, [listDir], id) && !this.engine.hasSession(id)) continue;
-              const title = this.listTitleFor(id, (!this.acp && serverTitle) || summary?.title || serverTitle, entry.summary ?? undefined);
-              const updatedAt = entry.updatedAt || summary?.updatedAt;
+              const title = this.listTitleFor(
+                id,
+                (!this.acp && serverTitle) || summary?.title || serverTitle,
+                entry.summary ?? summary?.preview ?? undefined,
+              );
+              const updatedAt =
+                entry.updatedAt && summary?.updatedAt
+                  ? (Date.parse(summary.updatedAt) > Date.parse(entry.updatedAt) ? summary.updatedAt : entry.updatedAt)
+                  : (entry.updatedAt || summary?.updatedAt);
+              const bestCwd = this.pickListingCwd(entry.cwd, summary?.cwd);
               this.listedIds.add(id);
               const session = this.ensureManagedSession(id, {
                 appDataDir: listDir,
-                ...(entry.cwd ?? summary?.cwd ? { cwd: entry.cwd ?? summary?.cwd } : {}),
+                ...(bestCwd ? { cwd: bestCwd } : {}),
                 ...(title ? { title } : {}),
                 ...(updatedAt ? { updatedAt } : {}),
               });
@@ -1419,26 +1488,40 @@ export class AgyAgentAdapter implements AapHandler {
     }
 
     if (signal?.aborted) return;
-    // Older agents can be signed out or omit local conversations. Use only
-    // file metadata and annotations for offline discovery, never a turn source.
+    // Older agents can be signed out, cap listing size (ACP 100-item page), or transiently omit
+    // idle conversations. Enrich offline discovery with Antigravity's JSON metadata cache without
+    // opening SQLite databases.
     for (const [id, summary] of index.summaries) {
       if (this.desktopDisabled && summary.appDataDir === DEFAULT_SECONDARY_APP_DATA_DIR) continue;
-      if (summary.parentConversationId || summary.nestingDepth > 0) {
+      if (summary.isInternal || summary.parentConversationId || summary.nestingDepth > 0) {
         if (summary.parentConversationId) this.subagentParentMap.set(id, summary.parentConversationId);
         this.childIds.add(id);
         continue;
       }
-      if (seen.has(id) || this.childIds.has(id) || this.deletedIds.has(id)) continue;
+      if (seen.has(id) || this.childIds.has(id) || this.deletedIds.has(id) || this.streamDeletedIds.has(id)) continue;
       if (summary.archived) this.archivedIds.add(id);
       if (this.archivedIds.has(id)) continue;
-      if (!summary.title && !hasSessionContentSync(this.geminiDir, [summary.appDataDir], id)) continue;
-      if (!this.acp && listed.has(summary.appDataDir)) continue;
+      const hasDisplayContent =
+        Boolean(summary.title) ||
+        Boolean(summary.preview) ||
+        summary.stepCount > 0 ||
+        Boolean(this.managedSessions.get(id)?.hydrated) ||
+        hasSessionContentSync(this.geminiDir, [summary.appDataDir], id);
+      if (!hasDisplayContent) continue;
+      // In native mode, skip un-indexed raw disk stubs once the backend answered `session/list`,
+      // while still preserving valid metadata-cached conversations that a transient live snapshot
+      // omitted (prevents losing pins / disappearing Desktop conversations).
+      if (!this.acp && listed.has(summary.appDataDir) && !summary.fromMetadataCache && !this.listedIds.has(id)) continue;
+      const title = this.listTitleFor(id, summary.title, summary.preview);
       seen.add(id);
       this.listedIds.add(id);
-      this.ensureManagedSession(id, summary);
+      this.ensureManagedSession(id, {
+        ...summary,
+        ...(title ? { title } : {}),
+      });
     }
     for (const id of [...this.listedIds]) {
-      const removedLocally = this.archivedIds.has(id) || this.deletedIds.has(id);
+      const removedLocally = this.archivedIds.has(id) || this.deletedIds.has(id) || this.streamDeletedIds.has(id);
       if (!removedLocally && (!includeServerList || seen.has(id))) continue;
       const st = this.managedSessions.get(id);
       if (st?.running || (!removedLocally && st && !listed.has(st.appDataDir))) continue;
@@ -1457,6 +1540,7 @@ export class AgyAgentAdapter implements AapHandler {
     const st = this.managedSessions.get(sessionId);
     if (st) {
       this.stopLiveCompactionWatcher(st);
+      this.disposeExternalWatcher(st);
       this.disposeSlotWatcher(st);
     }
     this.managedSessions.delete(sessionId);
@@ -1749,9 +1833,12 @@ export class AgyAgentAdapter implements AapHandler {
 
   protected startStoreWatcher(): () => void {
     const targets: string[] = [];
+    const cacheDirs = new Set<string>();
     for (const appDir of this.appDataDirs()) {
       const base = path.join(this.geminiDir, appDir);
-      targets.push(path.join(base, "annotations"), path.join(base, "conversations"));
+      const cacheDir = path.join(base, "cache");
+      cacheDirs.add(cacheDir);
+      targets.push(path.join(base, "annotations"), path.join(base, "conversations"), cacheDir);
     }
     return watchDirectoriesDebounced(
       targets,
@@ -1760,6 +1847,81 @@ export class AgyAgentAdapter implements AapHandler {
         void this.refreshSessionIndex(undefined, { includeServerList: false }).catch(() => undefined);
       },
       500,
+      (dir, filename) => {
+        if (cacheDirs.has(dir)) {
+          return filename === null || filename === "conversation_metadata.json";
+        }
+        return true;
+      },
+    );
+  }
+
+  protected disposeExternalWatcher(st: ManagedSessionState): void {
+    if (st.externalRefreshTimer) {
+      clearTimeout(st.externalRefreshTimer);
+      st.externalRefreshTimer = null;
+    }
+    st.externalWatchStop?.();
+    st.externalWatchStop = null;
+  }
+
+  protected scheduleExternalHistoryRefresh(st: ManagedSessionState): void {
+    if (this.closed || st.externalRefreshTimer || st.hydrating) return;
+    st.externalRefreshTimer = setTimeout(() => {
+      st.externalRefreshTimer = null;
+      if (
+        this.closed ||
+        this.managedSessions.get(st.sessionId) !== st ||
+        !st.historyStale ||
+        (st.timelineReaders ?? 0) <= 0 ||
+        st.hydrating ||
+        !this.canRefreshHistory(st)
+      ) {
+        return;
+      }
+      void this.ensureHydrated(st.sessionId).catch(() => undefined);
+    }, 600);
+    st.externalRefreshTimer.unref?.();
+  }
+
+  protected startExternalSessionWatcher(st: ManagedSessionState): void {
+    if ((!this.acp && !st.transcriptFallback) || st.externalWatchStop) return;
+    const dirs: string[] = [];
+    const convDirs = new Set<string>();
+    const logDirs = new Set<string>();
+    const cacheDirs = new Set<string>();
+    for (const appDir of this.appDataDirs()) {
+      const base = path.join(this.geminiDir, appDir);
+      const convDir = path.join(base, "conversations");
+      const logDir = path.join(base, "brain", st.sessionId, ".system_generated", "logs");
+      const cacheDir = path.join(base, "cache");
+      convDirs.add(convDir);
+      logDirs.add(logDir);
+      cacheDirs.add(cacheDir);
+      dirs.push(convDir, logDir, cacheDir);
+    }
+    const idPrefix = `${st.sessionId}.`;
+    st.externalWatchStop = watchDirectoriesDebounced(
+      dirs,
+      () => {
+        if (this.closed || this.managedSessions.get(st.sessionId) !== st) return;
+        if (!st.hydrated || st.replaying || st.hydrating || !this.canRefreshHistory(st)) return;
+        const stamp = readSessionDiskStampSync(this.geminiDir, st.appDataDir, st.sessionId, this.appDataDirs());
+        if (stamp && stamp !== st.lastHydratedDiskStamp) {
+          st.historyStale = true;
+          if ((st.timelineReaders ?? 0) > 0) {
+            this.scheduleExternalHistoryRefresh(st);
+          }
+        }
+      },
+      600,
+      (dir, filename) => {
+        if (filename === null) return true;
+        if (convDirs.has(dir)) return filename.startsWith(idPrefix);
+        if (logDirs.has(dir)) return filename === "transcript.jsonl" || filename === "transcript_full.jsonl";
+        if (cacheDirs.has(dir)) return filename === "conversation_metadata.json";
+        return false;
+      },
     );
   }
   // @@SECTION worker-notifications-and-reverse-requests
@@ -2543,6 +2705,43 @@ export class AgyAgentAdapter implements AapHandler {
   }
   // ── Hydration (session/load replay with transcript fallback) ──────────────────────────────────
 
+  private canRefreshHistory(st: ManagedSessionState): boolean {
+    if (!this.engine.hasSession(st.sessionId)) return false;
+    return (
+      !st.running &&
+      !st.activePrompts.size &&
+      !st.activeTurn &&
+      this.engine.getSession(st.sessionId).status === "idle" &&
+      !this.engine.getQueued(st.sessionId).length
+    );
+  }
+
+  private async refreshHistory(st: ManagedSessionState): Promise<void> {
+    const previous = this.engine.getTurns(st.sessionId);
+    const prevTranscriptFallback = st.transcriptFallback;
+    const prevDiskStamp = st.lastHydratedDiskStamp;
+    st.historyStale = false;
+    if (this.acp) {
+      await this.pool.closeSessionOnAllWorkers(st.sessionId);
+    }
+    st.resumed = false;
+    st.hydrated = false;
+    try {
+      await this.performHydration(st);
+    } catch (err) {
+      // An unavailable desktop/worker must not replace readable history with an empty view.
+      if (!previous.length) throw err;
+      st.activeTurn = null;
+      st.hydrated = true;
+      st.transcriptFallback = prevTranscriptFallback;
+      st.lastHydratedDiskStamp = prevDiskStamp;
+      st.historyStale = true;
+      this.engine.resetTimelineEpoch(st.sessionId, previous);
+      this.engine.setLoadState(st.sessionId, { state: "ready" });
+      this.engine.pushSnapshotToWatchers(st.sessionId);
+    }
+  }
+
   protected async ensureHydrated(sessionId: ID, signal?: AbortSignal): Promise<ManagedSessionState> {
     if (this.deletedIds.has(sessionId)) {
       throw new AapError("not_found", `Session not found: ${sessionId}`);
@@ -2562,9 +2761,22 @@ export class AgyAgentAdapter implements AapHandler {
       });
     }
     const target = st;
-    if (target.hydrated) return target;
+    if (
+      target.hydrated &&
+      !target.historyStale &&
+      !target.hydrating &&
+      (this.acp || target.transcriptFallback) &&
+      this.canRefreshHistory(target)
+    ) {
+      const stamp = readSessionDiskStampSync(this.geminiDir, target.appDataDir, target.sessionId, this.appDataDirs());
+      if (stamp && target.lastHydratedDiskStamp && stamp !== target.lastHydratedDiskStamp) {
+        target.historyStale = true;
+      }
+    }
     if (!target.hydrating) {
-      const task = this.performHydration(target).finally(() => {
+      if (target.hydrated && !target.historyStale) return target;
+      const run = target.hydrated ? () => this.refreshHistory(target) : () => this.performHydration(target);
+      const task = run().finally(() => {
         target.hydrating = null;
       });
       target.hydrating = task;
@@ -2618,9 +2830,11 @@ export class AgyAgentAdapter implements AapHandler {
         updated_at: cur.updated_at > preservedUpdatedAt ? cur.updated_at : preservedUpdatedAt,
       }));
       st.hydrated = true;
+      st.historyStale = false;
       st.resumed = true;
       st.everHydratedOnce = true;
       st.transcriptFallback = false;
+      st.lastHydratedDiskStamp = readSessionDiskStampSync(this.geminiDir, st.appDataDir, st.sessionId, this.appDataDirs());
       this.engine.setLoadState(sessionId, { state: "ready" });
       await this.attachBrainSlots(st, undefined, transcriptMeta, { duringHydration: true }).catch(() => undefined);
       this.persistSessionHeader(st);
@@ -2642,8 +2856,10 @@ export class AgyAgentAdapter implements AapHandler {
       st.historyWindow = undefined;
       st.transcriptFallback = true;
       st.hydrated = true;
+      st.historyStale = false;
       st.resumed = false;
       st.everHydratedOnce = true;
+      st.lastHydratedDiskStamp = readSessionDiskStampSync(this.geminiDir, st.appDataDir, st.sessionId, this.appDataDirs());
       if (st.configOptions.length === 0 && this.catalogModels?.families.length) {
         st.configOptions = buildFallbackConfigOptions(this.catalogModels.families, parsed.lastModel);
       }
@@ -2983,6 +3199,13 @@ export class AgyAgentAdapter implements AapHandler {
     st.lazyBrainSlots.clear();
     st.hydratedBrainSlots.clear();
     st.running = false;
+    st.historyStale = false;
+    st.lastHydratedDiskStamp = readSessionDiskStampSync(
+      this.geminiDir,
+      st.appDataDir,
+      st.sessionId,
+      this.appDataDirs(),
+    );
     st.pendingDropTokensBefore = undefined;
     st.activePrompts.clear();
     this.discardPendingDeltas(st.sessionId);
@@ -3244,6 +3467,7 @@ export class AgyAgentAdapter implements AapHandler {
     worker.openSessions.add(sessionId);
 
     this.deletedIds.delete(sessionId);
+    this.streamDeletedIds.delete(sessionId);
     this.listedIds.add(sessionId);
     const st = this.ensureManagedSession(sessionId, {
       appDataDir,
@@ -3859,10 +4083,16 @@ export class AgyAgentAdapter implements AapHandler {
     ctx.signal?.throwIfAborted();
     const st = await this.ensureHydrated(params.session_id, ctx.signal);
     ctx.signal?.throwIfAborted();
-    this.flushPendingDeltas(st.sessionId);
     const worker = await this.pool.ensureWorker(st.appDataDir, st.agentPersona);
+    if (!this.acp && !st.running && !st.transcriptFallback && worker.rpc instanceof NativeRuntime) {
+      // Pull any turns appended by Desktop while this session was not actively watched.
+      await worker.rpc.refresh(st.sessionId, ctx.signal).catch(() => ctx.signal?.throwIfAborted());
+    }
+    this.flushPendingDeltas(st.sessionId);
     const stop = worker.rpc instanceof NativeRuntime ? worker.rpc.observe(st.sessionId) : undefined;
+    st.timelineReaders = (st.timelineReaders ?? 0) + 1;
     this.startSlotWatcher(st);
+    this.startExternalSessionWatcher(st);
     try {
       for await (const event of this.engine.watchSession(st.sessionId, params.max_turns ?? 50, ctx.signal, {
         ...(params.include_commands !== undefined ? { includeCommands: params.include_commands } : {}),
@@ -3875,6 +4105,8 @@ export class AgyAgentAdapter implements AapHandler {
       }
     } finally {
       stop?.();
+      st.timelineReaders = Math.max(0, (st.timelineReaders ?? 1) - 1);
+      if (st.timelineReaders === 0) this.disposeExternalWatcher(st);
       this.stopSlotWatcher(st);
     }
   }
@@ -4467,6 +4699,13 @@ export class AgyAgentAdapter implements AapHandler {
       }
     }
     st.running = false;
+    st.historyStale = false;
+    st.lastHydratedDiskStamp = readSessionDiskStampSync(
+      this.geminiDir,
+      st.appDataDir,
+      st.sessionId,
+      this.appDataDirs(),
+    );
     st.pendingDropTokensBefore = undefined;
     this.cancelPendingInteractions(st.sessionId);
     this.persistSessionHeader(st, undefined, "idle");
@@ -4506,6 +4745,13 @@ export class AgyAgentAdapter implements AapHandler {
       }
     }
     st.running = false;
+    st.historyStale = false;
+    st.lastHydratedDiskStamp = readSessionDiskStampSync(
+      this.geminiDir,
+      st.appDataDir,
+      st.sessionId,
+      this.appDataDirs(),
+    );
     st.pendingDropTokensBefore = undefined;
     this.cancelPendingInteractions(st.sessionId);
     this.persistSessionHeader(st, undefined, "idle");
@@ -4650,6 +4896,13 @@ export class AgyAgentAdapter implements AapHandler {
     }
     st.activePrompts.clear();
     st.running = false;
+    st.historyStale = false;
+    st.lastHydratedDiskStamp = readSessionDiskStampSync(
+      this.geminiDir,
+      st.appDataDir,
+      st.sessionId,
+      this.appDataDirs(),
+    );
     st.pendingDropTokensBefore = undefined;
     this.persistSessionHeader(st, undefined, "idle");
     this.maybeRecyclePendingWorker(st);
@@ -4799,13 +5052,23 @@ export class AgyAgentAdapter implements AapHandler {
       const remove = (id: string) => {
         if (this.engine.hasSession(id) && !this.managedSessions.get(id)?.running) this.removeManagedSession(id);
       };
-      if (Array.isArray(params.deletes)) for (const id of params.deletes) remove(id);
+      if (Array.isArray(params.deletes)) {
+        for (const id of params.deletes) {
+          this.streamDeletedIds.add(id);
+          remove(id);
+        }
+      }
       for (const row of params.sessions as AgySessionListEntry[]) {
         const id = row.sessionId;
         if (!id || this.deletedIds.has(id)) continue;
+        this.streamDeletedIds.delete(id);
         const rawTitle = typeof row.title === "string" ? row.title.trim() : "";
         let parentConversationId = row.parentConversationId;
-        let isChild = Boolean(row.isChild || parentConversationId);
+        let isChild = Boolean(
+          row.isChild ||
+          parentConversationId ||
+          isConversationInternalSync(this.geminiDir, _worker.appDataDir, id, this.appDataDirs()),
+        );
         if (!isChild && !rawTitle) {
           const transcriptParent = readTranscriptSubagentParentSync(this.geminiDir, _worker.appDataDir, id);
           if (transcriptParent) {

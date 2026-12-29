@@ -2051,3 +2051,436 @@ it("offline transcript replay preserves image-only prompts, failed commands and 
   assert.ok(command?.type === "tool" && command.status === "failed");
   assert.deepEqual(command.output, { output: "out", exit_code: 1, error: "failed" });
 });
+
+describe("AgyAgentAdapter — disk metadata cache, project classification, and truncated transcript hydration", () => {
+  it("resolves workspace cwd, filters is_internal/archived, inherits project workspace, and respects WAL mtime without opening SQLite", async () => {
+    const { readStoreIndex } = await import("../src/store.js");
+    const { pathToFileURL } = await import("node:url");
+    const { realpathSync } = await import("node:fs");
+    const tmp = realpathSync(mkdtempSync(path.join(os.tmpdir(), "agy-meta-cache-")));
+    try {
+      const fakeHome = path.join(tmp, "home");
+      const projFlow = path.join(fakeHome, "AGY", "Designflow");
+      const projHub = path.join(tmp, "Volumes", "Hu SSD", "zdc-hub");
+      mkdirSync(projFlow, { recursive: true });
+      mkdirSync(projHub, { recursive: true });
+
+      const geminiDir = path.join(tmp, "gemini");
+      const deskConv = path.join(geminiDir, "antigravity", "conversations");
+      const deskCache = path.join(geminiDir, "antigravity", "cache");
+      const deskAnn = path.join(geminiDir, "antigravity", "annotations");
+      mkdirSync(deskConv, { recursive: true });
+      mkdirSync(deskCache, { recursive: true });
+      mkdirSync(deskAnn, { recursive: true });
+
+      const idFlow = "11111111-aaaa-4111-8111-000000000001";
+      const idHub = "11111111-aaaa-4111-8111-000000000002";
+      const idHubNoWs = "11111111-aaaa-4111-8111-000000000003";
+      const idInternalUserFirst = "11111111-aaaa-4111-8111-000000000004";
+      const idArchived = "11111111-aaaa-4111-8111-000000000005";
+      const idUnarchivedByAnn = "11111111-aaaa-4111-8111-000000000006";
+      const idMultiHomeFirst = "11111111-aaaa-4111-8111-000000000007";
+
+      for (const id of [idFlow, idHub, idHubNoWs, idInternalUserFirst, idArchived, idUnarchivedByAnn, idMultiHomeFirst]) {
+        writeFileSync(path.join(deskConv, `${id}.db`), "opaque");
+      }
+      // Write a newer WAL file for idFlow to verify WAL mtime is captured.
+      const oldTime = new Date("2026-12-01T00:00:00.000Z");
+      const walTime = new Date("2026-12-29T12:34:56.000Z");
+      utimesSync(path.join(deskConv, `${idFlow}.db`), oldTime, oldTime);
+      writeFileSync(path.join(deskConv, `${idFlow}.db-wal`), "wal");
+      utimesSync(path.join(deskConv, `${idFlow}.db-wal`), walTime, walTime);
+
+      // Internal trajectory whose transcript starts with USER_INPUT (bypassing transcript-head subagent regex).
+      const intLogDir = path.join(geminiDir, "antigravity", "brain", idInternalUserFirst, ".system_generated", "logs");
+      mkdirSync(intLogDir, { recursive: true });
+      writeFileSync(
+        path.join(intLogDir, "transcript.jsonl"),
+        JSON.stringify({ step_index: 0, source: "USER_EXPLICIT", type: "USER_INPUT", content: "<USER_REQUEST>\nHello\n</USER_REQUEST>" }) + "\n",
+      );
+
+      // Annotation explicitly unarchives idUnarchivedByAnn.
+      writeFileSync(path.join(deskAnn, `${idUnarchivedByAnn}.pbtxt`), 'title:"Restored" archived:false');
+
+      writeFileSync(
+        path.join(deskCache, "conversation_metadata.json"),
+        JSON.stringify({
+          conversations: {
+            [idFlow]: {
+              is_internal: false,
+              summary: {
+                ID: idFlow,
+                Title: "DesignFlow Wave3",
+                NumSteps: 25,
+                UpdatedAt: "2026-12-28T10:00:00Z",
+                WorkspaceURIs: [pathToFileURL(projFlow).href],
+                ProjectID: "proj-flow",
+                Archived: false,
+              },
+            },
+            [idHub]: {
+              is_internal: false,
+              summary: {
+                ID: idHub,
+                Title: "资产库",
+                NumSteps: 100,
+                UpdatedAt: "2026-12-29T12:00:00Z",
+                WorkspaceURIs: [pathToFileURL(projHub).href],
+                ProjectID: "proj-hub",
+                Archived: false,
+              },
+            },
+            [idHubNoWs]: {
+              is_internal: false,
+              summary: {
+                ID: idHubNoWs,
+                Title: "ZDC Follow-up",
+                NumSteps: 10,
+                UpdatedAt: "2026-12-29T11:00:00Z",
+                WorkspaceURIs: [],
+                ProjectID: "proj-hub",
+                Archived: false,
+              },
+            },
+            [idInternalUserFirst]: {
+              is_internal: true,
+              last_modified_time: "2026-12-29T11:28:00Z",
+            },
+            [idArchived]: {
+              is_internal: false,
+              summary: {
+                ID: idArchived,
+                Title: "Old Scheduled Task",
+                NumSteps: 50,
+                Archived: true,
+              },
+            },
+            [idUnarchivedByAnn]: {
+              is_internal: false,
+              summary: {
+                ID: idUnarchivedByAnn,
+                Title: "Restored",
+                NumSteps: 5,
+                WorkspaceURIs: [pathToFileURL(projFlow).href],
+                Archived: true,
+              },
+            },
+            [idMultiHomeFirst]: {
+              is_internal: false,
+              summary: {
+                ID: idMultiHomeFirst,
+                Title: "CLI Multi-Workspace",
+                NumSteps: 12,
+                WorkspaceURIs: [pathToFileURL(fakeHome).href, pathToFileURL(projFlow).href],
+                ProjectID: "default-cli-project",
+                Archived: false,
+              },
+            },
+          },
+        }),
+      );
+
+      const idx = readStoreIndex(geminiDir, ["antigravity-cli", "antigravity"], fakeHome);
+      assert.equal(idx.summaries.get(idFlow)?.cwd, projFlow);
+      assert.equal(idx.summaries.get(idFlow)?.updatedAt, walTime.toISOString());
+      assert.equal(idx.summaries.get(idHub)?.cwd, projHub);
+      assert.equal(idx.summaries.get(idHubNoWs)?.cwd, projHub);
+      assert.equal(idx.summaries.get(idMultiHomeFirst)?.cwd, projFlow);
+      assert.equal(idx.summaries.get(idInternalUserFirst)?.isInternal, true);
+      assert.equal(idx.summaries.get(idArchived)?.archived, true);
+      assert.equal(idx.summaries.get(idUnarchivedByAnn)?.archived, false);
+
+      // Verify adapter disk-only refresh classifies projects accurately and excludes internal + archived rows.
+      const fake = new FakeAgy();
+      const adapter = await AgyAgentAdapter.connect({
+        geminiDir,
+        defaultCwd: fakeHome,
+        env: { ...process.env, HOME: fakeHome },
+        spawner: fake.spawner,
+        cliRunner: makeCli(),
+      });
+      try {
+        await adapter.refreshSessionIndex(undefined, { includeServerList: false });
+        const sessions = adapter["engine"].listSessions({}).filter((s) => adapter["isListedAndVisible"](s.id));
+        const byId = new Map(sessions.map((s) => [s.id, s]));
+        assert.equal(byId.get(idFlow)?.cwd, projFlow);
+        assert.equal(byId.get(idHub)?.cwd, projHub);
+        assert.equal(byId.get(idHubNoWs)?.cwd, projHub);
+        assert.equal(byId.get(idMultiHomeFirst)?.cwd, projFlow);
+        assert.equal(byId.has(idInternalUserFirst), false, "is_internal trajectory must never leak");
+        assert.equal(byId.has(idArchived), false, "archived trajectory in metadata cache must be hidden");
+        assert.equal(byId.has(idUnarchivedByAnn), true, "explicit archived:false annotation overrides cache");
+      } finally {
+        await adapter.close();
+      }
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("upgrades an already-hydrated session stuck on $HOME/defaultCwd once its real workspace arrives", async () => {
+    const { realpathSync } = await import("node:fs");
+    const tmp = realpathSync(mkdtempSync(path.join(os.tmpdir(), "agy-hydrated-cwd-upgrade-")));
+    try {
+      const fakeHome = path.join(tmp, "home");
+      const projDir = path.join(fakeHome, "code", "zdc-hub");
+      mkdirSync(projDir, { recursive: true });
+      const geminiDir = path.join(tmp, "gemini");
+      const id = "22222222-bbbb-4222-8222-000000000001";
+      mkdirSync(path.join(geminiDir, "antigravity-cli", "conversations"), { recursive: true });
+      writeFileSync(path.join(geminiDir, "antigravity-cli", "conversations", `${id}.db`), "opaque");
+      mkdirSync(path.join(geminiDir, "antigravity-cli", "annotations"), { recursive: true });
+      writeFileSync(path.join(geminiDir, "antigravity-cli", "annotations", `${id}.pbtxt`), 'title:"ZDC Chat"');
+
+      const fake = new FakeAgy();
+      const adapter = await AgyAgentAdapter.connect({
+        geminiDir,
+        defaultCwd: fakeHome,
+        env: { ...process.env, HOME: fakeHome },
+        spawner: fake.spawner,
+        cliRunner: makeCli(),
+      });
+      fake.primary().on("session/load", () => ({}));
+      try {
+        // Hydrate while stuck on defaultCwd ($HOME).
+        await adapter.refreshSessionIndex(undefined, { includeServerList: false });
+        const before = await adapter.getSnapshot({ session_id: id }, ctx);
+        assert.equal(before.session.cwd, fakeHome);
+
+        // Server listing later arrives with real project cwd -> MUST upgrade even though already hydrated.
+        fake.primary().sessionListEntries = [{ sessionId: id, cwd: projDir, title: "ZDC Chat" }];
+        const listed = await adapter.getSessions({}, ctx);
+        assert.equal(listed.sessions.find((s) => s.id === id)?.cwd, projDir);
+
+        // Subsequent weaker $HOME listing must NEVER downgrade concrete projDir back to $HOME.
+        fake.primary().sessionListEntries = [{ sessionId: id, cwd: fakeHome, title: "ZDC Chat" }];
+        const after = await adapter.getSessions({}, ctx);
+        assert.equal(after.sessions.find((s) => s.id === id)?.cwd, projDir);
+      } finally {
+        await adapter.close();
+      }
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("hydrates truncated_fields in compact transcript.jsonl from sibling transcript_full.jsonl", async () => {
+    const { readTranscriptFile } = await import("../src/store.js");
+    const tmp = mkdtempSync(path.join(os.tmpdir(), "agy-trunc-transcript-"));
+    try {
+      const id = "33333333-cccc-4333-8333-000000000001";
+      const logDir = path.join(tmp, "antigravity", "brain", id, ".system_generated", "logs");
+      mkdirSync(logDir, { recursive: true });
+      const fullReply = "Complete untruncated assistant markdown body with details.";
+      const fullThinking = "Detailed reasoning steps.";
+      writeFileSync(
+        path.join(logDir, "transcript.jsonl"),
+        [
+          JSON.stringify({ step_index: 0, source: "USER_EXPLICIT", type: "USER_INPUT", content: "<USER_REQUEST>\nSummarize\n</USER_REQUEST>" }),
+          JSON.stringify({
+            step_index: 1,
+            source: "MODEL",
+            type: "PLANNER_RESPONSE",
+            status: "DONE",
+            content: "",
+            thinking: "",
+            truncated_fields: ["content", "thinking"],
+          }),
+        ].join("\n") + "\n",
+      );
+      writeFileSync(
+        path.join(logDir, "transcript_full.jsonl"),
+        [
+          JSON.stringify({ step_index: 0, source: "USER_EXPLICIT", type: "USER_INPUT", content: "<USER_REQUEST>\nSummarize\n</USER_REQUEST>" }),
+          JSON.stringify({
+            step_index: 1,
+            source: "MODEL",
+            type: "PLANNER_RESPONSE",
+            status: "DONE",
+            content: fullReply,
+            thinking: fullThinking,
+          }),
+        ].join("\n") + "\n",
+      );
+
+      const parsed = await readTranscriptFile(tmp, "antigravity", id);
+      assert.ok(parsed);
+      assert.equal(parsed.turns.length, 1);
+      const items = parsed.turns[0]!.items;
+      const thinking = items.find((it) => it.type === "thinking");
+      const msg = items.find((it) => it.type === "message");
+      assert.ok(thinking && thinking.type === "thinking" && thinking.text === fullThinking);
+      assert.ok(msg && msg.type === "message" && msg.parts[0]?.type === "text" && msg.parts[0].text === fullReply);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("AgyAgentAdapter — ACP & transcriptFallback external history sync", () => {
+  async function fixture() {
+    const { adapter, fake, cwd, geminiDir } = await setup();
+    const peer = fake.primary();
+    const entry = { sessionId: "external", cwd, title: "Desktop", updatedAt: "2026-01-01T00:00:00.000Z" };
+    peer.sessionListEntries.push(entry);
+    const params = { session_id: entry.sessionId };
+    let loads = 0;
+    peer.on("session/load", () => {
+      loads++;
+      peer.notify("session/update", {
+        sessionId: entry.sessionId,
+        update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "revision " + loads } },
+      });
+      return { cwd };
+    });
+    await adapter.getSessions({}, ctx);
+    const snapshot = () => adapter.getSnapshot(params, ctx);
+    assert.match(JSON.stringify((await snapshot()).turns), /revision 1/);
+    entry.updatedAt = "2030-01-01T00:00:00.000Z";
+    return { adapter, peer, snapshot, params, geminiDir, loads: () => loads };
+  }
+
+  it("replays a changed session once across concurrent readers and skips unchanged lists", async () => {
+    const { adapter, snapshot, loads } = await fixture();
+    await adapter.getSessions({}, ctx);
+    for (const result of await Promise.all([snapshot(), snapshot()])) {
+      assert.match(JSON.stringify(result.turns), /revision 2/);
+      assert.equal(result.turns.length, 1);
+    }
+    await adapter.getSessions({}, ctx);
+    await snapshot();
+    assert.equal(loads(), 2);
+  });
+
+  it("refreshes an open timeline immediately after a server list update", async () => {
+    const { adapter, params, loads } = await fixture();
+    const stream = adapter.watchSession(params, ctx)[Symbol.asyncIterator]();
+    try {
+      await stream.next();
+      await adapter.getSessions({}, ctx);
+      for (let i = 0; i < 60 && loads() < 2; i++) {
+        await new Promise((r) => setTimeout(r, 20));
+      }
+      assert.equal(loads(), 2);
+    } finally {
+      await stream.return?.();
+    }
+  });
+
+  it("does not interrupt or close an active prompt when external timestamp advances", async () => {
+    const { adapter, peer, snapshot, params } = await fixture();
+    let finish!: (v: unknown) => void;
+    peer.promptHandler = () => new Promise((resolve) => { finish = resolve; });
+    await adapter.send({ ...params, client_msg_id: "active", parts: [{ type: "text", text: "working" }] }, ctx);
+    try {
+      await adapter.getSessions({}, ctx);
+      assert.equal((await snapshot()).session.status, "running");
+      assert.equal(peer.requestsOf("session/close").length, 0);
+    } finally {
+      finish({ stopReason: "end_turn" });
+    }
+  });
+
+  it("reloads an idle disk session on next read when transcript/db changes, and preserves history on transient load failure", async () => {
+    const { adapter, geminiDir, fake } = await setup();
+    const id = "cccccccc-dddd-eeee-ffff-000000000000";
+    const convDir = path.join(geminiDir, "antigravity-cli", "conversations");
+    mkdirSync(convDir, { recursive: true });
+    const dbFile = path.join(convDir, `${id}.db`);
+    writeFileSync(dbFile, "data");
+    let rev = 0;
+    fake.primary().on("session/load", () => {
+      rev += 1;
+      if (rev === 2) throw new Error("desktop busy");
+      fake.primary().notify("session/update", {
+        sessionId: id,
+        update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: `turn-${rev}` } },
+      });
+      return {};
+    });
+    await adapter.refreshSessionIndex(undefined, { includeServerList: false });
+    const first = await adapter.getSnapshot({ session_id: id }, ctx);
+    assert.match(JSON.stringify(first.turns), /turn-1/);
+
+    // Bump WAL file to simulate external write -> rev 2 fails transiently, preserving turn-1 and retrying on next read.
+    writeFileSync(`${dbFile}-wal`, "wal-update-1");
+    const preserved = await adapter.getSnapshot({ session_id: id }, ctx);
+    assert.match(JSON.stringify(preserved.turns), /turn-1/);
+
+    const recovered = await adapter.getSnapshot({ session_id: id }, ctx);
+    assert.match(JSON.stringify(recovered.turns), /turn-3/);
+  });
+
+  it("re-reads transcriptFallback when transcript.jsonl appends new turns on disk", async () => {
+    const { adapter, geminiDir, fake } = await setup();
+    const id = "dddddddd-eeee-ffff-0000-111111111111";
+    const logDir = path.join(geminiDir, "antigravity-cli", "brain", id, ".system_generated", "logs");
+    mkdirSync(logDir, { recursive: true });
+    const transcriptFile = path.join(logDir, "transcript.jsonl");
+    const turn1 = [
+      JSON.stringify({ step_index: 0, source: "USER_EXPLICIT", type: "USER_INPUT", content: "<USER_REQUEST>\nFirst\n</USER_REQUEST>" }),
+      JSON.stringify({ step_index: 1, source: "MODEL", type: "PLANNER_RESPONSE", content: "Reply 1" }),
+    ].join("\n") + "\n";
+    writeFileSync(transcriptFile, turn1);
+    fake.primary().on("session/load", () => { throw new Error("held by desktop"); });
+
+    const snap1 = await adapter.getSnapshot({ session_id: id }, ctx);
+    assert.equal(snap1.session.ext?.["agy/hydrated_from"], "transcript");
+    assert.equal(snap1.turns.length, 1);
+
+    const turn2 = [
+      JSON.stringify({ step_index: 2, source: "USER_EXPLICIT", type: "USER_INPUT", content: "<USER_REQUEST>\nSecond\n</USER_REQUEST>" }),
+      JSON.stringify({ step_index: 3, source: "MODEL", type: "PLANNER_RESPONSE", content: "Reply 2" }),
+    ].join("\n") + "\n";
+    writeFileSync(transcriptFile, turn1 + turn2);
+    const future = new Date(Date.now() + 5_000);
+    utimesSync(transcriptFile, future, future);
+
+    const snap2 = await adapter.getSnapshot({ session_id: id }, ctx);
+    assert.equal(snap2.turns.length, 2);
+    assert.match(JSON.stringify(snap2.turns[1]), /Reply 2/);
+  });
+
+  it("setCreateAppDataDir immediately triggers session discovery for the newly selected store", async () => {
+    const { adapter, geminiDir, cwd } = await setup();
+    const desktopId = "eeeeeeee-ffff-4000-8000-111111111111";
+
+    const watchAc = new AbortController();
+    const timeout = setTimeout(() => watchAc.abort(), 3_000);
+    const events: Array<{ type: string; session?: { id: string; title: string; cwd: string } }> = [];
+    const reader = (async () => {
+      for await (const ev of adapter.watchSessions({}, { signal: watchAc.signal })) {
+        events.push(ev as { type: string; session?: { id: string; title: string; cwd: string } });
+        if (ev.type === "session_upsert" && ev.session.id === desktopId) {
+          watchAc.abort();
+          break;
+        }
+      }
+    })();
+
+    try {
+      await waitFor(() => events.length, (n) => n >= 1, "initial sessions_snapshot");
+      assert.equal(events[0]!.type, "sessions_snapshot");
+
+      // Populate the desktop store AFTER watchSessions initialized (when desktop dirs did not exist yet).
+      const deskConv = path.join(geminiDir, DEFAULT_SECONDARY_APP_DATA_DIR, "conversations");
+      const deskAnn = path.join(geminiDir, DEFAULT_SECONDARY_APP_DATA_DIR, "annotations");
+      mkdirSync(deskConv, { recursive: true });
+      mkdirSync(deskAnn, { recursive: true });
+      writeFileSync(path.join(deskConv, `${desktopId}.db`), "opaque");
+      writeFileSync(path.join(deskAnn, `${desktopId}.pbtxt`), 'title:"Desktop Discovered"');
+
+      adapter.setCreateAppDataDir(DEFAULT_SECONDARY_APP_DATA_DIR);
+      await reader;
+
+      const upsert = events.find((e) => e.type === "session_upsert" && e.session?.id === desktopId);
+      assert.ok(upsert?.session, "expected setCreateAppDataDir to emit session_upsert for desktop store");
+      assert.equal(upsert.session.title, "Desktop Discovered");
+      assert.equal(upsert.session.cwd, realpathSync(cwd));
+    } finally {
+      clearTimeout(timeout);
+      watchAc.abort();
+      await reader.catch(() => undefined);
+    }
+  });
+});
