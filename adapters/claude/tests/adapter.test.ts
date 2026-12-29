@@ -490,7 +490,7 @@ describe('ClaudeAgentAdapter — interactions', () => {
 
   it('denies with the reason the person typed', async () => {
     const h = await setup();
-    const out: { result?: { behavior: string; message?: string } } = {};
+    const out: { result?: { behavior: string; message?: string; interrupt?: boolean } } = {};
     askOnce(h, 'Bash', { command: 'rm -rf x' }, out);
     const { session } = await h.adapter.createSession({ cwd: h.cwd, initial_send: { client_msg_id: 'c1', parts: text('go') } }, ctx);
     const i = await firstInteraction(h, session.id);
@@ -500,6 +500,84 @@ describe('ClaudeAgentAdapter — interactions', () => {
     await idle(h, session.id);
     assert.equal(out.result?.behavior, 'deny');
     assert.match(String(out.result?.message), /too risky/);
+    assert.notEqual(out.result?.interrupt, true);
+  });
+
+  it('accepts { text } wrapped input for deny_feedback from web/iOS clients', async () => {
+    const h = await setup();
+    const out: { result?: { behavior: string; message?: string; interrupt?: boolean } } = {};
+    askOnce(h, 'Bash', { command: 'rm -rf x' }, out);
+    const { session } = await h.adapter.createSession({ cwd: h.cwd, initial_send: { client_msg_id: 'c1', parts: text('go') } }, ctx);
+    const i = await firstInteraction(h, session.id);
+    await h.adapter.interact({ session_id: session.id, interaction_id: i.id, action_id: 'deny_feedback', input: { text: 'use orches instead' } as never }, ctx);
+    await idle(h, session.id);
+    assert.equal(out.result?.behavior, 'deny');
+    assert.equal(out.result?.message, 'use orches instead');
+    assert.notEqual(out.result?.interrupt, true);
+  });
+
+  it('marks denied tool interruption cleanly as interrupted instead of surfacing raw [ede_diagnostic]', async () => {
+    const h = await setup();
+    h.fake.handler = async (q, user) => {
+      const canUse = q.options.canUseTool as (
+        name: string,
+        input: Record<string, unknown>,
+        opts: { signal: AbortSignal; toolUseID: string },
+      ) => Promise<{ behavior: string; interrupt?: boolean }>;
+      const res = await canUse('Bash', { command: 'which aa-connector' }, { signal: new AbortController().signal, toolUseID: 'tu_deny_1' });
+      assert.equal(res.behavior, 'deny');
+      assert.equal(res.interrupt, true);
+      q.emit({
+        type: 'result',
+        subtype: 'error_during_execution',
+        is_error: true,
+        uuid: 'r_ede_1',
+        user_message_uuid: user.uuid,
+        errors: ['[ede_diagnostic]\nresult_type=user\nlast_content_type=n/a\nstop_reason=tool_use'],
+      });
+    };
+    const { session } = await h.adapter.createSession({ cwd: h.cwd, initial_send: { client_msg_id: 'c1', parts: text('check') } }, ctx);
+    const i = await firstInteraction(h, session.id);
+    await h.adapter.interact({ session_id: session.id, interaction_id: i.id, action_id: 'deny' }, ctx);
+    const snap = await waitFor(() => snapshot(h, session.id), (s) => s.session.status === 'idle' && s.turns[0]?.status !== 'running', 'turn settled');
+    assert.equal(snap.turns[0]!.status, 'interrupted');
+    assert.equal(snap.turns[0]!.error, undefined);
+  });
+
+  it('treats unsolicited [ede_diagnostic] result_type=user stop_reason=tool_use as interrupted and strips diagnostic noise from real errors', async () => {
+    const h = await setup();
+    let call = 0;
+    h.fake.handler = async (q, user) => {
+      call += 1;
+      if (call === 1) {
+        q.emit({
+          type: 'result',
+          subtype: 'error_during_execution',
+          is_error: true,
+          uuid: 'r_ede_only',
+          user_message_uuid: user.uuid,
+          errors: ['[ede_diagnostic]\nresult_type=user\nlast_content_type=n/a\nstop_reason=tool_use'],
+        });
+      } else {
+        q.emit({
+          type: 'result',
+          subtype: 'error_during_execution',
+          is_error: true,
+          uuid: 'r_ede_mixed',
+          user_message_uuid: user.uuid,
+          errors: ['API rate limit exceeded', '[ede_diagnostic]\nresult_type=assistant\nlast_content_type=text\nstop_reason=end_turn'],
+        });
+      }
+    };
+    const { session } = await h.adapter.createSession({ cwd: h.cwd, initial_send: { client_msg_id: 'c1', parts: text('first') } }, ctx);
+    const s1 = await waitFor(() => snapshot(h, session.id), (s) => s.session.status === 'idle' && s.turns[0]?.status !== 'running', 't1 settled');
+    assert.equal(s1.turns[0]!.status, 'interrupted');
+    assert.equal(s1.turns[0]!.error, undefined);
+
+    await h.adapter.send({ session_id: session.id, client_msg_id: 'c2', parts: text('second') }, ctx);
+    const s2 = await waitFor(() => snapshot(h, session.id), (s) => s.session.status === 'idle' && s.turns.length >= 2 && s.turns[1]?.status !== 'running', 't2 settled');
+    assert.equal(s2.turns[1]!.status, 'error');
+    assert.equal(s2.turns[1]!.error?.message, 'API rate limit exceeded');
   });
 
   it('hands the answers of an AskUserQuestion form back to Claude', async () => {
