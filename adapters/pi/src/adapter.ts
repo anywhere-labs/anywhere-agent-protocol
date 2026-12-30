@@ -485,6 +485,43 @@ function buildSessionActions(hasProtectedResources: boolean, trusted: boolean): 
   return actions;
 }
 
+function parseThinkingLevelMap(raw: unknown): Record<string, string | null> | undefined {
+  if (!isRec(raw)) return undefined;
+  const out: Record<string, string | null> = {};
+  let hasEntries = false;
+  for (const [k, v] of Object.entries(raw)) {
+    if (!isPiThinkingLevel(k)) continue;
+    if (v === null || typeof v === "string") {
+      out[k] = v;
+      hasEntries = true;
+    }
+  }
+  return hasEntries ? out : undefined;
+}
+
+/**
+ * Mirrors Pi's `getSupportedThinkingLevels(model)` from `@earendil-works/pi-ai`:
+ * - Non-reasoning models support only `["off"]`.
+ * - Entries mapped to `null` in `thinkingLevelMap` are excluded.
+ * - `xhigh` and `max` are enabled only when explicitly present (and non-null) in `thinkingLevelMap`.
+ * Returns `undefined` when `thinkingLevelMap` is absent on a reasoning model so callers can fall back.
+ */
+function supportedThinkingLevelsForModel(
+  model: Pick<PiModel, "reasoning" | "thinkingLevelMap">,
+): PiThinkingLevel[] | undefined {
+  if (model.reasoning === false) return ["off"];
+  const tmap = parseThinkingLevelMap(model.thinkingLevelMap);
+  if (!tmap) return undefined;
+  const levels = PI_THINKING_LEVELS.filter((level) => {
+    const hasKey = Object.prototype.hasOwnProperty.call(tmap, level);
+    const mapped = hasKey ? tmap[level] : undefined;
+    if (mapped === null) return false;
+    if (level === "xhigh" || level === "max") return mapped !== undefined;
+    return true;
+  });
+  return levels.length > 0 ? levels : ["off"];
+}
+
 function readLocalPiModelsFromDisk(agentDir: string): PiModel[] {
   try {
     const raw = readFileSync(path.join(agentDir, "models.json"), "utf8").replace(/^\uFEFF/u, "");
@@ -493,15 +530,28 @@ function readLocalPiModelsFromDisk(agentDir: string): PiModel[] {
     const models: PiModel[] = [];
     for (const [providerId, prov] of Object.entries(parsed.providers)) {
       if (!isRec(prov) || !Array.isArray(prov.models)) continue;
+      const overrides = isRec(prov.modelOverrides) ? prov.modelOverrides : undefined;
       for (const m of prov.models) {
         if (!isRec(m) || typeof m.id !== "string" || !m.id.trim()) continue;
+        const id = m.id.trim();
+        const ov = overrides && isRec(overrides[id]) ? overrides[id] : undefined;
+        const baseMap = parseThinkingLevelMap(m.thinkingLevelMap);
+        const ovMap = ov ? parseThinkingLevelMap(ov.thinkingLevelMap) : undefined;
+        const thinkingLevelMap = ovMap ? { ...(baseMap ?? {}), ...ovMap } : baseMap;
+        const reasoning =
+          ov && typeof ov.reasoning === "boolean"
+            ? ov.reasoning
+            : typeof m.reasoning === "boolean"
+              ? m.reasoning
+              : undefined;
         models.push({
-          id: m.id.trim(),
-          name: typeof m.name === "string" ? m.name : m.id.trim(),
+          id,
+          name: typeof m.name === "string" ? m.name : id,
           provider: providerId,
           api: typeof m.api === "string" ? m.api : typeof prov.api === "string" ? prov.api : undefined,
           baseUrl: typeof prov.baseUrl === "string" ? prov.baseUrl : undefined,
-          reasoning: typeof m.reasoning === "boolean" ? m.reasoning : undefined,
+          reasoning,
+          ...(thinkingLevelMap ? { thinkingLevelMap } : {}),
           input: Array.isArray(m.input) ? m.input.filter((x): x is string => typeof x === "string") : undefined,
           contextWindow: typeof m.contextWindow === "number" ? m.contextWindow : undefined,
           maxTokens: typeof m.maxTokens === "number" ? m.maxTokens : undefined,
@@ -512,6 +562,79 @@ function readLocalPiModelsFromDisk(agentDir: string): PiModel[] {
   } catch {
     return [];
   }
+}
+
+type LocalPiThinkingSpec = {
+  reasoning?: boolean;
+  thinkingLevelMap?: Record<string, string | null>;
+};
+
+function readLocalPiThinkingLevelsFromDisk(agentDir: string): Map<string, PiThinkingLevel[]> {
+  const specs = new Map<string, LocalPiThinkingSpec>();
+
+  // 1. Seed from models-store.json (built-in / provider catalog cache)
+  try {
+    const raw = readFileSync(path.join(agentDir, "models-store.json"), "utf8").replace(/^\uFEFF/u, "");
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    if (isRec(parsed)) {
+      for (const [providerId, prov] of Object.entries(parsed)) {
+        if (!isRec(prov) || !Array.isArray(prov.models)) continue;
+        for (const m of prov.models) {
+          if (!isRec(m) || typeof m.id !== "string" || !m.id.trim()) continue;
+          if (typeof m.type === "string" && m.type !== "chat") continue;
+          specs.set(modelKeyOf(providerId, m.id.trim()), {
+            reasoning: typeof m.reasoning === "boolean" ? m.reasoning : undefined,
+            thinkingLevelMap: parseThinkingLevelMap(m.thinkingLevelMap),
+          });
+        }
+      }
+    }
+  } catch {
+    // ignore missing or unreadable models-store.json
+  }
+
+  // 2. Apply models.json models (full replacement) and modelOverrides (shallow merge, matching Pi provider-composer)
+  try {
+    const raw = readFileSync(path.join(agentDir, "models.json"), "utf8").replace(/^\uFEFF/u, "");
+    const parsed = JSON.parse(raw) as { providers?: Record<string, Record<string, unknown>> };
+    if (isRec(parsed?.providers)) {
+      for (const [providerId, prov] of Object.entries(parsed.providers)) {
+        if (!isRec(prov)) continue;
+        if (Array.isArray(prov.models)) {
+          for (const m of prov.models) {
+            if (!isRec(m) || typeof m.id !== "string" || !m.id.trim()) continue;
+            if (typeof m.type === "string" && m.type !== "chat") continue;
+            specs.set(modelKeyOf(providerId, m.id.trim()), {
+              reasoning: typeof m.reasoning === "boolean" ? m.reasoning : undefined,
+              thinkingLevelMap: parseThinkingLevelMap(m.thinkingLevelMap),
+            });
+          }
+        }
+        if (isRec(prov.modelOverrides)) {
+          for (const [modelId, ov] of Object.entries(prov.modelOverrides)) {
+            if (!modelId.trim() || !isRec(ov)) continue;
+            const key = modelKeyOf(providerId, modelId.trim());
+            const base = specs.get(key);
+            const ovMap = parseThinkingLevelMap(ov.thinkingLevelMap);
+            const mergedMap = ovMap ? { ...(base?.thinkingLevelMap ?? {}), ...ovMap } : base?.thinkingLevelMap;
+            specs.set(key, {
+              reasoning: typeof ov.reasoning === "boolean" ? ov.reasoning : base?.reasoning,
+              thinkingLevelMap: mergedMap,
+            });
+          }
+        }
+      }
+    }
+  } catch {
+    // ignore missing or unreadable models.json
+  }
+
+  const result = new Map<string, PiThinkingLevel[]>();
+  for (const [key, spec] of specs) {
+    const levels = supportedThinkingLevelsForModel(spec);
+    if (levels) result.set(key, levels);
+  }
+  return result;
 }
 
 function readLocalPiSettingsDefaults(agentDir: string): {
@@ -748,6 +871,7 @@ export class PiAgentAdapter implements AapHandler {
   private defaultModelKey: string | undefined;
   private defaultThinkingLevel: PiThinkingLevel = "medium";
   private readonly levelsByModel = new Map<string, PiThinkingLevel[]>();
+  private readonly diskLevelsByModel = new Map<string, PiThinkingLevel[]>();
   private defaultAutoCompaction = true;
   private catalogCommands: Command[] = buildBuiltinPiCommands();
   private catalogProbed = false;
@@ -795,6 +919,9 @@ export class PiAgentAdapter implements AapHandler {
     const localModels = readLocalPiModelsFromDisk(this.agentDir);
     if (localModels.length > 0) {
       this.setAvailableModels(localModels);
+    }
+    for (const [key, levels] of readLocalPiThinkingLevelsFromDisk(this.agentDir)) {
+      this.diskLevelsByModel.set(key, levels);
     }
 
     if (!localModels.length && options.initialCatalog?.selections?.length) {
@@ -860,8 +987,19 @@ export class PiAgentAdapter implements AapHandler {
   }
 
   private levelsFor(model?: string): PiThinkingLevel[] {
-    if (this.resolveModel(model)?.reasoning === false) return ["off"];
-    return (model && this.levelsByModel.get(model)) || ["off", "minimal", "low", "medium", "high"];
+    const resolved = this.resolveModel(model);
+    if (resolved?.reasoning === false) return ["off"];
+    if (model) {
+      const rpcLevels = this.levelsByModel.get(model);
+      if (rpcLevels) return rpcLevels;
+    }
+    const modelLevels = resolved ? supportedThinkingLevelsForModel(resolved) : undefined;
+    if (modelLevels) return modelLevels;
+    if (model) {
+      const diskLevels = this.diskLevelsByModel.get(model);
+      if (diskLevels) return diskLevels;
+    }
+    return ["off", "minimal", "low", "medium", "high"];
   }
 
   private knownContextWindow(provider: string, modelId: string): number | undefined {
@@ -3531,8 +3669,12 @@ export class PiAgentAdapter implements AapHandler {
       }
 
       if (selId === "thinking") {
-        const levelsKnown = (rec.modelKey && this.levelsByModel.has(rec.modelKey)) ||
-          this.resolveModel(rec.modelKey)?.reasoning === false;
+        const resolved = this.resolveModel(rec.modelKey);
+        const levelsKnown = Boolean(
+          (rec.modelKey && (this.levelsByModel.has(rec.modelKey) || this.diskLevelsByModel.has(rec.modelKey))) ||
+            resolved?.reasoning === false ||
+            resolved?.thinkingLevelMap,
+        );
         if (!isPiThinkingLevel(val) || (levelsKnown && !this.levelsFor(rec.modelKey).includes(val))) {
           throw new AapError("invalid_argument", `Unsupported thinking level: ${String(val)}`);
         }

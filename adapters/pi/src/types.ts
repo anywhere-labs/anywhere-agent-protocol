@@ -49,6 +49,7 @@ export interface PiModel {
   provider: string;
   baseUrl?: string;
   reasoning?: boolean;
+  thinkingLevelMap?: Record<string, string | null | undefined>;
   input?: string[];
   contextWindow?: number;
   maxTokens?: number;
