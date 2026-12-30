@@ -676,4 +676,266 @@ describe("PiAgentAdapter", () => {
       rmSync(tmp, { recursive: true, force: true });
     }
   });
+
+  it("derives thinking levels from local models.json thinkingLevelMap, models-store.json, and modelOverrides without spawning a worker", async (t) => {
+    const tmp = mkdtempSync(path.join(os.tmpdir(), "pi-tmap-"));
+    const agentDir = path.join(tmp, "agent");
+    const repoDir = path.join(tmp, "repo");
+    mkdirSync(agentDir, { recursive: true });
+    mkdirSync(repoDir, { recursive: true });
+
+    writeFileSync(
+      path.join(agentDir, "settings.json"),
+      JSON.stringify({
+        defaultProvider: "custom",
+        defaultModel: "reasoner-max",
+        defaultThinkingLevel: "max",
+      }),
+    );
+    writeFileSync(
+      path.join(agentDir, "models-store.json"),
+      JSON.stringify({
+        "store-prov": {
+          models: [
+            {
+              id: "store-merged",
+              provider: "store-prov",
+              reasoning: true,
+              thinkingLevelMap: { minimal: "low", xhigh: "xhigh", max: "max" },
+            },
+            {
+              id: "store-replaced",
+              provider: "store-prov",
+              reasoning: true,
+              thinkingLevelMap: { xhigh: "xhigh", max: "max" },
+            },
+          ],
+        },
+      }),
+    );
+    writeFileSync(
+      path.join(agentDir, "models.json"),
+      JSON.stringify({
+        providers: {
+          custom: {
+            baseUrl: "https://example.invalid/v1",
+            api: "openai-completions",
+            models: [
+              {
+                id: "reasoner-max",
+                reasoning: true,
+                thinkingLevelMap: {
+                  off: null,
+                  minimal: "minimal",
+                  low: "low",
+                  medium: "medium",
+                  high: "high",
+                  xhigh: "xhigh",
+                  max: "max",
+                },
+              },
+              {
+                id: "reasoner-high-plus",
+                reasoning: true,
+                thinkingLevelMap: {
+                  off: null,
+                  minimal: null,
+                  low: null,
+                  medium: null,
+                  high: "high",
+                  xhigh: "xhigh",
+                  max: "max",
+                },
+              },
+              {
+                id: "reasoner-default-cap",
+                reasoning: true,
+              },
+              {
+                id: "non-reasoning",
+                reasoning: false,
+                thinkingLevelMap: { xhigh: "xhigh", max: "max" },
+              },
+            ],
+          },
+          "store-prov": {
+            models: [
+              // Replaces store-replaced without thinkingLevelMap: must NOT inherit stale xhigh/max from models-store.json
+              {
+                id: "store-replaced",
+                reasoning: true,
+              },
+            ],
+            modelOverrides: {
+              // Shallow-merges onto models-store.json: keeps xhigh, disables max
+              "store-merged": {
+                thinkingLevelMap: { max: null },
+              },
+            },
+          },
+        },
+      }),
+    );
+
+    // Create an on-disk session using a models-store.json model before connect() to test zero-process hydration
+    const storeSess = createEmptyPiSessionFile({ cwd: repoDir, agentDir });
+    appendFileSync(
+      storeSess.filePath,
+      [
+        { type: "model_change", id: "m1", parentId: null, timestamp: "2026-10-01T00:00:01.000Z", provider: "store-prov", modelId: "store-merged" },
+        { type: "thinking_level_change", id: "t1", parentId: "m1", timestamp: "2026-10-01T00:00:02.000Z", thinkingLevel: "xhigh" },
+      ]
+        .map((e) => JSON.stringify(e))
+        .join("\n") + "\n",
+      "utf8",
+    );
+
+    let spawned = 0;
+    const adapter = await PiAgentAdapter.connect({
+      agentDir,
+      defaultCwd: repoDir,
+      workerFactory: (req) => {
+        spawned++;
+        return new FakePiRpcTransport(req);
+      },
+    });
+    t.after(async () => {
+      await adapter.close();
+      rmSync(tmp, { recursive: true, force: true });
+    });
+
+    // 1. Default model with full thinkingLevelMap (off: null, xhigh/max enabled)
+    const ctxDefault = await adapter.inspectContext({ cwd: repoDir }, {});
+    const thinkingDefault = ctxDefault.selections.find((s) => s.id === "thinking");
+    assert.equal(spawned, 0, "must not spawn a Pi worker when local models.json is present");
+    assert.equal(thinkingDefault?.value, "max");
+    assert.deepEqual(
+      thinkingDefault?.options?.map((o) => o.value),
+      ["minimal", "low", "medium", "high", "xhigh", "max"],
+    );
+
+    // 2. Restricted range (high/xhigh/max only)
+    const ctxHighPlus = await adapter.inspectContext(
+      { cwd: repoDir, draft_selections: { model: "custom/reasoner-high-plus" } },
+      {},
+    );
+    assert.deepEqual(
+      ctxHighPlus.selections.find((s) => s.id === "thinking")?.options?.map((o) => o.value),
+      ["high", "xhigh", "max"],
+    );
+
+    // 3. Reasoning model without thinkingLevelMap preserves off..high default cap
+    const ctxCap = await adapter.inspectContext(
+      { cwd: repoDir, draft_selections: { model: "custom/reasoner-default-cap" } },
+      {},
+    );
+    assert.deepEqual(
+      ctxCap.selections.find((s) => s.id === "thinking")?.options?.map((o) => o.value),
+      ["off", "minimal", "low", "medium", "high"],
+    );
+
+    // 4. Non-reasoning model always stays ["off"] even if thinkingLevelMap is present
+    const ctxPlain = await adapter.inspectContext(
+      { cwd: repoDir, draft_selections: { model: "custom/non-reasoning" } },
+      {},
+    );
+    assert.deepEqual(
+      ctxPlain.selections.find((s) => s.id === "thinking")?.options?.map((o) => o.value),
+      ["off"],
+    );
+    assert.equal(ctxPlain.selections.find((s) => s.id === "thinking")?.disabled, true);
+
+    // 5. models.json full replacement clears stale models-store.json thinkingLevelMap
+    const ctxReplaced = await adapter.inspectContext(
+      { cwd: repoDir, draft_selections: { model: "store-prov/store-replaced" } },
+      {},
+    );
+    assert.deepEqual(
+      ctxReplaced.selections.find((s) => s.id === "thinking")?.options?.map((o) => o.value),
+      ["off", "minimal", "low", "medium", "high"],
+    );
+
+    // 6. models.json modelOverrides shallow-merges onto models-store.json thinkingLevelMap (zero-process disk session)
+    const hydratedStore = await adapter.getSession({ session_id: storeSess.sessionId }, {});
+    assert.deepEqual(
+      hydratedStore.session.selections.find((s) => s.id === "thinking")?.options?.map((o) => o.value),
+      ["off", "minimal", "low", "medium", "high", "xhigh"],
+    );
+    assert.equal(hydratedStore.session.selections.find((s) => s.id === "thinking")?.value, "xhigh");
+    await assert.rejects(
+      () => adapter.setSelections({ session_id: storeSess.sessionId, values: { thinking: "max" } }, {}),
+      /Unsupported thinking level/,
+    );
+
+    // 7. Session creation & setSelections enforce local thinkingLevelMap without spawning a worker
+    const created = await adapter.createSession({ cwd: repoDir, selections: { thinking: "xhigh" } }, {});
+    assert.equal(created.session.selections.find((s) => s.id === "thinking")?.value, "xhigh");
+    assert.deepEqual(
+      created.session.selections.find((s) => s.id === "thinking")?.options?.map((o) => o.value),
+      ["minimal", "low", "medium", "high", "xhigh", "max"],
+    );
+    await assert.rejects(
+      () => adapter.setSelections({ session_id: created.session.id, values: { thinking: "off" } }, {}),
+      /Unsupported thinking level/,
+    );
+    const updated = await adapter.setSelections({ session_id: created.session.id, values: { thinking: "max" } }, {});
+    assert.equal(updated.selections.find((s) => s.id === "thinking")?.value, "max");
+    assert.equal(spawned, 0);
+  });
+
+  it("derives xhigh/max for non-default models returned by RPC get_available_models thinkingLevelMap", async (t) => {
+    const tmp = mkdtempSync(path.join(os.tmpdir(), "pi-rpc-tmap-"));
+    const agentDir = path.join(tmp, "agent");
+    const repoDir = path.join(tmp, "repo");
+    mkdirSync(agentDir, { recursive: true });
+    mkdirSync(repoDir, { recursive: true });
+
+    const defaultModel = { ...TEXT_ONLY_MODEL, id: "default-basic", reasoning: true };
+    const extraModel = {
+      ...VISION_MODEL,
+      id: "extra-max",
+      reasoning: true,
+      thinkingLevelMap: { off: null, minimal: null, low: "low", medium: "medium", high: "high", xhigh: "xhigh", max: "max" },
+    };
+
+    let probes = 0;
+    const adapter = await PiAgentAdapter.connect({
+      agentDir,
+      defaultCwd: repoDir,
+      workerFactory: (req) => {
+        probes++;
+        const worker = new FakePiRpcTransport(req);
+        worker.model = defaultModel;
+        worker.thinkingLevel = "high";
+        worker.customCommandHandler = (type) => {
+          if (type === "get_available_models") return { models: [defaultModel, extraModel] };
+          if (type === "get_available_thinking_levels") return { levels: ["off", "low", "medium", "high"] };
+          return undefined;
+        };
+        return worker;
+      },
+    });
+    t.after(async () => {
+      await adapter.close();
+      rmSync(tmp, { recursive: true, force: true });
+    });
+
+    const baseline = await adapter.inspectContext({ cwd: repoDir }, {});
+    assert.equal(probes, 1);
+    assert.deepEqual(
+      baseline.selections.find((s) => s.id === "thinking")?.options?.map((o) => o.value),
+      ["off", "low", "medium", "high"],
+    );
+
+    const draftExtra = await adapter.inspectContext(
+      { cwd: repoDir, draft_selections: { model: `${extraModel.provider}/${extraModel.id}`, thinking: "max" } },
+      {},
+    );
+    assert.equal(probes, 1, "switching draft model must not spawn another worker");
+    assert.equal(draftExtra.selections.find((s) => s.id === "thinking")?.value, "max");
+    assert.deepEqual(
+      draftExtra.selections.find((s) => s.id === "thinking")?.options?.map((o) => o.value),
+      ["low", "medium", "high", "xhigh", "max"],
+    );
+  });
 });

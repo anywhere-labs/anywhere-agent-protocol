@@ -2,6 +2,8 @@
 
 ## 未发布
 
+- Pi 适配器读取本地 `models.json`、`models-store.json` 与 `modelOverrides`（以及 RPC `get_available_models`）中的 `thinkingLevelMap`，在未启动 Pi 进程前即可正确开放 `xhigh` / `max` 并排除已禁用思考档位。
+
 - Codex 分叉对话保留原有消息，子代理的审批和提问只发给所属对话，已跳过的问题不会在分叉中再次弹出。（[#29](https://github.com/anywhere-labs/anywhere-agent-protocol/pull/29)）
 
 - Claude Code 新对话会沿用本机和项目的模型与思考设置，同时更改多项设置时会先检查所有选项。回退对话需要至少保留一轮，无法回退时不会先改动文件。（[#27](https://github.com/anywhere-labs/anywhere-agent-protocol/pull/27)）
