@@ -134,6 +134,7 @@ export async function connectBridge(
 
 type Source = "desktop" | "managed";
 type Factory = () => Promise<CodexRpcLike | undefined> | CodexRpcLike | undefined;
+type RouterFactories = { desktop?: Factory; managed: Factory };
 interface Hooks {
   busy(id: string): boolean;
   lost?(id: string): void;
@@ -147,6 +148,18 @@ function threadId(params: unknown): string | undefined {
 
 function isRpcTimeoutError(err: unknown): boolean {
   return err instanceof AapError && (err.details as { reason?: unknown } | undefined)?.reason === "timeout";
+}
+
+function isThreadUnloadedError(err: unknown): boolean {
+  const msg = (err instanceof Error ? err.message : String(err)).toLowerCase();
+  if (msg.includes("no rollout found")) return false;
+  return (
+    msg.includes("thread not found") ||
+    msg.includes("thread not loaded") ||
+    msg.includes("session not found") ||
+    msg.includes("thread is closed") ||
+    msg.includes("thread closed")
+  );
 }
 
 function isDesktopTransportError(rpc: CodexRpcLike, err: unknown): boolean {
@@ -192,6 +205,7 @@ function raceWithAbort<T>(promise: Promise<T>, signal?: AbortSignal, label = "Co
  * read-only RPCs may fail over from a broken desktop channel to managed, and writes are never replayed. */
 export class DesktopRouter implements CodexRpcLike {
   isClosed = false;
+  readonly hasDesktop: boolean;
   private readonly listeners = new Set<NotificationHandler>();
   private readonly closes = new Set<(reason: string) => void>();
   private readonly desktopAttachListeners = new Set<() => void>();
@@ -202,6 +216,7 @@ export class DesktopRouter implements CodexRpcLike {
   private readonly following = new Map<string, Promise<unknown>>();
   private init: unknown;
   private pending = 0;
+  private pendingManagedRecycle = false;
   private idle?: NodeJS.Timeout;
   private readonly idleMs: number;
   private readonly desktopReadTimeoutMs: number;
@@ -214,10 +229,11 @@ export class DesktopRouter implements CodexRpcLike {
   private desktopReconnectTimer?: NodeJS.Timeout;
 
   constructor(
-    private factories: Record<Source, Factory>,
+    private factories: RouterFactories,
     private hooks: Hooks,
     idleOrOptions: number | DesktopRouterOptions = 60_000,
   ) {
+    this.hasDesktop = Boolean(factories.desktop);
     const opts: DesktopRouterOptions = typeof idleOrOptions === "number" ? { idleMs: idleOrOptions } : idleOrOptions;
     this.idleMs = opts.idleMs ?? 60_000;
     this.desktopReadTimeoutMs = opts.desktopReadTimeoutMs ?? DEFAULT_DESKTOP_READ_TIMEOUT_MS;
@@ -250,6 +266,91 @@ export class DesktopRouter implements CodexRpcLike {
   isOwned(id: string): boolean {
     return this.owners.has(id);
   }
+  ownerSource(id: string): Source | undefined {
+    const owner = this.owners.get(id);
+    if (!owner) return undefined;
+    if (owner === this.connections.get("desktop")) return "desktop";
+    if (owner === this.connections.get("managed")) return "managed";
+    return undefined;
+  }
+  releaseOwner(id: string): void {
+    this.owners.delete(id);
+  }
+  setPendingManagedRecycle(pending: boolean): void {
+    this.pendingManagedRecycle = pending;
+    if (pending && this.idleMs > 0) this.releaseLater();
+  }
+  hasBusyManagedWork(excludeThreadId?: string): boolean {
+    const managed = this.connections.get("managed");
+    if (!managed || managed.isClosed) return false;
+    if (this.pending > 0) return true;
+    for (const [id, owner] of this.owners) {
+      if (owner === managed && id !== excludeThreadId && this.hooks.busy(id)) {
+        return true;
+      }
+    }
+    return false;
+  }
+  async isThreadLoadedOnManaged(id: string, timeoutMs = 2_000): Promise<boolean> {
+    if (this.isClosed || !id) return false;
+    const managed = this.connections.get("managed");
+    if (!managed || managed.isClosed) return false;
+    let cursor: string | undefined;
+    let pages = 0;
+    do {
+      if (this.isClosed || managed.isClosed) return false;
+      let page: { data?: string[]; nextCursor?: string };
+      try {
+        page = await managed.request("thread/loaded/list", { cursor }, { timeoutMs });
+      } catch {
+        return false;
+      }
+      if (Array.isArray(page?.data) && page.data.includes(id)) return true;
+      const next = page?.nextCursor;
+      if (!next || next === cursor) break;
+      cursor = next;
+      pages += 1;
+    } while (cursor && pages < MAX_LOADED_LIST_PAGES);
+    return false;
+  }
+  async releaseManagedIfIdle(opts?: {
+    excludeThreadId?: string;
+    waitForExitMs?: number;
+  }): Promise<"released" | "busy" | "not_running"> {
+    const managed = this.connections.get("managed");
+    if (!managed || managed.isClosed) {
+      this.pendingManagedRecycle = false;
+      return "not_running";
+    }
+    if (this.pending > 0) {
+      return "busy";
+    }
+    for (const [id, owner] of this.owners) {
+      if (owner === managed && id !== opts?.excludeThreadId && this.hooks.busy(id)) {
+        return "busy";
+      }
+    }
+    clearTimeout(this.idle);
+    this.idle = undefined;
+    this.pendingManagedRecycle = false;
+    this.connections.delete("managed");
+    const lostIds: string[] = [];
+    for (const [id, owner] of [...this.owners]) {
+      if (owner !== managed) continue;
+      this.owners.delete(id);
+      lostIds.push(id);
+    }
+    if (!this.isClosed) {
+      for (const id of lostIds) {
+        this.hooks.lost?.(id);
+      }
+    }
+    managed.close();
+    if (opts?.waitForExitMs && opts.waitForExitMs > 0 && managed.waitForExit) {
+      await managed.waitForExit(opts.waitForExitMs);
+    }
+    return "released";
+  }
   isDesktopConnected(): boolean {
     const rpc = this.connections.get("desktop");
     return Boolean(rpc && !rpc.isClosed);
@@ -274,6 +375,7 @@ export class DesktopRouter implements CodexRpcLike {
    * one watcher is active, so Codex Desktop-originated events and AA -> Desktop routing stay live.
    */
   watchDesktop(): () => void {
+    if (!this.hasDesktop) return () => {};
     this.desktopWatchers += 1;
     if (this.desktopWatchers === 1 && !this.isClosed) {
       this.desktopReconnectAttempt = 0;
@@ -363,20 +465,25 @@ export class DesktopRouter implements CodexRpcLike {
       this.idle = undefined;
       const rpc = this.connections.get("managed");
       if (!rpc) return;
-      if (this.pending || [...this.owners].some(([id, owner]) => owner === rpc && this.hooks.busy(id))) {
+      const managedOwners = [...this.owners].filter(([, owner]) => owner === rpc);
+      if (managedOwners.length === 0 && !this.pendingManagedRecycle) return;
+      if (this.pending || managedOwners.some(([id]) => this.hooks.busy(id))) {
         this.releaseLater();
         return;
       }
+      this.pendingManagedRecycle = false;
       rpc.close();
     }, this.idleMs);
     this.idle.unref();
   }
 
   private async open(source: Source) {
-    if (source === "desktop" && Date.now() < this.desktopCooldownUntil) {
+    if (source === "desktop" && (!this.hasDesktop || Date.now() < this.desktopCooldownUntil)) {
       return undefined;
     }
-    const rpc = await this.factories[source]();
+    const factory = this.factories[source];
+    if (!factory) return;
+    const rpc = await factory();
     if (!rpc) return;
     if (this.isClosed) {
       rpc.close();
@@ -446,6 +553,7 @@ export class DesktopRouter implements CodexRpcLike {
   }
 
   private get(source: Source): Promise<CodexRpcLike | undefined> {
+    if (source === "desktop" && !this.hasDesktop) return Promise.resolve(undefined);
     const live = this.connections.get(source);
     if (live && !live.isClosed) return Promise.resolve(live);
     if (source === "desktop" && Date.now() < this.desktopCooldownUntil) {
@@ -465,7 +573,7 @@ export class DesktopRouter implements CodexRpcLike {
 
   /** Subscribe only to a thread the desktop already loaded. Browsing disk history must not take a lock. */
   async follow(id: string, opts?: { signal?: AbortSignal; timeoutMs?: number }): Promise<any> {
-    if (this.isClosed) return;
+    if (!this.hasDesktop || this.isClosed) return;
     if (opts?.signal?.aborted) return;
     const current = this.following.get(id);
     if (current) {
@@ -600,6 +708,22 @@ export class DesktopRouter implements CodexRpcLike {
         throw new AapError("cancelled", `Codex RPC "${method}" was cancelled`, { retryable: true });
       }
       const owner = id ? this.owners.get(id) : undefined;
+      if (method === "thread/unsubscribe" && id) {
+        if (!owner || owner.isClosed) {
+          if (owner && this.owners.get(id) === owner) this.owners.delete(id);
+          return { status: "notLoaded" } as T;
+        }
+        try {
+          const result = await owner.request<T>(method, params, options);
+          if (this.owners.get(id) === owner) this.owners.delete(id);
+          return result;
+        } catch (err) {
+          if (isThreadUnloadedError(err) && this.owners.get(id) === owner) {
+            this.owners.delete(id);
+          }
+          throw err;
+        }
+      }
       const rpc = owner || (await this.get("desktop")) || (await this.get("managed"));
       if (!rpc || this.isClosed) throw new AapError("internal", "No Codex server available");
       if (method === "initialize") return {} as T;

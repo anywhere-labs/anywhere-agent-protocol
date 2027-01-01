@@ -132,6 +132,8 @@ export interface CodexExternalSyncOptions {
   pollMs?: number;
 }
 
+export const DEFAULT_THREAD_IDLE_MS = 15_000;
+
 export interface CodexAdapterOptions {
   /** Hosts opt in to one extra model sample for new unnamed sessions. Rechecked before applying the result. */
   shouldAutoTitle?: (sessionId: ID) => boolean;
@@ -146,6 +148,8 @@ export interface CodexAdapterOptions {
   codexArgs?: string[];
   /** Opt in to loopback desktop routing. */
   desktop?: CodexDesktopOptions;
+  /** Idle duration in ms before releasing a managed thread's writer lock via `thread/unsubscribe`; defaults to `15_000`; `0` disables automatic per-thread idle release. */
+  threadIdleMs?: number;
   /** Configure real-time discovery of externally created threads while `watchSessions` is active. */
   externalSync?: CodexExternalSyncOptions;
   env?: NodeJS.ProcessEnv;
@@ -206,6 +210,8 @@ interface SessionState {
   /** True when another Codex process holds this thread's exclusive writer lock (read-only fallback via `thread/read`). */
   lockedByOtherWriter: boolean;
   resuming: Promise<ThreadResumeResult | null> | null;
+  idleReleaseTimer?: NodeJS.Timeout;
+  unsubscribing: Promise<void> | null;
   syncing: Promise<{ unlocked: boolean; changed: boolean }> | null;
   hydration: Promise<void> | null;
   /** Opaque `thread/turns/list` cursor pointing to older unloaded turns before `oldestLoadedSeq`, or `null` when complete. */
@@ -512,6 +518,12 @@ export class CodexAdapter implements AapHandler {
     response?: CreateSessionResponse;
   }>();
   protected closed = false;
+  private readonly threadIdleMs: number;
+  private unsubscribeUnsupported = false;
+  private unsubscribeKeepsThreadLoaded = false;
+  private pendingManagedRecycle = false;
+  private managedRecycling: Promise<void> | null = null;
+  private pendingRecycleRetryTimer?: NodeJS.Timeout;
   private sessionWatchCount = 0;
   private stopDesktopWatch: (() => void) | null = null;
   private externalFsWatcher: FSWatcher | null = null;
@@ -525,6 +537,11 @@ export class CodexAdapter implements AapHandler {
     this.agentId = options.agentId ?? "codex";
     this.agentTitle = options.agentTitle ?? "Codex";
     this.defaultCwd = canonicalCwd(options.defaultCwd ?? process.cwd());
+    const rawThreadIdleMs = options.threadIdleMs ?? DEFAULT_THREAD_IDLE_MS;
+    this.threadIdleMs =
+      typeof rawThreadIdleMs === "number" && Number.isFinite(rawThreadIdleMs) && rawThreadIdleMs >= 0
+        ? rawThreadIdleMs
+        : DEFAULT_THREAD_IDLE_MS;
     const bridgeInstance = randomUUID();
     const spawnManaged = () => new CodexRpc({
         executable: options.codexExecutable,
@@ -534,16 +551,20 @@ export class CodexAdapter implements AapHandler {
         onStderr: options.onStderr,
       });
     const desktop = options.desktop;
-    this.rpc = options.rpc ?? (desktop ? new DesktopRouter({
-      desktop: async () => {
-        const endpoint = await desktop.endpoint();
-        return endpoint && connectBridge(endpoint, { instance: bridgeInstance });
-      },
+    this.rpc = options.rpc ?? new DesktopRouter({
+      ...(desktop
+        ? {
+            desktop: async () => {
+              const endpoint = await desktop.endpoint();
+              return endpoint && connectBridge(endpoint, { instance: bridgeInstance });
+            },
+          }
+        : {}),
       managed: spawnManaged,
     }, {
       locked: isThreadLockedError,
       busy: id => this.threadBusy(id),
-    }, desktop.idleMs) : spawnManaged());
+    }, desktop ? (desktop.idleMs ?? 60_000) : 0);
     this.children = new Children(this.rpc, this.engine, (raw, prev) => this.materializeRawTurns(raw, true, prev),
       (raw, seq, done) => this.mapHistoryItem(raw, seq, done),
       (parent, thread, removed) => this.cancelPending(parent, removed ? "thread" : "turn", thread),
@@ -563,12 +584,14 @@ export class CodexAdapter implements AapHandler {
         this.children.invalidate(id);
         const st = this.stateByThread(id);
         if (!st) return;
+        this.clearIdleRelease(st);
         st.resumed = false;
         st.early = undefined;
         st.goalChecked = false;
         st.goal = undefined;
         st.features.queueVersion++;
         st.features.queue = undefined;
+        st.features.queuedInput.clear();
         st.features.terminals = undefined;
         st.features.loaded = undefined;
         this.cancelPending(st.id);
@@ -583,13 +606,18 @@ export class CodexAdapter implements AapHandler {
             st.pendingCompactTokensBefore = undefined;
             this.syncHeader(st);
           }
+        } else if (this.engine.hasSession(st.id)) {
+          this.syncHeader(st);
         }
       });
     }
     this.rpc.setServerRequestHandler(this.handleServerRequest.bind(this));
     this.rpc.onNotification(this.onNotification);
     this.rpc.onClose((reason) => {
-      for (const st of this.states.values()) st.resumed = false;
+      for (const st of this.states.values()) {
+        this.clearIdleRelease(st);
+        st.resumed = false;
+      }
       this.cancelPending();
       this.syncAgentDescriptor(reason);
       if (this.closed) return;
@@ -626,6 +654,8 @@ export class CodexAdapter implements AapHandler {
     this.texts.clear();
     this.toolOutputs.clear();
     this.closed = true;
+    this.clearPendingManagedRecycle();
+    for (const st of this.states.values()) this.clearIdleRelease(st);
     this.stopExternalSessionSync();
     this.rpc.close();
   }
@@ -824,6 +854,7 @@ export class CodexAdapter implements AapHandler {
 
   /** A non-blocking RPC remains answerable until Codex resolves it or the thread closes. */
   protected cancelPending(sessionId?: ID, scope: "turn" | "thread" = "thread", threadId?: string): void {
+    const affected = new Set<ID>();
     for (const [id, p] of [...this.pending.entries()]) {
       if (sessionId !== undefined && p.sessionId !== sessionId) continue;
       if (threadId && threadId !== p.params.threadId) continue;
@@ -835,7 +866,12 @@ export class CodexAdapter implements AapHandler {
         // Already closed.
       }
       this.pending.delete(id);
+      affected.add(p.sessionId);
       p.resolve(this.cancelResult(p.method));
+    }
+    for (const sid of affected) {
+      const st = this.states.get(sid);
+      if (st && !this.closed && !this.hasActiveWork(st)) this.scheduleIdleRelease(st);
     }
   }
 
@@ -967,8 +1003,10 @@ export class CodexAdapter implements AapHandler {
         }
       }
       this.flush();
+      this.clearIdleRelease(st);
       this.pending.set(id, { sessionId: st.id, requestId, method, params: p, resolve });
       this.engine.putInteraction(st.id, interaction);
+      if (this.engine.hasSession(st.id)) this.syncHeader(st);
     });
   };
 
@@ -1040,6 +1078,8 @@ export class CodexAdapter implements AapHandler {
     this.engine.closeInteraction(st.id, params.interaction_id);
     this.pending.delete(params.interaction_id);
     pending.resolve(result);
+    if (this.engine.hasSession(st.id)) this.syncHeader(st);
+    if (!this.hasActiveWork(st)) this.scheduleIdleRelease(st);
     return { resolved: true };
   }
 
@@ -1053,12 +1093,303 @@ export class CodexAdapter implements AapHandler {
     const child = this.children.find(id);
     if (child && (child.active || child.reading)) return true;
     const st = this.stateByThread(id);
+    if (st && this.children.hasActiveForParent(st.id)) return true;
     for (const request of this.pending.values()) {
       if (request.params.threadId === id || request.sessionId === st?.id) return true;
     }
     return Boolean(st && (st.turn || st.startingTurn || st.resuming || st.compacting ||
       st.autoTitle === "sampling" || !this.engine.hasSession(st.id) || !this.engine.getTurns(st.id).length ||
       this.engine.getQueued(st.id).length));
+  }
+
+  private isDesktopOwned(threadId: string): boolean {
+    return Boolean(threadId && this.rpc instanceof DesktopRouter && this.rpc.ownerSource(threadId) === "desktop");
+  }
+
+  private hasPendingForSession(st: SessionState): boolean {
+    for (const req of this.pending.values()) {
+      if ((st.threadId && req.params.threadId === st.threadId) || req.sessionId === st.id) return true;
+    }
+    return false;
+  }
+
+  private isReleaseBlocked(st: SessionState): boolean {
+    return Boolean(
+      st.turn ||
+      st.compacting ||
+      st.startingTurn ||
+      st.reverting ||
+      this.hasPendingForSession(st) ||
+      this.children.hasActiveForParent(st.id) ||
+      this.engine.getQueued(st.id).length > 0 ||
+      st.features.queuedInput.size > 0,
+    );
+  }
+
+  private hasActiveWork(st: SessionState): boolean {
+    return Boolean(
+      st.turn ||
+      st.startingTurn ||
+      st.resuming ||
+      st.compacting ||
+      st.reverting ||
+      st.autoTitle === "sampling" ||
+      this.hasPendingForSession(st) ||
+      this.children.hasActiveForParent(st.id) ||
+      this.engine.getQueued(st.id).length > 0 ||
+      st.features.queuedInput.size > 0 ||
+      Boolean(st.features.terminals?.length) ||
+      st.goal?.status === "active",
+    );
+  }
+
+  private canRecycleManaged(): boolean {
+    return this.rpc instanceof DesktopRouter;
+  }
+
+  private hasOtherBusyManagedSession(excludeSessionId?: ID): boolean {
+    for (const s of this.states.values()) {
+      if (excludeSessionId !== undefined && s.id === excludeSessionId) continue;
+      if (!s.exists || !s.resumed || s.lockedByOtherWriter) continue;
+      if (this.isDesktopOwned(s.threadId)) continue;
+      if (this.hasActiveWork(s) || !this.engine.hasSession(s.id) || this.engine.getTurns(s.id).length === 0) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private clearManagedThreadState(st: SessionState): void {
+    this.clearIdleRelease(st);
+    st.resumed = false;
+    st.early = undefined;
+    st.goalChecked = false;
+    st.goal = undefined;
+    st.features.queueVersion++;
+    st.features.queue = undefined;
+    st.features.queuedInput.clear();
+    st.features.terminals = undefined;
+    st.features.loaded = undefined;
+    if (!this.closed && this.states.get(st.id) === st && this.engine.hasSession(st.id)) {
+      this.syncHeader(st);
+    }
+  }
+
+  private clearAllManagedThreadStates(): void {
+    for (const s of this.states.values()) {
+      if (!s.resumed || this.isDesktopOwned(s.threadId)) continue;
+      this.clearManagedThreadState(s);
+    }
+  }
+
+  private clearPendingManagedRecycle(): void {
+    this.pendingManagedRecycle = false;
+    if (this.pendingRecycleRetryTimer) {
+      clearTimeout(this.pendingRecycleRetryTimer);
+      this.pendingRecycleRetryTimer = undefined;
+    }
+    if (this.rpc instanceof DesktopRouter) {
+      this.rpc.setPendingManagedRecycle(false);
+    }
+  }
+
+  private async tryPendingManagedRecycle(): Promise<void> {
+    if (this.closed || !this.pendingManagedRecycle || !(this.rpc instanceof DesktopRouter)) return;
+    if (this.managedRecycling) return this.managedRecycling;
+    if (this.hasOtherBusyManagedSession()) return;
+    const router = this.rpc;
+    const task = (async () => {
+      if (this.closed || !this.pendingManagedRecycle || this.hasOtherBusyManagedSession()) return;
+      const result = await router.releaseManagedIfIdle({ waitForExitMs: 1_500 });
+      if (result === "busy") {
+        if (
+          !this.closed &&
+          this.pendingManagedRecycle &&
+          !this.hasOtherBusyManagedSession() &&
+          !this.pendingRecycleRetryTimer
+        ) {
+          this.pendingRecycleRetryTimer = setTimeout(() => {
+            this.pendingRecycleRetryTimer = undefined;
+            void this.tryPendingManagedRecycle();
+          }, 200);
+          this.pendingRecycleRetryTimer.unref?.();
+        }
+        return;
+      }
+      this.clearPendingManagedRecycle();
+      this.clearAllManagedThreadStates();
+    })();
+    this.managedRecycling = task;
+    try {
+      await task;
+    } finally {
+      if (this.managedRecycling === task) this.managedRecycling = null;
+    }
+  }
+
+  private canIdleReleaseThread(st: SessionState): boolean {
+    return (
+      !this.closed &&
+      (!this.unsubscribeUnsupported || this.canRecycleManaged()) &&
+      st.exists &&
+      Boolean(st.threadId) &&
+      st.resumed &&
+      !st.lockedByOtherWriter &&
+      !this.isDesktopOwned(st.threadId) &&
+      this.engine.hasSession(st.id) &&
+      this.engine.getTurns(st.id).length > 0 &&
+      !this.hasActiveWork(st)
+    );
+  }
+
+  protected clearIdleRelease(st: SessionState): void {
+    if (st.idleReleaseTimer) {
+      clearTimeout(st.idleReleaseTimer);
+      st.idleReleaseTimer = undefined;
+    }
+  }
+
+  protected scheduleIdleRelease(st: SessionState): void {
+    this.clearIdleRelease(st);
+    if (this.pendingManagedRecycle && !this.closed && !this.hasOtherBusyManagedSession()) {
+      void this.tryPendingManagedRecycle();
+    }
+    if (
+      this.closed ||
+      !this.threadIdleMs ||
+      (this.unsubscribeUnsupported && !this.canRecycleManaged()) ||
+      !st.exists ||
+      !st.threadId ||
+      !st.resumed ||
+      st.lockedByOtherWriter ||
+      this.isDesktopOwned(st.threadId)
+    ) {
+      return;
+    }
+    st.idleReleaseTimer = setTimeout(() => {
+      st.idleReleaseTimer = undefined;
+      if (this.states.get(st.id) !== st) return;
+      if (!this.canIdleReleaseThread(st)) return;
+      void this.releaseThread(st, { reason: "idle" });
+    }, this.threadIdleMs);
+    st.idleReleaseTimer.unref?.();
+  }
+
+  protected async releaseThread(st: SessionState, opts: { reason: "idle" | "manual" }): Promise<boolean> {
+    this.clearIdleRelease(st);
+    if (st.unsubscribing) {
+      await st.unsubscribing;
+      return false;
+    }
+    if (this.managedRecycling) {
+      await this.managedRecycling;
+      if (!st.resumed) return false;
+    }
+    const router = this.rpc instanceof DesktopRouter ? this.rpc : null;
+    if (this.unsubscribeUnsupported && !router) {
+      if (opts.reason === "manual") {
+        throw new AapError("unsupported_capability", "This Codex version does not support releasing a conversation");
+      }
+      return false;
+    }
+    if (!st.exists || !st.threadId || !st.resumed || st.lockedByOtherWriter || this.isDesktopOwned(st.threadId)) {
+      return false;
+    }
+    if (opts.reason === "idle" && !this.canIdleReleaseThread(st)) {
+      return false;
+    }
+    const threadId = st.threadId;
+    const run = (async (): Promise<boolean> => {
+      if (router && (this.unsubscribeUnsupported || this.unsubscribeKeepsThreadLoaded)) {
+        if (router.hasBusyManagedWork(threadId) || this.hasOtherBusyManagedSession(st.id)) {
+          this.pendingManagedRecycle = true;
+          router.setPendingManagedRecycle(true);
+          if (opts.reason === "manual") {
+            throw new AapError(
+              "busy",
+              "Another Codex conversation is currently running; this conversation will release once it finishes",
+            );
+          }
+          return false;
+        }
+      }
+
+      let unsubUnsupported = this.unsubscribeUnsupported;
+      if (!unsubUnsupported) {
+        try {
+          await this.rpc.request("thread/unsubscribe", { threadId });
+        } catch (err) {
+          if (isMethodUnsupportedError(err)) {
+            this.unsubscribeUnsupported = true;
+            unsubUnsupported = true;
+            if (!router) {
+              if (!this.closed && this.states.get(st.id) === st && this.engine.hasSession(st.id)) {
+                this.syncHeader(st);
+              }
+              if (opts.reason === "manual") {
+                throw new AapError("unsupported_capability", "This Codex version does not support releasing a conversation");
+              }
+              return false;
+            }
+          } else if (!isThreadUnloadedError(err)) {
+            if (opts.reason === "manual") throw err;
+            return false;
+          }
+        }
+      }
+
+      if (router) {
+        const stillLoaded = unsubUnsupported || (await router.isThreadLoadedOnManaged(threadId));
+        if (stillLoaded) {
+          if (!unsubUnsupported) this.unsubscribeKeepsThreadLoaded = true;
+          if (this.hasOtherBusyManagedSession(st.id)) {
+            this.pendingManagedRecycle = true;
+            router.setPendingManagedRecycle(true);
+            if (opts.reason === "manual") {
+              throw new AapError(
+                "busy",
+                "Another Codex conversation is currently running; this conversation will release once it finishes",
+              );
+            }
+            return false;
+          }
+          const recycle = await router.releaseManagedIfIdle({
+            excludeThreadId: threadId,
+            waitForExitMs: opts.reason === "manual" ? 2_500 : 1_500,
+          });
+          if (recycle === "busy") {
+            this.pendingManagedRecycle = true;
+            router.setPendingManagedRecycle(true);
+            if (opts.reason === "manual") {
+              throw new AapError(
+                "busy",
+                "Another Codex conversation is currently running; this conversation will release once it finishes",
+              );
+            }
+            return false;
+          }
+          this.clearPendingManagedRecycle();
+          this.clearAllManagedThreadStates();
+          return true;
+        }
+      }
+
+      this.clearManagedThreadState(st);
+      if (router) {
+        router.releaseOwner(threadId);
+      }
+      return true;
+    })();
+    const guard = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    st.unsubscribing = guard;
+    try {
+      return await run;
+    } finally {
+      if (st.unsubscribing === guard) st.unsubscribing = null;
+    }
   }
 
   protected stateByThread(threadId: unknown): SessionState | undefined {
@@ -1132,16 +1463,24 @@ export class CodexAdapter implements AapHandler {
     if (method === "mcpServer/elicitation/complete" || method === "elicitation/complete") {
       const elicId = typeof p.elicitationId === "string" ? p.elicitationId : undefined;
       if (!elicId) return;
+      const affected = new Set<ID>();
       for (const [id, pending] of [...this.pending.entries()]) {
         if (pending.method !== "mcpServer/elicitation/request") continue;
         if (pending.params.elicitationId !== elicId) continue;
         this.pending.delete(id);
+        affected.add(pending.sessionId);
         try {
           this.engine.closeInteraction(pending.sessionId, id);
         } catch {
           // Already closed.
         }
         pending.resolve({ action: "accept", content: null, _meta: null });
+      }
+      for (const sid of affected) {
+        const affectedSt = this.states.get(sid);
+        if (!affectedSt) continue;
+        if (this.engine.hasSession(affectedSt.id)) this.syncHeader(affectedSt);
+        if (!this.hasActiveWork(affectedSt)) this.scheduleIdleRelease(affectedSt);
       }
       return;
     }
@@ -1160,12 +1499,20 @@ export class CodexAdapter implements AapHandler {
     const tid = p.threadId ?? p.turn?.threadId;
     const child = this.children.find(tid);
     if (child && method !== "serverRequest/resolved") {
+      const statusType = method === "thread/status/changed" ? (p.status?.type ?? p.status) : undefined;
       if (method === "thread/closed" || (method === "turn/completed" && child.active === p.turn?.id) ||
-          (method === "thread/status/changed" && (p.status?.type ?? p.status) === "notLoaded")) {
+          statusType === "notLoaded") {
         this.cancelPending(child.parent, method === "thread/closed" ? "thread" : "turn", tid);
       }
       if (method === "thread/closed") this.children.invalidate(tid);
       else this.children.changed(child, method, p);
+      if (method === "thread/closed" || method === "turn/completed" || (method === "thread/status/changed" && inactive(statusType))) {
+        const parentSt = this.states.get(child.parent);
+        if (parentSt) {
+          if (this.engine.hasSession(parentSt.id)) this.syncHeader(parentSt);
+          this.scheduleIdleRelease(parentSt);
+        }
+      }
       return;
     }
     const st = this.stateByThread(child?.parent ?? tid);
@@ -1212,11 +1559,20 @@ export class CodexAdapter implements AapHandler {
           this.pending.delete(id);
           request.resolve(REQUEST_RESOLVED);
           this.engine.closeInteraction(st.id, id);
+          if (this.engine.hasSession(st.id)) this.syncHeader(st);
+          if (!this.hasActiveWork(st)) this.scheduleIdleRelease(st);
           break;
         }
         return;
       case "thread/queue/changed":
-        if (st.resumed) void st.features.refreshQueue(st.threadId).then(() => this.syncHeader(st)).catch(() => undefined);
+        if (st.resumed) {
+          void st.features.refreshQueue(st.threadId).then(() => {
+            this.syncHeader(st);
+            if (!this.engine.getQueued(st.id).length && st.features.queuedInput.size === 0) {
+              this.scheduleIdleRelease(st);
+            }
+          }).catch(() => undefined);
+        }
         return;
       case "turn/diff/updated":
         if (typeof p.diff === "string") this.engine.upsertDocumentSlot(st.id, {
@@ -1284,11 +1640,13 @@ export class CodexAdapter implements AapHandler {
         st.goal = p.goal ?? null;
         st.goalChecked = true;
         this.syncHeader(st);
+        if (st.goal?.status !== "active") this.scheduleIdleRelease(st);
         return;
       case "thread/reverted":
         if (!st.reverting && !st.turn) void this.syncThreadState(st, { forceEmit: true }).catch(() => { st.hydration = null; });
         return;
       case "thread/closed":
+        this.clearIdleRelease(st);
         st.goalChecked = false;
         st.goal = undefined;
         st.resumed = false;
@@ -1304,15 +1662,20 @@ export class CodexAdapter implements AapHandler {
           st.compacting = false;
           st.pendingCompactTokensBefore = undefined;
           this.syncHeader(st);
+        } else if (this.engine.hasSession(st.id)) {
+          this.syncHeader(st);
         }
         return;
       case "thread/compacted":
         this.onThreadCompacted(st, typeof p.turnId === "string" && p.turnId ? p.turnId : undefined);
         return;
       case "thread/archived":
+        this.clearIdleRelease(st);
         this.cancelPending(st.id);
+        this.clearIdleRelease(st);
         this.states.delete(st.id);
         this.engine.deleteSession(st.id);
+        if (this.pendingManagedRecycle) void this.tryPendingManagedRecycle();
         return;
       case "thread/unarchived":
         this.scheduleExternalRefresh();
@@ -1320,7 +1683,9 @@ export class CodexAdapter implements AapHandler {
       case "thread/status/changed": {
         const statusType = typeof p.status === "object" && p.status !== null ? p.status.type : p.status;
         const owned = !(this.rpc instanceof DesktopRouter) || this.rpc.isOwned(st.threadId);
+        const wasResumed = st.resumed;
         if (statusType === "notLoaded") {
+          this.clearIdleRelease(st);
           st.resumed = false;
         } else if (owned && (statusType === "idle" || statusType === "active")) {
           st.resumed = true;
@@ -1338,6 +1703,10 @@ export class CodexAdapter implements AapHandler {
         }
         if (inactive(statusType) && !st.startingTurn && st.turn) {
           this.finishTurn(st, st.turn.interrupted || statusType === "notLoaded" ? "interrupted" : "completed");
+        } else if (statusType === "idle" && owned && !st.turn) {
+          this.scheduleIdleRelease(st);
+        } else if (statusType === "notLoaded" && wasResumed && !st.turn && !st.compacting && this.engine.hasSession(st.id)) {
+          this.syncHeader(st);
         }
         return;
       }
@@ -1356,6 +1725,7 @@ export class CodexAdapter implements AapHandler {
             st.compacting = false;
             st.pendingCompactTokensBefore = undefined;
             this.syncHeader(st);
+            this.scheduleIdleRelease(st);
           }
         }
         return;
@@ -1475,6 +1845,7 @@ export class CodexAdapter implements AapHandler {
     st.compacting = false;
     st.pendingCompactTokensBefore = undefined;
     this.syncHeader(st, { status: "idle" });
+    this.scheduleIdleRelease(st);
   }
 
   protected onTurnCompleted(st: SessionState, turn: any): void {
@@ -1523,7 +1894,7 @@ export class CodexAdapter implements AapHandler {
     switch (item.type) {
       case "userMessage": {
         const client = item.clientId ?? item.clientUserMessageId;
-        if (!this.replay && ((!(this.rpc instanceof DesktopRouter) && !st.features.queue) ||
+        if (!this.replay && ((!(this.rpc instanceof DesktopRouter && this.rpc.hasDesktop) && !st.features.queue) ||
             (client && (st.steering?.has(client) || this.engine.getTurn(st.id, turn)?.items.some(
               it => it.type === "user" && it.client_msg_id === client && it.id !== id))))) return;
         const message = userMessage(item, seq);
@@ -1760,6 +2131,7 @@ export class CodexAdapter implements AapHandler {
       resumed,
       lockedByOtherWriter,
       resuming: null,
+      unsubscribing: null,
       syncing: null,
       hydration: null,
       olderCursor: null,
@@ -1774,6 +2146,7 @@ export class CodexAdapter implements AapHandler {
   }
 
   protected markLocked(st: SessionState): void {
+    this.clearIdleRelease(st);
     st.resumed = false;
     if (!st.lockedByOtherWriter) {
       st.lockedByOtherWriter = true;
@@ -1866,7 +2239,15 @@ export class CodexAdapter implements AapHandler {
     } = {},
   ): Promise<ThreadResumeResult | null> {
     if (!st.exists || !st.threadId) return null;
-    if (st.resumed && !opts.force) return null;
+    this.clearIdleRelease(st);
+    if (st.unsubscribing) {
+      await (opts.signal ? raceAbort(st.unsubscribing, opts.signal, "Codex thread release") : st.unsubscribing);
+    }
+    if (this.managedRecycling) {
+      await (opts.signal ? raceAbort(this.managedRecycling, opts.signal, "Codex server recycle") : this.managedRecycling);
+    }
+    const needsResume = !st.resumed || (this.rpc instanceof DesktopRouter && !this.rpc.isOwned(st.threadId));
+    if (!needsResume && !opts.force) return null;
     if (st.resuming) {
       const pending = await st.resuming;
       if (st.resumed && !opts.force) return pending;
@@ -1905,6 +2286,8 @@ export class CodexAdapter implements AapHandler {
         st.resumed = true;
         st.lockedByOtherWriter = false;
         this.applyResumeMeta(st, res);
+        this.scheduleIdleRelease(st);
+        if (this.engine.hasSession(st.id)) this.syncHeader(st);
         return res;
       } catch (err) {
         if (isMethodUnsupportedError(err)) return null;
@@ -1930,8 +2313,11 @@ export class CodexAdapter implements AapHandler {
     opts: { eager?: boolean } = {},
   ): Promise<T> {
     const eager = opts.eager ?? true;
+    this.clearIdleRelease(st);
+    if (st.unsubscribing) await st.unsubscribing;
+    if (this.managedRecycling) await this.managedRecycling;
     try {
-      if (eager && st.exists && !st.resumed) {
+      if (eager && st.exists && (!st.resumed || (this.rpc instanceof DesktopRouter && !this.rpc.isOwned(st.threadId)))) {
         await this.ensureResumed(st, { excludeTurns: true });
       }
       return await fn();
@@ -2071,6 +2457,23 @@ export class CodexAdapter implements AapHandler {
       kind: "button",
       ...(disabledReason ? { disabled: true, disabled_reason: disabledReason } : {}),
     });
+    if (
+      st.exists &&
+      st.resumed &&
+      !st.lockedByOtherWriter &&
+      !this.isDesktopOwned(st.threadId) &&
+      (!this.unsubscribeUnsupported || this.canRecycleManaged()) &&
+      this.engine.hasSession(st.id) &&
+      this.engine.getTurns(st.id).length > 0
+    ) {
+      actions.push({
+        id: "release",
+        label: "Release conversation",
+        description: "Release this conversation so it can be continued in another Codex client",
+        kind: "button",
+        ...(this.isReleaseBlocked(st) ? { disabled: true, disabled_reason: "turn_running" } : {}),
+      });
+    }
     if (st.resumed && !st.lockedByOtherWriter && !st.providerUnavailable) actions.push(...st.features.queueActions());
     if (st.resumed && st.features.backgroundTerminals && !st.lockedByOtherWriter && !st.providerUnavailable) {
       actions.push({ id: "terminals", kind: "button", label: "Show background terminals" });
@@ -2285,7 +2688,7 @@ export class CodexAdapter implements AapHandler {
   private startExternalSessionSync(): () => void {
     this.sessionWatchCount += 1;
     if (this.sessionWatchCount === 1 && !this.closed) {
-      if (this.rpc instanceof DesktopRouter) {
+      if (this.rpc instanceof DesktopRouter && this.rpc.hasDesktop) {
         this.stopDesktopWatch = this.rpc.watchDesktop();
       }
       const externalEnabled = this.options.externalSync?.enabled ?? this.options.rpc === undefined;
@@ -2481,6 +2884,7 @@ export class CodexAdapter implements AapHandler {
       actions: this.sessionActions(st),
     });
     this.syncHeader(st);
+    this.scheduleIdleRelease(st);
     return id;
   }
 
@@ -2677,6 +3081,7 @@ export class CodexAdapter implements AapHandler {
           metaPatch = this.applyThreadReadMeta(existing, thread);
         }
         this.syncHeader(existing, metaPatch);
+        if (existing.resumed) this.scheduleIdleRelease(existing);
         return existing;
       }
 
@@ -2700,6 +3105,10 @@ export class CodexAdapter implements AapHandler {
           this.replayTurns(st, initialTurns, initialPagination),
         );
         await st.hydration;
+      }
+      if (st.resumed) {
+        this.syncHeader(st);
+        this.scheduleIdleRelease(st);
       }
       return st;
     })().finally(() => {
@@ -2741,9 +3150,12 @@ export class CodexAdapter implements AapHandler {
         if (!isRolloutMissingError(err)) throw err;
       }
     }
+    this.clearIdleRelease(st);
     this.cancelPending(st.id);
+    this.clearIdleRelease(st);
     this.states.delete(st.id);
     this.engine.deleteSession(st.id);
+    if (this.pendingManagedRecycle) void this.tryPendingManagedRecycle();
     return { ok: true };
   }
 
@@ -2755,6 +3167,8 @@ export class CodexAdapter implements AapHandler {
     if (st.lockedByOtherWriter) throw lockedByOtherWriterError();
     if (st.turn || st.compacting) throw new AapError("busy", "A turn is running; wait for it to finish before forking");
     if (!st.exists) throw new AapError("invalid_argument", "Nothing to fork: the conversation has no messages yet");
+    this.clearIdleRelease(st);
+    if (st.unsubscribing) await st.unsubscribing;
     const targetProvider = st.providerUnavailable ? this.providerCatalog?.defaultProviderId : undefined;
     const forkCall = () =>
       this.rpc.request<{
@@ -2812,6 +3226,8 @@ export class CodexAdapter implements AapHandler {
       usage: undefined,
       forked_from: { session_id: st.id, ...(params.upto_turn_id ? { turn_id: params.upto_turn_id } : {}) },
     });
+    this.scheduleIdleRelease(next);
+    if (st.resumed) this.scheduleIdleRelease(st);
     return { session: this.engine.getSession(forkedId) };
   }
 
@@ -2833,6 +3249,7 @@ export class CodexAdapter implements AapHandler {
       return { epoch: this.engine.getSnapshot(st.id).epoch };
     }
     st.reverting = true;
+    this.clearIdleRelease(st);
     try {
       await this.ensureResumed(st, { excludeTurns: true, signal: ctx.signal });
       const threadId = st.threadId;
@@ -2905,7 +3322,10 @@ export class CodexAdapter implements AapHandler {
       st.noRevert = true;
       this.syncHeader(st);
       throw new AapError("unsupported_capability", "Update Codex for conversation rewind");
-    } finally { st.reverting = false; }
+    } finally {
+      st.reverting = false;
+      this.scheduleIdleRelease(st);
+    }
   }
 
   async runSessionAction(
@@ -2925,7 +3345,9 @@ export class CodexAdapter implements AapHandler {
       if (!this.sessionActions(st).some(a => a.id === params.action_id)) throw new AapError("invalid_argument", "Unknown queue action");
       try { await st.features.changeQueue(st.threadId, params.action_id, params.input); }
       catch (err) { this.syncHeader(st); throw err; }
-      return { session: this.syncHeader(st) };
+      const session = this.syncHeader(st);
+      this.scheduleIdleRelease(st);
+      return { session };
     }
     if (params.action_id === "terminals" || params.action_id.startsWith("terminate:")) {
       if (!this.sessionActions(st).some(a => a.id === params.action_id)) throw new AapError("invalid_argument", "Unknown terminal action");
@@ -2941,7 +3363,9 @@ export class CodexAdapter implements AapHandler {
         this.syncHeader(st);
         throw new AapError("unsupported_capability", "Background terminals unavailable");
       }
-      return { session: this.syncHeader(st) };
+      const session = this.syncHeader(st);
+      this.scheduleIdleRelease(st);
+      return { session };
     }
     if (["set_goal", "pause_goal", "resume_goal", "clear_goal"].includes(params.action_id)) {
       if (st.lockedByOtherWriter) throw lockedByOtherWriterError();
@@ -2961,7 +3385,19 @@ export class CodexAdapter implements AapHandler {
         });
         st.goal = result.goal;
       }
-      return { session: this.syncHeader(st) };
+      const session = this.syncHeader(st);
+      if (st.goal?.status !== "active") this.scheduleIdleRelease(st);
+      return { session };
+    }
+    if (params.action_id === "release") {
+      if (this.isReleaseBlocked(st)) {
+        throw new AapError("busy", "Wait for the running turn to finish before releasing this conversation");
+      }
+      if (!st.resumed || st.lockedByOtherWriter || this.isDesktopOwned(st.threadId)) {
+        return { session: this.syncHeader(st), notice: "Conversation already released" };
+      }
+      await this.releaseThread(st, { reason: "manual" });
+      return { session: this.syncHeader(st), notice: "Conversation released" };
     }
     if (params.action_id === "continue_with_provider") {
       if (st.lockedByOtherWriter) throw lockedByOtherWriterError();
@@ -2980,6 +3416,8 @@ export class CodexAdapter implements AapHandler {
       if (providers && !providers.providers.some((p) => p.id === targetProvider)) {
         throw new AapError("invalid_argument", `Codex provider "${targetProvider}" is not configured`);
       }
+      this.clearIdleRelease(st);
+      if (st.unsubscribing) await st.unsubscribing;
       const res = await this.rpc.request<{
         thread: any;
         model?: string | null;
@@ -3025,6 +3463,7 @@ export class CodexAdapter implements AapHandler {
         usage: undefined,
         forked_from: { session_id: st.id },
       });
+      this.scheduleIdleRelease(next);
       return { created_session: this.engine.getSession(forkedId) };
     }
     if (params.action_id === "archive") {
@@ -3044,9 +3483,12 @@ export class CodexAdapter implements AapHandler {
           if (!isRolloutMissingError(err)) throw err;
         }
       }
+      this.clearIdleRelease(st);
       this.cancelPending(st.id);
+      this.clearIdleRelease(st);
       this.states.delete(st.id);
       this.engine.deleteSession(st.id);
+      if (this.pendingManagedRecycle) void this.tryPendingManagedRecycle();
       return { deleted: true, notice: "Conversation archived" };
     }
     if (params.action_id === "compact_context") {
@@ -3075,7 +3517,7 @@ export class CodexAdapter implements AapHandler {
       await raceAbort(st.following, signal, "Codex desktop follow").catch(() => undefined);
       return;
     }
-    if (!(this.rpc instanceof DesktopRouter) || !st.exists || st.resumed || st.providerUnavailable || st.startingTurn || st.turn) return;
+    if (!(this.rpc instanceof DesktopRouter && this.rpc.hasDesktop) || !st.exists || st.resumed || st.providerUnavailable || st.startingTurn || st.turn) return;
     const events: NonNullable<SessionState["early"]> = [];
     st.early = events;
     let task: Promise<void>;
@@ -3920,6 +4362,7 @@ export class CodexAdapter implements AapHandler {
     const cur = this.engine.getSession(st.id);
     const headerChanged =
       Boolean(resumed) ||
+      st.resumed ||
       st.lockedByOtherWriter ||
       st.providerUnavailable ||
       st.model !== prevModel ||
@@ -3929,6 +4372,9 @@ export class CodexAdapter implements AapHandler {
       (metaPatch.updated_at !== undefined && metaPatch.updated_at !== cur.updated_at);
     if (headerChanged) {
       this.syncHeader(st, metaPatch);
+    }
+    if (st.resumed) {
+      this.scheduleIdleRelease(st);
     }
   }
 
@@ -3984,6 +4430,9 @@ export class CodexAdapter implements AapHandler {
   async send(params: Parameters<AapHandler["send"]>[0], _ctx: CallOptions): Promise<SendResult> {
     const st = await this.resolveState(params.session_id);
     if (st.reverting) throw new AapError("busy", "Reverting history");
+    this.clearIdleRelease(st);
+    if (st.unsubscribing) await st.unsubscribing;
+    if (this.managedRecycling) await this.managedRecycling;
     const shownMode = st.mode;
     if (params.slot_id) {
       await this.ensureHydrated(st);
@@ -3997,7 +4446,7 @@ export class CodexAdapter implements AapHandler {
     }
     await this.ensureHydrated(st);
     await this.followDesktop(st);
-    if (st.lockedByOtherWriter && this.rpc instanceof DesktopRouter) await this.syncThreadState(st);
+    if (st.lockedByOtherWriter && this.rpc instanceof DesktopRouter && this.rpc.hasDesktop) await this.syncThreadState(st);
     if (st.lockedByOtherWriter) throw lockedByOtherWriterError();
     if (st.providerUnavailable) throw providerUnavailableError(st.threadModelProvider);
     if (!st.modeOverridden && higherAccess(shownMode, st.mode)) {
@@ -4047,6 +4496,8 @@ export class CodexAdapter implements AapHandler {
     const queued = this.engine.getQueued(st.id);
     const next = queued[0];
     if (!next) return;
+    this.clearIdleRelease(st);
+    if (st.unsubscribing) await st.unsubscribing;
     this.engine.setQueued(st.id, queued.slice(1));
     try {
       await this.startTurn(st, { client_msg_id: next.client_msg_id ?? next.id, parts: next.parts, ...(next.command ? { command: next.command } : {}) });
@@ -4057,6 +4508,9 @@ export class CodexAdapter implements AapHandler {
   }
 
   protected async startTurn(st: SessionState, input: Pick<Parameters<AapHandler["send"]>[0], "client_msg_id" | "parts" | "command">, nativeInput?: unknown[]): Promise<SendResult> {
+    this.clearIdleRelease(st);
+    if (st.unsubscribing) await st.unsubscribing;
+    if (this.managedRecycling) await this.managedRecycling;
     const items = nativeInput ?? this.toInput(input.parts, input.command, st.features);
     if (items.length === 0) throw new AapError("invalid_argument", "Nothing to send");
     const policy = this.policyFor(st.mode, st.cwd);
@@ -4174,11 +4628,14 @@ export class CodexAdapter implements AapHandler {
     if (st.features.queue) {
       await st.features.remove(st.threadId, params.queue_id);
       this.syncHeader(st);
+      this.scheduleIdleRelease(st);
       return { ok: true };
     }
     const next = queued.filter((q) => q.id !== params.queue_id);
     if (next.length === queued.length) throw new AapError("not_found", `Queued message not found: ${params.queue_id}`);
     this.engine.setQueued(st.id, next);
+    this.syncHeader(st);
+    this.scheduleIdleRelease(st);
     return { ok: true };
   }
 
@@ -4305,6 +4762,7 @@ export class CodexAdapter implements AapHandler {
       }
     }
     if (drain) void this.drainQueue(st);
+    this.scheduleIdleRelease(st);
   }
 
   /** A sample reuses the current model and context without sending a message or creating a second turn. */
@@ -4336,6 +4794,7 @@ export class CodexAdapter implements AapHandler {
       // Older app-servers lack thread/sample. Keep the first-message preview on any failure.
     } finally {
       st.autoTitle = undefined;
+      this.scheduleIdleRelease(st);
     }
   }
 
@@ -4393,6 +4852,8 @@ export class CodexAdapter implements AapHandler {
     _ctx: CallOptions,
   ): Promise<{ notice?: string }> {
     const st = await this.resolveState(params.session_id);
+    this.clearIdleRelease(st);
+    if (st.unsubscribing) await st.unsubscribing;
     await this.ensureHydrated(st);
     if (st.lockedByOtherWriter) throw lockedByOtherWriterError();
     const cmdId = params.command_id.replace(/^\/+/u, "").toLowerCase();
@@ -4442,6 +4903,7 @@ export class CodexAdapter implements AapHandler {
       st.compacting = false;
       st.pendingCompactTokensBefore = undefined;
       this.syncHeader(st);
+      this.scheduleIdleRelease(st);
       throw AapError.fromUnknown(err);
     }
     return {};
