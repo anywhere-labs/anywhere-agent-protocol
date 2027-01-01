@@ -5,6 +5,7 @@ import type { CodexRpcLike, CodexRpcRequestOptions, NotificationHandler, RpcId, 
 export class FakeRpc implements CodexRpcLike {
   readonly calls: Array<{ method: string; params: unknown }> = [];
   isClosed = false;
+  waitForExit?: (timeoutMs?: number) => Promise<void>;
   private nextId = 1;
   private readonly responses = new Map<string, Array<{ ok: true; value: unknown } | { ok: false; error: Error }>>();
   private readonly listeners = new Set<NotificationHandler>();

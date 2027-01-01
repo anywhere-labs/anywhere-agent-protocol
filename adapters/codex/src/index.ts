@@ -1,4 +1,9 @@
-export { CodexAdapter, type CodexAdapterOptions, type CodexExternalSyncOptions } from "./adapter.js";
+export {
+  CodexAdapter,
+  DEFAULT_THREAD_IDLE_MS,
+  type CodexAdapterOptions,
+  type CodexExternalSyncOptions,
+} from "./adapter.js";
 export {
   CODEX_LOCKED_REASON,
   CODEX_PROVIDER_UNAVAILABLE_REASON,

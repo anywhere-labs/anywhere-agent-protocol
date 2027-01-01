@@ -52,6 +52,8 @@ export interface CodexRpcLike {
   request<T = unknown>(method: string, params?: unknown, options?: CodexRpcRequestOptions): Promise<T>;
   notify(method: string, params?: unknown): void;
   close(): void;
+  /** Optional hook that resolves once the underlying child process has exited (bounded by `timeoutMs`). */
+  waitForExit?(timeoutMs?: number): Promise<void>;
 }
 
 export interface CodexRpcOptions {
@@ -108,6 +110,7 @@ export class CodexRpc implements CodexRpcLike {
   private readonly closeCallbacks = new Set<(reason: string) => void>();
   private serverRequestHandler: ServerRequestHandler | null = null;
   private readonly child?: ChildProcess;
+  private readonly childExited?: Promise<void>;
   private readonly onStderr?: (line: string) => void;
   private readonly defaultTimeoutMs: number;
   private wsPingTimer?: NodeJS.Timeout;
@@ -153,6 +156,20 @@ export class CodexRpc implements CodexRpcLike {
       stdio: ["pipe", "pipe", "pipe"],
       windowsHide: true,
       ...(resolved.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
+    });
+    this.childExited = new Promise<void>((resolve) => {
+      let done = false;
+      const finish = () => {
+        if (done) return;
+        done = true;
+        resolve();
+      };
+      this.child!.once("close", finish);
+      this.child!.once("error", finish);
+      this.child!.once("exit", () => {
+        const fallback = setTimeout(finish, 150);
+        fallback.unref?.();
+      });
     });
     this.child.on("error", (err) => this.shutdown(`Failed to run codex: ${err.message}`));
     this.child.on("exit", (code, signal) => this.shutdown(`codex app-server exited (${signal ?? code ?? "unknown"})`));
@@ -244,6 +261,23 @@ export class CodexRpc implements CodexRpcLike {
     this.shutdown("closed");
     this.socket?.terminate();
     if (this.child && !this.child.killed) killChildProcessTree(this.child);
+  }
+
+  waitForExit(timeoutMs = 2_000): Promise<void> {
+    if (!this.childExited) return Promise.resolve();
+    if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) return this.childExited;
+    return new Promise<void>((resolve) => {
+      let settled = false;
+      const done = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve();
+      };
+      const timer = setTimeout(done, timeoutMs);
+      timer.unref?.();
+      void this.childExited!.then(done);
+    });
   }
 
   private write(message: Record<string, unknown>): void {

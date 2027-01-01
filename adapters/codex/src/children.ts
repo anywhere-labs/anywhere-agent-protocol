@@ -55,6 +55,15 @@ export class Children {
     return this.parents.get(id) === parent && this.find(id)?.parent === parent;
   }
 
+  hasActiveForParent(parent: string): boolean {
+    for (const c of this.children.values()) {
+      if (c.parent === parent && this.find(c.threadId) === c && Boolean(c.active || c.reading)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   link(parent: string, turn: string, item: any, replay = false) {
     if (item.senderThreadId && item.senderThreadId !== parent) return;
     const ids = item.type === "collabAgentToolCall" ? item.receiverThreadIds :

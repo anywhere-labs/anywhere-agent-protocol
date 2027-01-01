@@ -16,6 +16,7 @@ First-party native AAP adapter for Codex, driven through the `codex app-server` 
 - New conversations use the configured model and effort or the server default. The draft keeps its collaboration mode. Each selection update is validated as a whole before it takes effect. Resuming a thread during send cannot increase the permission level shown before sending.
 - Reverting to zero turns clears usage and removed subagent timelines. Context compaction becomes available again after the next turn.
 - `sessions.create` retries with the same `client_request_id` reuse the original thread. The adapter retains up to 128 recent request records in memory, plus any requests still in progress.
+- Managed threads automatically release their writer lock via `thread/unsubscribe` after 15 seconds of inactivity (`threadIdleMs`, `0` disables) so another Codex client can resume the conversation without closing the app-server; if the Codex server keeps the thread loaded in `thread/loaded/list` after `thread/unsubscribe` (e.g. `codex-cli 0.180.0`), the adapter recycles the idle managed app-server process once no other managed threads are busy so the OS writer lock is genuinely freed. Active turns, pending approvals, running subagents, queued messages, background terminals, active goals, auto-titling, and empty threads keep the lock held. Idle managed threads also expose a `release` session action for immediate handoff, and re-resume transparently on the next send.
 
 ```ts
 import { CodexAdapter } from "@anywhere-labs/aap-adapter-codex";
